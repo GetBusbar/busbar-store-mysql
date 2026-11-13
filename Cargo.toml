@@ -37,10 +37,10 @@ repository = "https://github.com/GetBusbar/busbar-store-mysql"
 needless_update = "allow"
 
 [workspace.dependencies]
-busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "0ebceb6b0c01c86232b0d379e2c226e2197a3c30" }
-busbar-plugin-loader = { git = "https://github.com/GetBusbar/busbar", rev = "0ebceb6b0c01c86232b0d379e2c226e2197a3c30" }
-"busbar-core-connector" = { git = "https://github.com/GetBusbar/busbar", rev = "0ebceb6b0c01c86232b0d379e2c226e2197a3c30" }
-"busbar-transport-tcp" = { git = "https://github.com/GetBusbar/busbar-transport-tcp", rev = "36aad0d6b0c0a01df02724aefd3d1a8091d980eb" }
+busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "679abec63dc1255374be6780600d38f0568ba222" }
+busbar-plugin-loader = { git = "https://github.com/GetBusbar/busbar", rev = "679abec63dc1255374be6780600d38f0568ba222" }
+"busbar-core-connector" = { git = "https://github.com/GetBusbar/busbar", rev = "679abec63dc1255374be6780600d38f0568ba222" }
+"busbar-transport-tcp" = { git = "https://github.com/GetBusbar/busbar-transport-tcp", rev = "ed0be394b7ff698a716c699e6920dd3ec36400cb" }
 # busbar's root [workspace.dependencies], third-party rows, at 892773b8ed5d0cc78694bbcf5a10d89346ad61e6
 arc-swap = "1"
 async-trait = "0.1"
