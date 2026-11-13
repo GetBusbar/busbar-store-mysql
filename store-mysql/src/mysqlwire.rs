@@ -615,6 +615,20 @@ impl Opts {
         Ok(opts)
     }
 
+    /// Whether the store reaches only a loopback server or a unix socket: the only destinations
+    /// busbar's plaintext rule admits a login without TLS to.
+    #[must_use]
+    pub fn reaches_loopback_only(&self) -> bool {
+        if self.socket.is_some() {
+            return true;
+        }
+        match &self.host {
+            url::Host::Domain(d) => d.eq_ignore_ascii_case("localhost"),
+            url::Host::Ipv4(ip) => ip.is_loopback(),
+            url::Host::Ipv6(ip) => ip.is_loopback(),
+        }
+    }
+
     /// The host as the driver dialled it (an IPv6 address unbracketed).
     fn host_name(&self) -> String {
         match &self.host {
