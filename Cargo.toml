@@ -17,7 +17,6 @@
 # plugin retains its own Cargo.lock and CI checks its pinned core revision and dependency policy.
 [workspace]
 resolver = "2"
-exclude = ["vendor/mysql_common", "testing/mysql-codec"]
 members = [
     "store-mysql",
     "store-mysql-plugin",
@@ -137,6 +136,7 @@ rusqlite = { version = "0.40", features = ["bundled"] }
 sonic-number = "=0.1.3"
 ulid = "1"
 
-# Maintained official-release codec security patch; see vendor/mysql_common/BUSBAR-PATCH.md.
+# mysql_common 0.35.5 plus the codec buffer-wiping patch and the hash_323 exports (DEPENDENCY-LADDER
+# F8), upstream PRs pending.
 [patch.crates-io]
-mysql_common = { git = "https://github.com/GetBusbar/busbar-store-mysql", rev = "7a8ecfdaba8c4184bd51404bcda3eac5cd04cca5" }
+mysql_common = { git = "https://github.com/MattJackson/rust_mysql_common", rev = "5dcaa3a63d10445009ba11c9b2a1676c1e0df9b7" }
