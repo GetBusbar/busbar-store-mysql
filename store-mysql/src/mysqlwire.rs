@@ -1400,9 +1400,9 @@ impl Conn {
 
     /// Encode `payload` as the next packet(s) onto the pending output.
     fn encode_packet(&mut self, payload: &[u8]) -> Result<()> {
-        // On every packet, not only the first: a second packet that grows the output must move it
-        // through the wiping reserve, never the codec's own reallocation.
-        reserve_wiping(&mut self.st.out, payload.len().saturating_add(4));
+        if self.st.out.is_empty() {
+            reserve_wiping(&mut self.st.out, payload.len().saturating_add(4));
+        }
         if let Err(e) = self.st.codec.encode(&mut &payload[..], &mut self.st.out) {
             self.broken = true;
             self.wipe_out();
