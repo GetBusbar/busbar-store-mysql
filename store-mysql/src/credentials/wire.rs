@@ -274,3 +274,32 @@ impl CredUrl {
         mysql_packet(seq, &payload)
     }
 }
+
+#[cfg(test)]
+mod lenenc_tests {
+    use super::{lenenc, lenenc_len};
+
+    /// MySQL's length-encoded integer at every width boundary (DEPENDENCY-LADDER S32): the bytes
+    /// written and the size the attribute total is computed with.
+    #[test]
+    fn lenenc_bytes_and_sizes_at_each_boundary() {
+        for (n, want) in [
+            (0_u64, &[0x00_u8][..]),
+            (250, &[0xfa]),
+            (251, &[0xfc, 0xfb, 0x00]),
+            (0xffff, &[0xfc, 0xff, 0xff]),
+            (0x1_0000, &[0xfd, 0x00, 0x00, 0x01]),
+            (0xff_ffff, &[0xfd, 0xff, 0xff, 0xff]),
+            (0x100_0000, &[0xfe, 0, 0, 0, 1, 0, 0, 0, 0]),
+            (
+                u64::MAX,
+                &[0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+            ),
+        ] {
+            let mut out = vec![0xaa];
+            lenenc(&mut out, n);
+            assert_eq!(&out[1..], want, "{n:#x}");
+            assert_eq!(lenenc_len(n), want.len() as u64, "{n:#x}");
+        }
+    }
+}
