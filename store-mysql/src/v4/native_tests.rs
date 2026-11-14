@@ -648,3 +648,115 @@ fn native_door_primitives_replay_and_serialization_boundaries() {
     applied(&store, earlier_replay);
     println!("native v4 witness passed: metadata/reopen, receipts, full-key pages/range/generation, post-lock read/commit time, shared-lock retirement barrier");
 }
+
+/// A new, empty sibling database of the dedicated one, so a case that needs its own Initialize
+/// never shares a dataset with another case.
+fn sibling(url: &str, tag: &str) -> String {
+    let name = format!("busbar_v4_{tag}_{}", std::process::id());
+    let mut admin = raw(url);
+    admin
+        .query_drop(format!("DROP DATABASE IF EXISTS {name}"))
+        .unwrap();
+    admin.query_drop(format!("CREATE DATABASE {name}")).unwrap();
+    let (base, query) = url
+        .split_once('?')
+        .map_or((url, None), |(b, q)| (b, Some(q)));
+    let (server, _) = base.rsplit_once('/').expect("the URL names its database");
+    match query {
+        Some(query) => format!("{server}/{name}?{query}"),
+        None => format!("{server}/{name}"),
+    }
+}
+
+/// A record written with the store's own driver, as its migrate writes the import namespace.
+fn seed(url: &str, address: &Address, value: &[u8]) {
+    raw(url)
+        .exec_drop(
+            "INSERT INTO busbar_v4_records(namespace,address_hash,raw_key,value) VALUES(?,?,?,?)",
+            (
+                address.namespace.as_slice(),
+                address_hash(address),
+                address.key.as_slice(),
+                value,
+            ),
+        )
+        .unwrap();
+}
+
+/// FIRST-START-TAKEOVER §2.9 (b), T17's store half: records in MIGRATE-ON-BOOT's import namespace
+/// do not make the dataset non-empty for Initialize, and survive it untouched; a record in any
+/// other namespace still refuses it.
+#[test]
+fn native_import_records_do_not_block_initialize_and_survive_it() {
+    let Ok(url) = std::env::var("BUSBAR_TEST_MYSQL_V4_URL") else {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "CI must provide a dedicated empty BUSBAR_TEST_MYSQL_V4_URL for native witnesses"
+        );
+        eprintln!("native v4 witness skipped: BUSBAR_TEST_MYSQL_V4_URL is unset");
+        return;
+    };
+    const IMPORT: NamespaceId = NamespaceId(*b"busbar.import.r0");
+    let bootstrap = |info: BackendInfo| {
+        let root = at(control::NAMESPACE, control::DATASET_KEY);
+        let writer = at(control::NAMESPACE, &control::writer_key([2; 16]));
+        let dataset = control::Dataset {
+            id: info.dataset,
+            writer_epoch: 1,
+        }
+        .encode()
+        .unwrap();
+        let initial = control::Writer {
+            retired_through: 0,
+            admitted_through: 1,
+        }
+        .encode()
+        .unwrap();
+        candidate(
+            info,
+            1,
+            1,
+            vec![
+                Predicate {
+                    address: root.clone(),
+                    expected: ExpectedValue::Absent,
+                },
+                Predicate {
+                    address: writer.clone(),
+                    expected: ExpectedValue::Absent,
+                },
+            ],
+            vec![put(root, &dataset), put(writer, &initial)],
+            None,
+        )
+    };
+
+    let imported = sibling(&url, "import");
+    let store = open(&imported);
+    seed(&imported, &at(IMPORT, b"summary"), b"s");
+    seed(&imported, &at(IMPORT, b"row"), b"r");
+    applied(&store, bootstrap(store.info()));
+    match run(store.read(Arc::new(Read {
+        dataset: store.info().dataset,
+        addresses: vec![at(IMPORT, b"summary"), at(IMPORT, b"row")],
+        time: None,
+    })))
+    .unwrap()
+    {
+        ReadResult::Values { values, .. } => {
+            assert_eq!(values[0], Some(Secret::new(b"s".to_vec())));
+            assert_eq!(values[1], Some(Secret::new(b"r".to_vec())));
+        }
+        other => panic!("{other:?}"),
+    }
+
+    let foreign = sibling(&url, "foreign");
+    let other = open(&foreign);
+    seed(
+        &foreign,
+        &at(NamespaceId(*b"busbar.kit.other"), b"row"),
+        b"r",
+    );
+    let refused = run(other.commit(bootstrap(other.info())));
+    assert!(!matches!(refused, Ok(Decision::Applied(_))), "{refused:?}");
+}
