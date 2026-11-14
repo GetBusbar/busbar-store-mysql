@@ -76,8 +76,8 @@ pub(crate) struct Selection {
 
 fn native(error: WireError) -> Error {
     match error {
-        WireError::MySqlError(e) if matches!(e.code, 1205 | 1213) => Error::Busy,
-        WireError::MySqlError(e) if matches!(e.code, 1044 | 1045 | 1142 | 1227) => {
+        WireError::MySql(e) if matches!(e.code, 1205 | 1213) => Error::Busy,
+        WireError::MySql(e) if matches!(e.code, 1044 | 1045 | 1142 | 1227) => {
             Error::MissingCapability
         }
         _ => Error::Pending,
@@ -597,7 +597,7 @@ mod tests {
             let mut old = Conn::open_tcp(&opts, init).await.unwrap();
             for ddl in schemas::V1_0_6_SCHEMA {
                 if let Err(error) = old.query_drop(*ddl).await {
-                    assert!(matches!(error,WireError::MySqlError(ref e) if e.code==1061));
+                    assert!(matches!(error,WireError::MySql(ref e) if e.code==1061));
                 }
             }
             let conn = Conn::open_tcp(&opts, init).await.unwrap();
@@ -625,7 +625,7 @@ mod tests {
                 "INSERT INTO store_meta(k,v) VALUES('old-reconnect','unsafe')",
             ] {
                 let error=old.query_drop(sql).await.unwrap_err();
-                assert!(matches!(error,WireError::MySqlError(ref e) if e.code==1644),"{error:?}");
+                assert!(matches!(error,WireError::MySql(ref e) if e.code==1644),"{error:?}");
             }
             drop(old);
             frozen.close().await.unwrap();

@@ -187,7 +187,16 @@ pub(super) async fn empty(conn: &mut Conn) -> Result<bool> {
     } else {
         false
     };
-    for table in ["busbar_v4_records", "busbar_v4_slots"] {
+    for (table, count_query) in [
+        (
+            "busbar_v4_records",
+            "SELECT COUNT(*) FROM busbar_v4_records",
+        ),
+        (
+            "busbar_v4_receipts",
+            "SELECT COUNT(*) FROM busbar_v4_receipts",
+        ),
+    ] {
         if tables.iter().any(|name| name == table) {
             super::schema::verify(conn, table).await?;
             let count: Option<u64> = conn

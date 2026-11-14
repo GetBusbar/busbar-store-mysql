@@ -111,7 +111,11 @@ fn decode_with(s: &str, plus_is_space: bool) -> Bytes {
                 continue;
             }
         }
-        busbar_contract::secure::append(&mut out, &[b[i]]);
+        out.push(if plus_is_space && b[i] == b'+' {
+            b' '
+        } else {
+            b[i]
+        });
         i += 1;
     }
     out

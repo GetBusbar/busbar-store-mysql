@@ -54,7 +54,7 @@ pub enum HistoricalRow<'a> {
     /// Development candidates and old receipts cannot be submitted using a new
     /// execution identity. Preserve the original frame in a separate archive.
     Opaque {
-        table: String,
+        table: &'static str,
         original: Row<'a>,
     },
     MeteringUnit {
@@ -204,33 +204,52 @@ const USAGE_SCOPED: &[&str] = &[
     "bucket_scope",
 ];
 
-struct Columns<'a, 'b> {
+/// The most cells a historical row this reader interprets may carry (every table it reads has
+/// fewer columns).
+pub(super) const MAX_CELLS: usize = 32;
+
+/// A historical row's cells, read once into a fixed array (no per-row allocation).
+pub(super) struct Cells<'a> {
+    cells: [Cell<'a>; MAX_CELLS],
+    len: usize,
+}
+impl<'a> Cells<'a> {
+    /// The cells of `row`, or `None` when it carries more than [`MAX_CELLS`].
+    pub(super) fn read(row: Row<'a>) -> Option<Self> {
+        let len = row.cells().len();
+        if len > MAX_CELLS {
+            return None;
+        }
+        let mut cells = [Cell::Null; MAX_CELLS];
+        for (slot, cell) in cells.iter_mut().zip(row.cells()) {
+            *slot = cell;
+        }
+        Some(Self { cells, len })
+    }
+    /// The cell at column `at`.
+    pub(super) fn get(&self, at: usize) -> Option<Cell<'a>> {
+        self.cells[..self.len].get(at).copied()
+    }
+}
+
+struct Columns<'a, 'b, C> {
     unsigned: bool,
     decimal: bool,
-    names: &'b [&'b str],
-    values: Vec<Cell<'a>>,
+    names: &'b [C],
+    values: Cells<'a>,
 }
-impl<'a, 'b> Columns<'a, 'b> {
-    fn new(
-        unsigned: bool,
-        names: &'b [&'b str],
-        row: Row<'a>,
-        expected: &[&str],
-    ) -> Result<Self, Error> {
+impl<'a, 'b, C: AsRef<str>> Columns<'a, 'b, C> {
+    fn new(unsigned: bool, names: &'b [C], row: Row<'a>, expected: &[&str]) -> Result<Self, Error> {
         if names.len() != expected.len()
             || row.cells().len() != names.len()
-            || names
-                .iter()
-                .enumerate()
-                .any(|(i, n)| !expected.contains(n) || names[..i].contains(n))
+            || names.iter().enumerate().any(|(i, n)| {
+                !expected.contains(&n.as_ref())
+                    || names[..i].iter().any(|m| m.as_ref() == n.as_ref())
+            })
         {
             return Err(Error::Columns);
         }
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "boot: a historical row's cells are read once, while the upgrade interprets the source"
-        )]
-        let values: Vec<Cell<'a>> = row.cells().collect();
+        let values = Cells::read(row).ok_or(Error::Columns)?;
         Ok(Self {
             unsigned,
             decimal: false,
@@ -239,13 +258,11 @@ impl<'a, 'b> Columns<'a, 'b> {
         })
     }
     fn cell(&self, name: &str) -> Cell<'a> {
-        // busbar:expect(bp::state_scan, reason = "boot: a historical row's columns are looked up while the upgrade interprets the source")
-        let at = self
-            .names
+        self.names
             .iter()
-            .position(|n| *n == name)
-            .expect("validated columns");
-        self.values[at]
+            .position(|n| n.as_ref() == name)
+            .and_then(|at| self.values.get(at))
+            .expect("validated columns")
     }
     fn bytes(&self, name: &str) -> Result<&'a [u8], Error> {
         match self.cell(name) {
@@ -253,15 +270,11 @@ impl<'a, 'b> Columns<'a, 'b> {
             _ => Err(Error::Type),
         }
     }
+    /// A text column, copied into the text the interpreted record owns.
     fn text(&self, name: &str) -> Result<String, Error> {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "boot: a historical text column is copied once, while the upgrade interprets the source"
-        )]
-        let text: Result<String, Error> = std::str::from_utf8(self.bytes(name)?)
-            .map(str::to_owned)
-            .map_err(|_| Error::Type);
-        text
+        std::str::from_utf8(self.bytes(name)?)
+            .map(String::from)
+            .map_err(|_| Error::Type)
     }
     fn optional_text(&self, name: &str) -> Result<Option<String>, Error> {
         if self.cell(name) == Cell::Null {
@@ -335,21 +348,16 @@ impl<'a, 'b> Columns<'a, 'b> {
         .into_iter()
         .zip(RESERVED_UNITS)
         {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "boot: a historical usage unit is named once, while the upgrade interprets the source"
-            )]
-            let unit: String = unit.to_owned();
-            values.insert(unit, self.quantity(column)?);
+            values.insert(String::from(unit), self.quantity(column)?);
         }
         Ok(values)
     }
 }
 
-pub fn decode<'a>(
+pub fn decode<'a, C: AsRef<str>>(
     profile: Profile,
     table: &str,
-    columns: &[&str],
+    columns: &[C],
     row: Row<'a>,
 ) -> Result<HistoricalRow<'a>, Error> {
     let key_table = "api_keys";
@@ -365,14 +373,17 @@ pub fn decode<'a>(
             "store_ops" | "store_records" | "plane_records" | "plane_tokens"
         )
     {
-        let expected: &[&str] = match table {
-            "store_ops" => &["op_id", "body", "answer", "recorded_at"],
-            "store_records" => &["schema_id", "rkey", "value"],
-            "plane_tokens" => &["kind", "token", "expires_at"],
+        let (table, expected): (&'static str, &[&str]) = match table {
+            "store_ops" => ("store_ops", &["op_id", "body", "answer", "recorded_at"]),
+            "store_records" => ("store_records", &["schema_id", "rkey", "value"]),
+            "plane_tokens" => ("plane_tokens", &["kind", "token", "expires_at"]),
 
-            _ => &[
-                "kind", "ident", "seq", "id", "parent", "ts", "terminal", "body",
-            ],
+            _ => (
+                "plane_records",
+                &[
+                    "kind", "ident", "seq", "id", "parent", "ts", "terminal", "body",
+                ],
+            ),
         };
         Columns::new(true, columns, row, expected)?;
         #[expect(
@@ -419,15 +430,19 @@ pub fn decode<'a>(
         } else {
             Some(c.json("allowed_pools")?)
         };
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "boot: a historical key's pools are read once, while the upgrade interprets the source"
-        )]
+        // Each pool becomes a scope.
+        let allowed_scopes = pools.map(|pools| {
+            let mut scopes = Vec::with_capacity(pools.len());
+            for pool in pools {
+                scopes.push(ScopeRef::pool(pool));
+            }
+            scopes
+        });
         let mut key = VirtualKey {
             id: c.text("id")?,
             generation_hash: c.text("generation_hash")?,
             name: c.text("name")?,
-            allowed_scopes: pools.map(|v| v.into_iter().map(ScopeRef::pool).collect()),
+            allowed_scopes,
             enabled: c.boolean("enabled")?,
             created_at: c.timestamp("created_at")?,
             group,
@@ -607,14 +622,16 @@ pub fn decode<'a>(
     })
 }
 
-fn decode_units<'a>(
+fn decode_units<'a, C: AsRef<str>>(
     scale: u32,
     table: &str,
-    columns: &[&str],
+    columns: &[C],
     row: Row<'a>,
 ) -> Result<HistoricalRow<'a>, Error> {
     let meter = table == "usage_metering_units";
-    let attributed = columns.contains(&"key_group_at_use") || columns.contains(&"pricing_version");
+    let attributed = columns
+        .iter()
+        .any(|c| matches!(c.as_ref(), "key_group_at_use" | "pricing_version"));
     if attributed && !meter {
         return Err(Error::Columns);
     }

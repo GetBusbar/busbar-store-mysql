@@ -2,13 +2,14 @@
 use std::sync::{Arc, OnceLock};
 
 use busbar_contract::abi::sdk::conn::Host;
-use busbar_contract::abi::sdk::store::v4::backend::{Backend, CommitSlot, Committed};
+use busbar_contract::abi::sdk::store::v4::backend::{Backend, Committed};
 use busbar_contract::abi::sdk::store::wire::{drive_kept, Body, Pool};
 use busbar_contract::abi::sdk::store::{Op, Step};
 use busbar_contract::persistence::*;
 use busbar_contract::Secret;
 
-use super::{native, schema};
+use super::native::{self, Horizon};
+use super::schema;
 use crate::mysqlwire::{Conn, Opts};
 
 busbar_contract::own_seal!(Own);
@@ -16,14 +17,9 @@ pub(super) type OwnSecret = Secret<Vec<u8>, Own>;
 
 pub(super) const INIT: &[&str] = crate::mysqlwire::NATIVE_INIT;
 
-/// A refusal in the Backend trait's words (an owned String).
+/// A refusal in the Backend trait's words (it reports one as an owned String).
 fn refused(text: &'static str) -> String {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the Backend trait reports a refusal as an owned String"
-    )]
-    let text: String = text.to_owned();
-    text
+    String::from(text)
 }
 
 #[derive(serde::Deserialize)]
@@ -39,6 +35,9 @@ pub(crate) struct MysqlV4 {
     own: Own,
     budget: usize,
     info: Arc<OnceLock<BackendInfo>>,
+    /// The host the loader lent at open: its `clock.now` dates receipt maintenance.
+    host: Option<Host<busbar_contract::plugin::markers::StoreKind>>,
+    horizons: Arc<Mutex<BTreeMap<[u8; 16], Horizon>>>,
     bootstrap: super::bootstrap::Bootstrap,
 }
 
@@ -84,7 +83,7 @@ impl Backend for MysqlV4 {
     fn open(
         settings: &[u8],
         secrets: &[&[u8]],
-        _: Option<Host<busbar_contract::plugin::markers::StoreKind>>,
+        host: Option<Host<busbar_contract::plugin::markers::StoreKind>>,
     ) -> Result<Self, String> {
         let settings: Settings = busbar_contract::abi::sdk::cred::settings_lent(settings, secrets)
             .map_err(|_| refused("invalid primitive MySQL settings"))?;
@@ -99,6 +98,8 @@ impl Backend for MysqlV4 {
             own: Own::here(),
             budget: settings.input_budget,
             info: Arc::new(OnceLock::new()),
+            host,
+            horizons: Arc::new(Mutex::new(BTreeMap::new())),
             bootstrap: super::bootstrap::Bootstrap::new()?,
         })
     }
@@ -109,17 +110,9 @@ impl Backend for MysqlV4 {
             op,
             refused("primitive MySQL connection unavailable"),
             |conn| {
-                let facts = match schema::open(&mut conn).await {
-                    Ok(facts) => facts,
-                    // Explain a receipt-era dataset; nothing was changed.
-                    Err(_) if schema::receipt_era(&mut conn).await => {
-                        return Err(
-                            busbar_contract::abi::sdk::store::v4::slot::RECEIPT_ERA_REFUSAL
-                                .to_owned(),
-                        )
-                    }
-                    Err(_) => return Err("primitive MySQL physical admission refused".to_owned()),
-                };
+                let facts = schema::open(&mut conn)
+                    .await
+                    .map_err(|_| refused("primitive MySQL physical admission refused"))?;
                 info.set(facts)
                     .map_err(|_| refused("primitive MySQL already connected"))
             }
@@ -181,11 +174,34 @@ impl Backend for MysqlV4 {
     ) -> Step<Result<Committed<Own>, Failure>> {
         let request = request.clone();
         let info = self.info();
-        // One native transaction; there is no post-commit maintenance.
-        on_conn!(self, op, Failure::Unavailable, |conn| native::commit(
-            &mut conn, info, &request, slot
-        )
-        .await)
+        let host = self.host;
+        let horizons = self.horizons.clone();
+        on_conn!(self, op, Failure::Unavailable, |conn| {
+            let result = native::commit(&mut conn, info, &request).await;
+            // Receipt maintenance is a separate transaction and must never replace Applied.
+            if matches!(
+                &result,
+                Ok(Committed {
+                    decision: Decision::Applied(_),
+                    ..
+                })
+            ) {
+                let mut writers = BTreeSet::from([request.candidate().id.writer]);
+                for mutation in &request.candidate().mutations {
+                    if let Mutation::Put { address, .. } = mutation {
+                        if address.namespace == control::NAMESPACE.0 {
+                            if let Some(control::Key::Writer(writer)) =
+                                control::Key::decode(&address.key)
+                            {
+                                writers.insert(writer);
+                            }
+                        }
+                    }
+                }
+                let _ = native::maintain(&mut conn, host, &horizons, &writers).await;
+            }
+            result
+        })
     }
     fn clock(
         &self,

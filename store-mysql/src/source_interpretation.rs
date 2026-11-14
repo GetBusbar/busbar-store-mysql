@@ -77,17 +77,9 @@ pub(crate) fn interpret<O: OwnerSeal>(
     }
     let profile = profile(physical)?;
     let role = AccountingRole::Fragment;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "boot: a source table's column names are listed once per row, while the upgrade interprets the source"
-    )]
-    let columns: Vec<&str> = table.columns.iter().map(String::as_str).collect();
+    let columns = table.columns.as_slice();
     let row = Row::decode(bytes).map_err(|_| Error::Corrupt)?;
-    let decoded = decode::decode(profile, &table.name, &columns, row).map_err(corrupt)?;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "boot: a credential's envelope is copied once, while the upgrade interprets the source"
-    )]
+    let decoded = decode::decode(profile, &table.name, columns, row).map_err(corrupt)?;
     let fact = match decoded {
         HistoricalRow::Key { key, updated_at } => HistoricalFact::Key {
             value: key,
@@ -95,7 +87,7 @@ pub(crate) fn interpret<O: OwnerSeal>(
         },
         HistoricalRow::Credential(value) => HistoricalFact::Credential {
             meta: value.meta,
-            envelope: Secret::held(value.envelope.unwrap_or_default().to_vec()),
+            envelope: Secret::held(Vec::from(value.envelope.unwrap_or_default())),
         },
         HistoricalRow::Denied {
             subject,
@@ -157,7 +149,7 @@ pub(crate) fn interpret<O: OwnerSeal>(
             role,
         },
         HistoricalRow::Audit(value) => HistoricalFact::Audit(value),
-        HistoricalRow::Opaque { table, original } => archival(&table, &columns, original)?,
+        HistoricalRow::Opaque { table, original } => archival(table, columns, original)?,
         HistoricalRow::Meta { name, value } => {
             let _ = (name, value);
             HistoricalFact::EvidenceOnly
@@ -167,11 +159,7 @@ pub(crate) fn interpret<O: OwnerSeal>(
     group.update(b"mysql.interpreted-row/1\0");
     group.update(&original.table.to_le_bytes());
     group.update(original.native_key.expose_own(owner));
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "boot: a row's group digest is kept once, while the upgrade interprets the source"
-    )]
-    let group: Vec<u8> = group.finish().to_vec();
+    let group = Vec::from(group.finish());
     Ok(SourceChunk {
         reader: descriptor(physical)?,
         family: fact.family(),
@@ -188,20 +176,15 @@ pub(crate) fn interpret<O: OwnerSeal>(
 }
 fn archival<O: OwnerSeal>(
     table: &str,
-    columns: &[&str],
+    columns: &[String],
     row: Row<'_>,
 ) -> Result<HistoricalFact<O>, Error> {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "boot: an archived row's cells are read once, while the upgrade interprets the source"
-    )]
-    let values: Vec<Cell<'_>> = row.cells().collect();
+    let values = decode::Cells::read(row).ok_or(Error::Corrupt)?;
     let cell = |name: &str| -> Result<Cell<'_>, Error> {
         columns
             .iter()
-            .position(|found| *found == name)
+            .position(|found| found == name)
             .and_then(|at| values.get(at))
-            .copied()
             .ok_or(Error::Corrupt)
     };
     let bytes = |name| -> Result<&[u8], Error> {
@@ -221,7 +204,7 @@ fn archival<O: OwnerSeal>(
         if cell(name)? == Cell::Null {
             Ok(None)
         } else {
-            text(name).map(|v| Some(v.to_owned()))
+            text(name).map(|v| Some(String::from(v)))
         }
     };
     let timestamp = |name| -> Result<u64, Error> {
@@ -230,21 +213,18 @@ fn archival<O: OwnerSeal>(
             _ => Err(Error::Corrupt),
         }
     };
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "boot: an archived row's fields are copied once, while the upgrade interprets the source"
-    )]
+    // The archived fact owns copies of the row's fields.
     let fact = match table {
         "store_records" => HistoricalFact::Record {
-            schema: text("schema_id")?.to_owned(),
-            key: Secret::held(bytes("rkey")?.to_vec()),
-            value: Secret::held(bytes("value")?.to_vec()),
+            schema: String::from(text("schema_id")?),
+            key: Secret::held(Vec::from(bytes("rkey")?)),
+            value: Secret::held(Vec::from(bytes("value")?)),
         },
         "plane_tokens" => {
             text("token")?;
             HistoricalFact::Token {
-                kind: text("kind")?.to_owned(),
-                token: Secret::held(bytes("token")?.to_vec()),
+                kind: String::from(text("kind")?),
+                token: Secret::held(Vec::from(bytes("token")?)),
                 expires_at: timestamp("expires_at")?,
             }
         }
@@ -259,8 +239,8 @@ fn archival<O: OwnerSeal>(
             };
             HistoricalFact::Receipt {
                 operation,
-                body: Secret::held(body.to_vec()),
-                answer: Secret::held(answer.to_vec()),
+                body: Secret::held(Vec::from(body)),
+                answer: Secret::held(Vec::from(answer)),
                 recorded_at: Some(timestamp("recorded_at")?),
                 expires_at_ms: None,
                 historical_digest,
@@ -290,13 +270,13 @@ fn archival<O: OwnerSeal>(
                 _ => return Err(Error::Corrupt),
             };
             HistoricalFact::History {
-                kind: text("kind")?.to_owned(),
-                id: id.to_owned(),
+                kind: String::from(text("kind")?),
+                id: String::from(id),
                 parent,
                 sequence,
                 timestamp: timestamp("ts")?,
                 disposition,
-                body: Secret::held(bytes("body")?.to_vec()),
+                body: Secret::held(Vec::from(bytes("body")?)),
                 append,
             }
         }
