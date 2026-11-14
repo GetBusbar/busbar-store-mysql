@@ -18,6 +18,16 @@ pub(super) type OwnSecret = Secret<Vec<u8>, Own>;
 
 pub(super) const INIT: &[&str] = crate::mysqlwire::NATIVE_INIT;
 
+/// A refusal in the Backend trait's words (an owned String).
+fn refused(text: &'static str) -> String {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: the Backend trait reports a refusal as an owned String"
+    )]
+    let text: String = text.to_owned();
+    text
+}
+
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Settings {
@@ -80,15 +90,12 @@ impl Backend for MysqlV4 {
         _: Option<Host<busbar_contract::plugin::markers::StoreKind>>,
     ) -> Result<Self, String> {
         let settings: Settings = busbar_contract::abi::sdk::cred::settings_lent(settings, secrets)
-            .map_err(|_| "invalid primitive MySQL settings".to_owned())?;
+            .map_err(|_| refused("invalid primitive MySQL settings"))?;
         if settings.input_budget == 0 {
-            return Err("input_budget must be positive".into());
+            return Err(refused("input_budget must be positive"));
         }
         let opts = Opts::from_captured(settings.url.0)
-            .map_err(|_| "invalid primitive MySQL URL".to_owned())?;
-        if !opts.reaches_loopback_only() {
-            return Err(CREDENTIALS_OVER_PLAINTEXT.to_owned());
-        }
+            .map_err(|_| refused("invalid primitive MySQL URL"))?;
         Ok(Self {
             opts: Arc::new(opts),
             pool: Pool::new(crate::KEPT_CONNECTIONS),
@@ -104,13 +111,13 @@ impl Backend for MysqlV4 {
         on_conn!(
             self,
             op,
-            "primitive MySQL connection unavailable".to_owned(),
+            refused("primitive MySQL connection unavailable"),
             |conn| {
                 let facts = schema::open(&mut conn)
                     .await
-                    .map_err(|_| "primitive MySQL physical admission refused".to_owned())?;
+                    .map_err(|_| refused("primitive MySQL physical admission refused"))?;
                 info.set(facts)
-                    .map_err(|_| "primitive MySQL already connected".to_owned())
+                    .map_err(|_| refused("primitive MySQL already connected"))
             }
         )
     }

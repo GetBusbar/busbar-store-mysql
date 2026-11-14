@@ -479,10 +479,16 @@ fn native_and_fast_sha2_handshakes_preserve_driver_bytes_across_partial_writes_a
         assert_eq!(&out[0].1[..32], &expected_bytes[..32]);
         assert_eq!(response.scramble_buf(), &*data);
         assert_eq!(response.auth_plugin(), expected.auth_plugin());
-        assert_eq!(
-            response.connect_attributes().unwrap(),
-            super::connect_attrs()
-        );
+        let sent: std::collections::HashMap<String, String> = super::connect_attrs()
+            .iter()
+            .map(|(key, value)| {
+                (
+                    String::from_utf8_lossy(key).into_owned(),
+                    String::from_utf8_lossy(value).into_owned(),
+                )
+            })
+            .collect();
+        assert_eq!(response.connect_attributes().unwrap(), sent);
         assert_eq!(response.user(), b"u");
         assert_eq!(response.db_name(), Some(b"d".as_slice()));
         assert_eq!(out[1].0, 0, "SQL starts a new sequence after auth");

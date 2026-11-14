@@ -7,8 +7,23 @@
 
 pub use busbar_store_mysql::{door, MACRO_DOOR};
 
-/// The exported door: the macro's `#[no_mangle]` symbol is the one exemption.
-#[allow(unsafe_code)]
+/// The exported door: the macro's `#[unsafe(no_mangle)]` symbol (the SDK macro's own expansion, which `unsafe_code` does not flag here).
+// busbar:request-path
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 mod exported {
     busbar_contract::export_door!(busbar_store_mysql::door);
 }

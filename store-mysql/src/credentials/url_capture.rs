@@ -21,6 +21,7 @@ pub(super) fn split_url(
         Some(a) if strict.is_some() && !rest[..a].contains(['/', '#']) => PasswordAt::Userinfo,
         _ => PasswordAt::UserinfoUnencoded,
     };
+    // busbar:expect(bp::fresh_buffer, reason = "config: the public URL text is built once, when the settings are captured")
     let mut public = String::with_capacity(text.len());
     public.push_str(head);
     let mut password = None;
@@ -50,7 +51,8 @@ pub(super) fn split_url(
                 Some((q, f)) => (q, Some(f)),
                 None => (query, None),
             };
-            let mut kept = Vec::new();
+            // The kept pairs are written straight into `public`, joined by `&` after a `?`.
+            let mut first = true;
             for pair in fragment_free.split('&') {
                 let named = pair.split_once('=').and_then(|(key, value)| {
                     match decode_form(key).as_slice() {
@@ -65,12 +67,10 @@ pub(super) fn split_url(
                     }
                     password = Some((decode_form(v), PasswordAt::Query(name)));
                 } else {
-                    kept.push(pair);
+                    public.push(if first { '?' } else { '&' });
+                    public.push_str(pair);
+                    first = false;
                 }
-            }
-            if !kept.is_empty() {
-                public.push('?');
-                public.push_str(&kept.join("&"));
             }
             if let Some(f) = fragment {
                 public.push('#');
@@ -90,12 +90,16 @@ fn hex(c: u8) -> Option<u8> {
     }
 }
 
+/// Form decoding: each `+` reads as a space, then `%XX` escapes decode.
 fn decode_form(s: &str) -> Bytes {
-    let spaced = Zeroizing::new(s.replace('+', " "));
-    decode(&spaced)
+    decode_with(s, true)
 }
 
 fn decode(s: &str) -> Bytes {
+    decode_with(s, false)
+}
+
+fn decode_with(s: &str, plus_is_space: bool) -> Bytes {
     let b = s.as_bytes();
     let mut out = Zeroizing::new(Vec::with_capacity(b.len()));
     let mut i = 0;
@@ -107,7 +111,11 @@ fn decode(s: &str) -> Bytes {
                 continue;
             }
         }
-        out.push(b[i]);
+        out.push(if plus_is_space && b[i] == b'+' {
+            b' '
+        } else {
+            b[i]
+        });
         i += 1;
     }
     out

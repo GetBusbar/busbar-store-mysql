@@ -489,6 +489,7 @@ dependencies = [
  "bytes",
  "criterion",
  "flate2",
+ "foldhash",
  "getrandom 0.3.4",
  "hex",
  "jsonschema",
