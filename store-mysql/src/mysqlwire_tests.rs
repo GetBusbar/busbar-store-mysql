@@ -868,3 +868,156 @@ fn native_identity_rejects_malformed_or_denied_metadata_without_weaker_fallback(
         server.join().unwrap();
     }
 }
+
+/// The borrowed-args execute payload is byte-for-byte what `ComStmtExecuteRequestBuilder`
+/// serializes for the same values as `Value::Bytes` (lengths across every length-encoding
+/// boundary, repeated and reordered names, extra unused arguments).
+#[test]
+fn borrowed_execute_payload_matches_the_driver_builder() {
+    use mysql_common::packets::ComStmtExecuteRequestBuilder;
+    use mysql_common::proto::MySerialize;
+    use mysql_common::value::Value;
+    let sizes = [0usize, 1, 16, 32, 250, 251, 252, 0xffff, 0x1_0000, 70_000];
+    for (round, size) in sizes.into_iter().enumerate() {
+        let a = vec![round as u8; size];
+        let b = vec![0xa5; size / 2 + 1];
+        let names: Vec<Vec<u8>> = [&b"ns"[..], b"hash", b"ns", b"value"]
+            .iter()
+            .map(|n| n.to_vec())
+            .collect();
+        let args: super::Args<'_> = &[
+            ("value", &b[..]),
+            ("unused", &b"x"[..]),
+            ("hash", &a[..]),
+            ("ns", &b"first"[..]),
+            ("ns", &a[..]),
+        ];
+        let mut ours = Vec::new();
+        super::put_execute(&mut ours, 0x0102_0304 + round as u32, &names, args);
+        let values: Vec<Value> = [&a, &a, &a, &b]
+            .iter()
+            .map(|v| Value::Bytes(v.to_vec()))
+            .collect();
+        let (body, long) =
+            ComStmtExecuteRequestBuilder::new(0x0102_0304 + round as u32).build(&values);
+        assert!(!long);
+        let mut theirs = Vec::new();
+        body.serialize(&mut theirs);
+        assert_eq!(ours, theirs, "size {size}");
+    }
+    for n in [
+        0u64,
+        250,
+        251,
+        0xffff,
+        0x1_0000,
+        0xff_ffff,
+        0x100_0000,
+        u64::MAX,
+    ] {
+        let mut ours = Vec::new();
+        super::put_lenenc(&mut ours, n);
+        assert_eq!(ours.len(), super::lenenc_len(n));
+        let mut theirs = Vec::new();
+        mysql_common::io::WriteMysqlExt::write_lenenc_int(&mut theirs, n).unwrap();
+        assert_eq!(ours, theirs, "{n}");
+    }
+}
+
+/// The fast bytes-row decode agrees with the generic parse and conversion on every row it
+/// takes, and declines (to the generic path) every row it does not: NULLs, non-bytes column
+/// types, a bad header, a short packet, the wrong width.
+#[test]
+fn fast_bytes_rows_agree_with_the_generic_parse_and_conversion() {
+    use mysql_common::constants::ColumnType;
+    use mysql_common::packets::Column;
+    let blob = Column::new(ColumnType::MYSQL_TYPE_LONG_BLOB);
+    let string = Column::new(ColumnType::MYSQL_TYPE_VAR_STRING);
+    let long = Column::new(ColumnType::MYSQL_TYPE_LONGLONG);
+    let two: Arc<[Column]> = vec![blob.clone(), string.clone()].into();
+    let generic = |payload: &[u8], columns: &Arc<[Column]>| {
+        super::parse_row(payload, columns.clone(), true)
+            .ok()
+            .and_then(|row| super::convert::<(Vec<u8>, Vec<u8>)>(row).ok())
+    };
+    let mut big = vec![0, 0, 0xfc, 0x2c, 0x01];
+    big.extend_from_slice(&[7; 300]);
+    big.extend_from_slice(&[0]);
+    let cases: Vec<(Vec<u8>, bool)> = vec![
+        (b"\0\0\x03one\x03two".to_vec(), true),
+        (b"\0\0\0\0".to_vec(), true),
+        (big, true),
+        (b"\0\x04\x03one".to_vec(), false), // second column NULL
+        (b"\x01\0\x03one\x03two".to_vec(), false),
+        (b"\0\0\x03one\x03tw".to_vec(), false),
+        (b"\0".to_vec(), false),
+        (Vec::new(), false),
+    ];
+    for (payload, fast) in cases {
+        let ours = super::fast_row::<(Vec<u8>, Vec<u8>)>(&payload, &two);
+        assert_eq!(ours.is_some(), fast, "{payload:?}");
+        if let Some(row) = ours {
+            assert_eq!(Some(row), generic(&payload, &two), "{payload:?}");
+        }
+    }
+    let typed: Arc<[Column]> = vec![blob.clone(), long].into();
+    assert!(
+        super::fast_row::<(Vec<u8>, Vec<u8>)>(b"\0\0\x01a\x01\0\0\0\0\0\0\0", &typed).is_none()
+    );
+    let one: Arc<[Column]> = vec![blob].into();
+    assert!(super::fast_row::<(Vec<u8>, Vec<u8>)>(b"\0\0\x01a", &one).is_none());
+    assert_eq!(
+        super::fast_row::<Vec<u8>>(b"\0\0\x01a", &one),
+        Some(b"a".to_vec())
+    );
+}
+
+/// The reset and the batched native init go out in ONE write, in the order the sequential
+/// code sent them, and their answers are read in order; a refused batch still falls back to
+/// the exact commands.
+#[test]
+fn pipelined_reset_sends_the_same_packets_in_order() {
+    for refusal in [None, Some(1064)] {
+        let (mut conn, server) = fake_server(move |mut stream| {
+            let mut head = [0; 4];
+            stream.read_exact(&mut head).unwrap();
+            assert_eq!(head, [1, 0, 0, 0]);
+            let mut command = [0; 1];
+            stream.read_exact(&mut command).unwrap();
+            assert_eq!(command, [0x1f]); // COM_RESET_CONNECTION
+            expect_query(&mut stream, super::BATCH_NATIVE_INIT);
+            sql_ok(&mut stream);
+            match refusal {
+                None => sql_ok(&mut stream),
+                Some(code) => {
+                    sql_error(&mut stream, code);
+                    for command in super::NATIVE_INIT {
+                        expect_query(&mut stream, command);
+                        sql_ok(&mut stream);
+                    }
+                }
+            }
+        });
+        conn.st.caps = mysql_common::constants::CapabilityFlags::CLIENT_PROTOCOL_41;
+        run(conn.reset(super::NATIVE_INIT)).unwrap();
+        assert!(!conn.broken);
+        drop(conn);
+        server.join().unwrap();
+    }
+}
+
+/// A failed reset is refused before the init answer is read (the connection is not kept).
+#[test]
+fn a_refused_pipelined_reset_is_still_refused() {
+    let (mut conn, server) = fake_server(move |mut stream| {
+        let mut first = [0; 5];
+        stream.read_exact(&mut first).unwrap();
+        expect_query(&mut stream, super::BATCH_NATIVE_INIT);
+        sql_error(&mut stream, 1047);
+        sql_ok(&mut stream);
+    });
+    conn.st.caps = mysql_common::constants::CapabilityFlags::CLIENT_PROTOCOL_41;
+    assert!(run(conn.reset(super::NATIVE_INIT)).is_err());
+    drop(conn);
+    server.join().unwrap();
+}
