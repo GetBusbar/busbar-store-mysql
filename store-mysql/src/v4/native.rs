@@ -714,8 +714,13 @@ async fn apply(
     }
     let writer = get(conn, &writer_at, writer_lock).await?;
     if bootstrap {
+        // The emptiness proof counts every record `control::counts_toward_empty` counts: all but the
+        // import namespace R, which this store's migrate fills before admission. Receipts all count.
         let any_record: Option<Vec<u8>> = conn
-            .query_first("SELECT address_hash FROM busbar_v4_records LIMIT 1 FOR UPDATE")
+            .exec_first_args(
+                "SELECT address_hash FROM busbar_v4_records WHERE namespace<>:ns LIMIT 1 FOR UPDATE",
+                args! {"ns"=>control::IMPORT_NAMESPACE.0},
+            )
             .await
             .map_err(|_| Failure::Unknown)?;
         if !candidate.mutations.is_empty() {
