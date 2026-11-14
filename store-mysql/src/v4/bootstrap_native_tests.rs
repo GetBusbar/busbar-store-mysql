@@ -53,7 +53,7 @@ fn candidate(
 async fn applied(store: &dyn PersistenceBackend, candidate: p::PreparedCandidate) {
     let expected = candidate.candidate().result.clone();
     assert!(
-        matches!(store.commit(candidate).await.unwrap(),p::Decision::Applied(result) if result==expected)
+        matches!(store.commit_for_test(candidate).await.unwrap(),p::Decision::Applied(result) if result==expected)
     );
 }
 fn prepared(url: &str) -> LoadedPrepared {
@@ -578,4 +578,25 @@ fn native_preopen_restart_retains_target_receipt_and_source_cursor() {
             assert_eq!(page.rows.len(), 1);
             assert_ne!(page.rows[0].native_key, first_key);
         });
+}
+
+/// Core's `PersistenceBackend::commit` takes a `CommitKey` (LINT-RULES R9): a test that drives
+/// the loaded backend directly commits with the dev-only test key.
+trait CommitForTest {
+    fn commit_for_test(
+        &self,
+        candidate: busbar_contract::persistence::PreparedCandidate,
+    ) -> busbar_contract::persistence::Call<'_, busbar_contract::persistence::Decision>;
+}
+
+impl<T: busbar_contract::persistence::PersistenceBackend + ?Sized> CommitForTest for T {
+    fn commit_for_test(
+        &self,
+        candidate: busbar_contract::persistence::PreparedCandidate,
+    ) -> busbar_contract::persistence::Call<'_, busbar_contract::persistence::Decision> {
+        self.commit(
+            candidate,
+            busbar_contract::persistence::CommitKey::for_tests(),
+        )
+    }
 }

@@ -109,7 +109,7 @@ fn candidate(
 }
 fn applied(store: &LoadedPersistence, candidate: PreparedCandidate) {
     let expected = candidate.candidate().result.clone();
-    match run(store.commit(candidate)) {
+    match run(store.commit_for_test(candidate)) {
         Ok(Decision::Applied(result)) => assert_eq!(result, expected),
         other => panic!("expected native Applied, got {other:?}"),
     }
@@ -356,7 +356,7 @@ fn native_door_primitives_replay_and_serialization_boundaries() {
     ));
     let generation_at = at(control::GENERATION_NAMESPACE, &namespace.0);
     assert!(matches!(
-        run(store.commit(candidate(
+        run(store.commit_for_test(candidate(
             info,
             4,
             1,
@@ -473,7 +473,7 @@ fn native_door_primitives_replay_and_serialization_boundaries() {
     );
     let worker = store.clone();
     let (sent, received) = mpsc::channel();
-    let join = std::thread::spawn(move || sent.send(run(worker.commit(delayed))).unwrap());
+    let join = std::thread::spawn(move || sent.send(run(worker.commit_for_test(delayed))).unwrap());
     std::thread::sleep(Duration::from_millis(200));
     assert!(
         matches!(received.try_recv(), Err(mpsc::TryRecvError::Empty)),
@@ -554,7 +554,8 @@ fn native_door_primitives_replay_and_serialization_boundaries() {
     let earlier_replay = delayed.clone();
     let worker = store.clone();
     let (sent, received) = mpsc::channel();
-    let earlier = std::thread::spawn(move || sent.send(run(worker.commit(delayed))).unwrap());
+    let earlier =
+        std::thread::spawn(move || sent.send(run(worker.commit_for_test(delayed))).unwrap());
     let earlier_thread = native_wait(&mut observer, &generation_at, "SELECT raw_key,value");
     let retired = control::Writer {
         retired_through: 1,
@@ -578,8 +579,11 @@ fn native_door_primitives_replay_and_serialization_boundaries() {
     );
     let worker = reopened.clone();
     let (sent_retired, received_retired) = mpsc::channel();
-    let retiring =
-        std::thread::spawn(move || sent_retired.send(run(worker.commit(retirement))).unwrap());
+    let retiring = std::thread::spawn(move || {
+        sent_retired
+            .send(run(worker.commit_for_test(retirement)))
+            .unwrap()
+    });
     std::thread::sleep(Duration::from_millis(200));
     match received_retired.try_recv() {
         Err(mpsc::TryRecvError::Empty) => (),
@@ -622,7 +626,7 @@ fn native_door_primitives_replay_and_serialization_boundaries() {
     earlier.join().unwrap();
     retiring.join().unwrap();
     assert!(matches!(
-        run(store.commit(candidate(
+        run(store.commit_for_test(candidate(
             info,
             10,
             1,
@@ -647,4 +651,25 @@ fn native_door_primitives_replay_and_serialization_boundaries() {
         .unwrap();
     applied(&store, earlier_replay);
     println!("native v4 witness passed: metadata/reopen, receipts, full-key pages/range/generation, post-lock read/commit time, shared-lock retirement barrier");
+}
+
+/// Core's `PersistenceBackend::commit` takes a `CommitKey` (LINT-RULES R9): a test that drives
+/// the loaded backend directly commits with the dev-only test key.
+trait CommitForTest {
+    fn commit_for_test(
+        &self,
+        candidate: busbar_contract::persistence::PreparedCandidate,
+    ) -> busbar_contract::persistence::Call<'_, busbar_contract::persistence::Decision>;
+}
+
+impl<T: busbar_contract::persistence::PersistenceBackend + ?Sized> CommitForTest for T {
+    fn commit_for_test(
+        &self,
+        candidate: busbar_contract::persistence::PreparedCandidate,
+    ) -> busbar_contract::persistence::Call<'_, busbar_contract::persistence::Decision> {
+        self.commit(
+            candidate,
+            busbar_contract::persistence::CommitKey::for_tests(),
+        )
+    }
 }
