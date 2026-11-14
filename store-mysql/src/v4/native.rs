@@ -238,6 +238,8 @@ async fn key_batch(
     after: Option<&[u8]>,
     lock: &str,
 ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    // The row limit is bound (`:limit`), never spelled into the text: whatever the batch size,
+    // each pass has one statement per cursor and lock, prepared once per kept connection.
     let (condition, cursor) = match after {
         Some(hash) => ("AND address_hash>:after", hash),
         None => ("", &[][..]),
@@ -246,7 +248,7 @@ async fn key_batch(
     // batch of individually legal large keys from overflowing the wire's existing
     // response budget. The byte target only changes batching: even a larger first
     // key is fetched, so this adds no key-size or range-size admission cap.
-    let lengths:Vec<(Vec<u8>,u64)>=conn.exec(format!("SELECT address_hash,OCTET_LENGTH(raw_key) FROM busbar_v4_records WHERE namespace=:ns {condition} ORDER BY address_hash LIMIT {FETCH_ROWS} {lock}"),params!{"ns"=>namespace.as_slice(),"after"=>cursor}).await.map_err(|_|Failure::Unavailable)?;
+    let lengths:Vec<(Vec<u8>,u64)>=conn.exec(format!("SELECT address_hash,OCTET_LENGTH(raw_key) FROM busbar_v4_records WHERE namespace=:ns {condition} ORDER BY address_hash LIMIT :limit {lock}"),params!{"ns"=>namespace.as_slice(),"after"=>cursor,"limit"=>FETCH_ROWS as u64}).await.map_err(|_|Failure::Unavailable)?;
     if lengths.is_empty() {
         return Ok(Vec::new());
     }
@@ -260,7 +262,7 @@ async fn key_batch(
         fetch += 1;
         size = next;
     }
-    conn.exec(format!("SELECT address_hash,raw_key FROM busbar_v4_records WHERE namespace=:ns {condition} ORDER BY address_hash LIMIT {fetch} {lock}"),params!{"ns"=>namespace.as_slice(),"after"=>cursor}).await.map_err(|_|Failure::Unavailable)
+    conn.exec(format!("SELECT address_hash,raw_key FROM busbar_v4_records WHERE namespace=:ns {condition} ORDER BY address_hash LIMIT :limit {lock}"),params!{"ns"=>namespace.as_slice(),"after"=>cursor,"limit"=>fetch as u64}).await.map_err(|_|Failure::Unavailable)
 }
 fn check_key(namespace: [u8; 16], digest: &[u8], key: &[u8]) -> Result<()> {
     if hash_parts(namespace, key).as_slice() != digest {
