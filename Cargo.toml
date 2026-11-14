@@ -39,6 +39,8 @@ repository = "https://github.com/GetBusbar/busbar-store-mysql"
 needless_update = "allow"
 
 [workspace.dependencies]
+# The sanctioned fast map hasher (ruling 311).
+foldhash = "0.2"
 busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "e44cb316aeeda55030a6f36cf8d1396eac6eaee9" }
 busbar-plugin-loader = { git = "https://github.com/GetBusbar/busbar", rev = "e44cb316aeeda55030a6f36cf8d1396eac6eaee9" }
 "busbar-core-connector" = { "git" = "https://github.com/GetBusbar/busbar", "rev" = "92601152796081efe686ee2b211d3eed20eff7a1" }
