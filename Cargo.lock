@@ -278,7 +278,7 @@ checksum = "72f5acc6cb2ba439de613abc23857ec3d78374d8ed5ac84e9d11336e87da8649"
 [[package]]
 name = "busbar-contract"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar?rev=febe0d37ba9e64d4309fa982aab6784359caf367#febe0d37ba9e64d4309fa982aab6784359caf367"
+source = "git+https://github.com/GetBusbar/busbar?rev=e44cb316aeeda55030a6f36cf8d1396eac6eaee9#e44cb316aeeda55030a6f36cf8d1396eac6eaee9"
 dependencies = [
  "async-trait",
  "aws-lc-sys",
@@ -309,7 +309,7 @@ dependencies = [
 [[package]]
 name = "busbar-core-connector"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar?rev=febe0d37ba9e64d4309fa982aab6784359caf367#febe0d37ba9e64d4309fa982aab6784359caf367"
+source = "git+https://github.com/GetBusbar/busbar?rev=e44cb316aeeda55030a6f36cf8d1396eac6eaee9#e44cb316aeeda55030a6f36cf8d1396eac6eaee9"
 dependencies = [
  "arc-swap",
  "base64 0.22.1",
@@ -341,7 +341,7 @@ dependencies = [
 [[package]]
 name = "busbar-kernel"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar?rev=febe0d37ba9e64d4309fa982aab6784359caf367#febe0d37ba9e64d4309fa982aab6784359caf367"
+source = "git+https://github.com/GetBusbar/busbar?rev=e44cb316aeeda55030a6f36cf8d1396eac6eaee9#e44cb316aeeda55030a6f36cf8d1396eac6eaee9"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -387,7 +387,7 @@ dependencies = [
 [[package]]
 name = "busbar-kernel-audit"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar?rev=febe0d37ba9e64d4309fa982aab6784359caf367#febe0d37ba9e64d4309fa982aab6784359caf367"
+source = "git+https://github.com/GetBusbar/busbar?rev=e44cb316aeeda55030a6f36cf8d1396eac6eaee9#e44cb316aeeda55030a6f36cf8d1396eac6eaee9"
 dependencies = [
  "busbar-contract",
  "ed25519-dalek",
@@ -399,7 +399,7 @@ dependencies = [
 [[package]]
 name = "busbar-kernel-breaker"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar?rev=febe0d37ba9e64d4309fa982aab6784359caf367#febe0d37ba9e64d4309fa982aab6784359caf367"
+source = "git+https://github.com/GetBusbar/busbar?rev=e44cb316aeeda55030a6f36cf8d1396eac6eaee9#e44cb316aeeda55030a6f36cf8d1396eac6eaee9"
 dependencies = [
  "busbar-contract",
 ]
@@ -407,7 +407,7 @@ dependencies = [
 [[package]]
 name = "busbar-kernel-egress"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar?rev=febe0d37ba9e64d4309fa982aab6784359caf367#febe0d37ba9e64d4309fa982aab6784359caf367"
+source = "git+https://github.com/GetBusbar/busbar?rev=e44cb316aeeda55030a6f36cf8d1396eac6eaee9#e44cb316aeeda55030a6f36cf8d1396eac6eaee9"
 dependencies = [
  "busbar-contract",
  "busbar-kernel-breaker",
@@ -416,7 +416,7 @@ dependencies = [
 [[package]]
 name = "busbar-kernel-identity"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar?rev=febe0d37ba9e64d4309fa982aab6784359caf367#febe0d37ba9e64d4309fa982aab6784359caf367"
+source = "git+https://github.com/GetBusbar/busbar?rev=e44cb316aeeda55030a6f36cf8d1396eac6eaee9#e44cb316aeeda55030a6f36cf8d1396eac6eaee9"
 dependencies = [
  "busbar-contract",
  "hex",
@@ -426,7 +426,7 @@ dependencies = [
 [[package]]
 name = "busbar-kernel-ledger"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar?rev=febe0d37ba9e64d4309fa982aab6784359caf367#febe0d37ba9e64d4309fa982aab6784359caf367"
+source = "git+https://github.com/GetBusbar/busbar?rev=e44cb316aeeda55030a6f36cf8d1396eac6eaee9#e44cb316aeeda55030a6f36cf8d1396eac6eaee9"
 dependencies = [
  "busbar-contract",
  "serde",
@@ -435,7 +435,7 @@ dependencies = [
 [[package]]
 name = "busbar-kernel-wal"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar?rev=febe0d37ba9e64d4309fa982aab6784359caf367#febe0d37ba9e64d4309fa982aab6784359caf367"
+source = "git+https://github.com/GetBusbar/busbar?rev=e44cb316aeeda55030a6f36cf8d1396eac6eaee9#e44cb316aeeda55030a6f36cf8d1396eac6eaee9"
 dependencies = [
  "busbar-contract",
  "ring",
@@ -444,7 +444,7 @@ dependencies = [
 [[package]]
 name = "busbar-plugin-loader"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar?rev=febe0d37ba9e64d4309fa982aab6784359caf367#febe0d37ba9e64d4309fa982aab6784359caf367"
+source = "git+https://github.com/GetBusbar/busbar?rev=e44cb316aeeda55030a6f36cf8d1396eac6eaee9#e44cb316aeeda55030a6f36cf8d1396eac6eaee9"
 dependencies = [
  "arc-swap",
  "busbar-contract",
@@ -511,7 +511,7 @@ dependencies = [
 [[package]]
 name = "busbar-transport-tcp"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar-transport-tcp?rev=1428b87918713a91ff5af6c04d53db462158d5b7#1428b87918713a91ff5af6c04d53db462158d5b7"
+source = "git+https://github.com/GetBusbar/busbar-transport-tcp?rev=df4852895f92f0282b895fdcaf889943dcfd9785#df4852895f92f0282b895fdcaf889943dcfd9785"
 dependencies = [
  "busbar-contract",
 ]
@@ -519,7 +519,7 @@ dependencies = [
 [[package]]
 name = "busbar-yaml"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar?rev=febe0d37ba9e64d4309fa982aab6784359caf367#febe0d37ba9e64d4309fa982aab6784359caf367"
+source = "git+https://github.com/GetBusbar/busbar?rev=e44cb316aeeda55030a6f36cf8d1396eac6eaee9#e44cb316aeeda55030a6f36cf8d1396eac6eaee9"
 dependencies = [
  "indexmap",
  "itoa",
