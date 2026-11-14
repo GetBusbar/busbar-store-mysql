@@ -1659,7 +1659,7 @@ dependencies = [
 [[package]]
 name = "mysql_common"
 version = "0.35.5"
-source = "git+https://github.com/GetBusbar/busbar-store-mysql?rev=bed6617588e3646fdd7a8e645ee45a475d27c2c7#bed6617588e3646fdd7a8e645ee45a475d27c2c7"
+source = "git+https://github.com/MattJackson/rust_mysql_common?rev=5dcaa3a63d10445009ba11c9b2a1676c1e0df9b7#5dcaa3a63d10445009ba11c9b2a1676c1e0df9b7"
 dependencies = [
  "base64 0.22.1",
  "bitflags",

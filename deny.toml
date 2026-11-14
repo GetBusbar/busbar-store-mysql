@@ -237,7 +237,4 @@ skip = [
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-allow-git = ["https://github.com/GetBusbar/busbar", "https://github.com/GetBusbar/busbar-transport-tcp",
-    # GetBusbar/busbar-store-mysql@bed6617588: busbar's root [patch.crates-io] at 767e236d8b builds mysql_common from this fork at the same revision
-    "https://github.com/GetBusbar/busbar-store-mysql",
-]
+allow-git = ["https://github.com/GetBusbar/busbar", "https://github.com/GetBusbar/busbar-transport-tcp", "https://github.com/MattJackson/rust_mysql_common"]

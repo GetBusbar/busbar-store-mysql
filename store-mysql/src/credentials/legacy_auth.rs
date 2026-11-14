@@ -8,6 +8,7 @@ use busbar_contract::abi::sdk::{
     chip::Refused,
     cred::{Cred, Seal},
 };
+use mysql_common::scramble::{hash_323, scramble_323_from_verifier};
 use zeroize::Zeroizing;
 
 /// Private custody of the derived verifier. No readable access, Debug or serialization.
@@ -30,7 +31,7 @@ impl OldVerifier {
             return Err(Refused("mysql_old_password requires secure_auth=false"));
         }
         Ok(Self {
-            words: hash_323(password),
+            words: Zeroizing::new(hash_323(password)),
             empty: password.is_empty(),
             secure: secure_required,
         })
@@ -42,48 +43,17 @@ impl OldVerifier {
         if nonce.len() < 8 {
             return Err(Refused("mysql_old_password requires an eight-byte nonce"));
         }
-        // Its exact size up front, so the wiping buffer never grows (LINT-RULES LR-117).
-        let mut out = Zeroizing::new(vec![0_u8; if self.empty { 0 } else { 9 }]);
+        // One allocation (eight scramble bytes and the NUL), so no unwiped copy is left behind.
+        let mut out = Zeroizing::new(Vec::with_capacity(9));
         if !self.empty {
-            const MAX: u32 = 0x3fff_ffff;
-            let hm = hash_323(&nonce[..8]);
-            let mut seeds =
-                Zeroizing::new([(self.words[0] ^ hm[0]) % MAX, (self.words[1] ^ hm[1]) % MAX]);
-            for byte in &mut out[..8] {
-                let random = random_323(&mut seeds);
-                *byte = ((*random * 31.0).floor() + 64.0) as u8;
-            }
-            let random = random_323(&mut seeds);
-            let extra = Zeroizing::new((*random * 31.0).floor() as u8);
-            for byte in &mut out[..8] {
-                *byte ^= *extra;
-            }
+            let scramble = Zeroizing::new(scramble_323_from_verifier(&nonce[..8], *self.words));
+            out.extend_from_slice(&scramble[..]);
+            out.push(0);
         }
         Ok(Cred::captured(out)
             .require_secure_if(self.secure || secure_required)
             .field())
     }
-}
-
-fn random_323(seeds: &mut [u32; 2]) -> Zeroizing<f64> {
-    const MAX: u32 = 0x3fff_ffff;
-    seeds[0] = (seeds[0] * 3 + seeds[1]) % MAX;
-    seeds[1] = (seeds[0] + seeds[1] + 33) % MAX;
-    Zeroizing::new(f64::from(seeds[0]) / f64::from(MAX))
-}
-
-fn hash_323(bytes: &[u8]) -> Zeroizing<[u32; 2]> {
-    let mut state = Zeroizing::new([1_345_345_333_u32, 7_u32, 0x1234_5671_u32]);
-    for &byte in bytes.iter().filter(|b| **b != b' ' && **b != b'\t') {
-        let tmp = Zeroizing::new(u32::from(byte));
-        state[0] ^= (state[0] & 63)
-            .wrapping_add(state[1])
-            .wrapping_mul(*tmp)
-            .wrapping_add(state[0] << 8);
-        state[2] = state[2].wrapping_add((state[2] << 8) ^ state[0]);
-        state[1] = state[1].wrapping_add(*tmp);
-    }
-    Zeroizing::new([state[0] & 0x7fff_ffff, state[2] & 0x7fff_ffff])
 }
 
 #[cfg(test)]
