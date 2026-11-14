@@ -509,9 +509,11 @@ dependencies = [
 name = "busbar-store-mysql-plugin"
 version = "1.6.0"
 dependencies = [
+ "async-trait",
  "base64 0.22.1",
  "busbar-contract",
  "busbar-core-connector",
+ "busbar-kernel",
  "busbar-plugin-loader",
  "busbar-store-mysql",
  "busbar-transport-tcp",
