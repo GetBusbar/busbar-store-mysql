@@ -11,6 +11,10 @@ license.workspace = true
 [lints]
 workspace = true
 
+[[bench]]
+name = "packet_codec"
+harness = false
+
 [lib]
 # rlib: native primitives and their v4 door (`door`, the row a
 # busbar build that links this crate registers). The sibling `busbar-store-mysql-plugin` cdylib
@@ -42,6 +46,8 @@ sha2 = { workspace = true }
 getrandom = { workspace = true }
 
 [dev-dependencies]
+# SMALL-DEP-WINS F.5: the compressed packet codec bench (`benches/packet_codec.rs`).
+criterion = { workspace = true }
 # Protocol recipe regression vectors transferred from the shared SDK.
 base64 = { workspace = true }
 hex = { workspace = true }
