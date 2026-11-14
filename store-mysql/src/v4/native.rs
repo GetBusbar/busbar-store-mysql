@@ -1070,55 +1070,144 @@ mod tests {
         assert_eq!(bytes(&receipt.result), &[0, 255, 0]);
         assert!(matches!(decode_receipt(vec![0; 64]), Err(Failure::Corrupt)));
     }
-    /// A key batch binds its row limit (`LIMIT ?`) instead of spelling it into the text, so one
-    /// statement serves every batch size and lock: the kept connection prepares it once, not
-    /// once per limit. A scripted server records the statement the batch prepares, then hangs up.
+    /// A key batch binds its row limit (`LIMIT ?`) in BOTH passes instead of spelling it into
+    /// the text, so one statement serves every batch size: the kept connection prepares each
+    /// pass once per cursor and lock, not once per limit. A scripted server answers the length
+    /// pass (prepare OK, then one row of hash and length), records the key pass's prepare, then
+    /// hangs up.
     #[test]
     fn key_batch_binds_its_row_limit() {
+        use mysql_common::constants::ColumnType;
+        use mysql_common::packets::Column;
+        use mysql_common::proto::MySerialize;
         use std::future::Future;
-        use std::io::Read;
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+        /// One client packet's payload (3-byte little-endian length, sequence id 0, payload).
+        fn read_packet(stream: &mut TcpStream) -> Vec<u8> {
+            let mut head = [0u8; 4];
+            stream.read_exact(&mut head).unwrap();
+            assert_eq!(head[3], 0, "every command starts a new sequence");
+            let len =
+                usize::from(head[0]) | (usize::from(head[1]) << 8) | (usize::from(head[2]) << 16);
+            let mut body = vec![0; len];
+            stream.read_exact(&mut body).unwrap();
+            body
+        }
+        /// One server packet: 3-byte little-endian length, the sequence id, the payload.
+        fn write_packet(stream: &mut TcpStream, seq: u8, payload: &[u8]) {
+            let n = payload.len().to_le_bytes();
+            let mut out = vec![n[0], n[1], n[2], seq];
+            out.extend_from_slice(payload);
+            stream.write_all(&out).unwrap();
+        }
+        fn column(kind: ColumnType) -> Vec<u8> {
+            let mut column = Vec::new();
+            Column::new(kind).serialize(&mut column);
+            column
+        }
+        // The pre-4.1-deprecated EOF (warnings 0, status SERVER_STATUS_AUTOCOMMIT): the
+        // connection negotiated no CLIENT_DEPRECATE_EOF.
+        const EOF: [u8; 5] = [0xfe, 0, 0, 2, 0];
         let cursor = [7u8; 32];
-        for (after, lock) in [(None, ""), (Some(&cursor[..]), "FOR UPDATE")] {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let addr = listener.local_addr().unwrap();
-            let server = std::thread::spawn(move || {
-                let mut stream = listener.accept().unwrap().0;
-                let mut head = [0u8; 4];
-                stream.read_exact(&mut head).unwrap();
-                let len = usize::from(head[0])
-                    | (usize::from(head[1]) << 8)
-                    | (usize::from(head[2]) << 16);
-                let mut body = vec![0; len];
-                stream.read_exact(&mut body).unwrap();
-                body
-            });
-            let opts = std::sync::Arc::new(
-                crate::mysqlwire::Opts::from_url("mysql://u@127.0.0.1/d").unwrap(),
-            );
-            let mut conn = Conn::over_tcp(std::net::TcpStream::connect(addr).unwrap(), &opts);
-            let batch = {
-                let mut batch = std::pin::pin!(key_batch(&mut conn, [9; 16], after, lock));
-                match batch
-                    .as_mut()
-                    .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
-                {
-                    std::task::Poll::Ready(batch) => batch,
-                    std::task::Poll::Pending => panic!("the TCP transport must not pend"),
+        for after in [None, Some(&cursor[..])] {
+            for lock in ["", "FOR UPDATE"] {
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = listener.local_addr().unwrap();
+                let server = std::thread::spawn(move || {
+                    let mut stream = listener.accept().unwrap().0;
+                    // The length pass: COM_STMT_PREPARE, answered with a statement OK (id 1,
+                    // no result columns, one parameter definition per `?`, then EOF).
+                    let length_pass = read_packet(&mut stream);
+                    let params = length_pass[1..].iter().filter(|&&b| b == b'?').count();
+                    let mut ok = vec![0x00];
+                    ok.extend_from_slice(&1u32.to_le_bytes());
+                    ok.extend_from_slice(&0u16.to_le_bytes());
+                    ok.extend_from_slice(&u16::try_from(params).unwrap().to_le_bytes());
+                    ok.extend_from_slice(&[0, 0, 0]);
+                    write_packet(&mut stream, 1, &ok);
+                    let mut seq = 2;
+                    for _ in 0..params {
+                        write_packet(&mut stream, seq, &column(ColumnType::MYSQL_TYPE_VAR_STRING));
+                        seq += 1;
+                    }
+                    if params > 0 {
+                        write_packet(&mut stream, seq, &EOF);
+                    }
+                    // Its COM_STMT_EXECUTE, answered with one binary row: a 32-byte hash and
+                    // its key's length, so the key pass fetches exactly one row.
+                    let execute = read_packet(&mut stream);
+                    write_packet(&mut stream, 1, &[2]);
+                    write_packet(&mut stream, 2, &column(ColumnType::MYSQL_TYPE_LONG_BLOB));
+                    write_packet(&mut stream, 3, &column(ColumnType::MYSQL_TYPE_LONGLONG));
+                    write_packet(&mut stream, 4, &EOF);
+                    let mut row = vec![0x00, 0x00, 32];
+                    row.extend_from_slice(&[5; 32]);
+                    row.extend_from_slice(&10u64.to_le_bytes());
+                    write_packet(&mut stream, 5, &row);
+                    write_packet(&mut stream, 6, &EOF);
+                    // The key pass: record its COM_STMT_PREPARE, then hang up.
+                    let key_pass = read_packet(&mut stream);
+                    (length_pass, execute, key_pass)
+                });
+                let opts = std::sync::Arc::new(
+                    crate::mysqlwire::Opts::from_url("mysql://u@127.0.0.1/d").unwrap(),
+                );
+                let mut conn = Conn::over_tcp(std::net::TcpStream::connect(addr).unwrap(), &opts);
+                let batch = {
+                    let mut batch = std::pin::pin!(key_batch(&mut conn, [9; 16], after, lock));
+                    match batch
+                        .as_mut()
+                        .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+                    {
+                        std::task::Poll::Ready(batch) => batch,
+                        std::task::Poll::Pending => panic!("the TCP transport must not pend"),
+                    }
+                };
+                assert!(
+                    batch.is_err(),
+                    "the scripted server hangs up at the key pass's prepare"
+                );
+                let (length_pass, execute, key_pass) = server.join().unwrap();
+                for (pass, prepared, select) in [
+                    (
+                        "length",
+                        &length_pass,
+                        "SELECT address_hash,OCTET_LENGTH(raw_key) FROM ",
+                    ),
+                    ("key", &key_pass, "SELECT address_hash,raw_key FROM "),
+                ] {
+                    assert_eq!(
+                        prepared.first(),
+                        Some(&0x16),
+                        "the {pass} pass prepares its statement"
+                    );
+                    let text = std::str::from_utf8(&prepared[1..]).unwrap();
+                    assert!(text.starts_with(select), "the {pass} pass: {text}");
+                    let limit = "ORDER BY address_hash LIMIT ?";
+                    if lock.is_empty() {
+                        assert!(
+                            text.trim_end().ends_with(limit),
+                            "the {pass} pass binds its row limit, not spelled into the text: {text}"
+                        );
+                        assert!(
+                            !text.contains("FOR UPDATE"),
+                            "the {pass} pass takes no lock: {text}"
+                        );
+                    } else {
+                        assert!(
+                            text.ends_with(format!("{limit} {lock}").as_str()),
+                            "the {pass} pass binds its row limit, then locks: {text}"
+                        );
+                    }
                 }
-            };
-            assert!(batch.is_err(), "the scripted server answers nothing");
-            let prepared = server.join().unwrap();
-            assert_eq!(
-                prepared.first(),
-                Some(&0x16),
-                "the batch prepares its statement"
-            );
-            let text = std::str::from_utf8(&prepared[1..]).unwrap();
-            assert!(
-                text.contains("ORDER BY address_hash LIMIT ? "),
-                "the row limit is bound, not spelled into the text: {text}"
-            );
-            assert!(text.ends_with(lock), "{text}");
+                assert_eq!(execute.first(), Some(&0x17), "the length pass executes");
+                assert_eq!(
+                    execute[execute.len() - 8..],
+                    (FETCH_ROWS as u64).to_le_bytes(),
+                    "the length pass binds FETCH_ROWS as its last parameter"
+                );
+            }
         }
     }
 }
