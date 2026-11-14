@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Explicit native witnesses, using the real linked v4 door and Host TCP fixture.
 //! The configured URL must name a dedicated, empty disposable test database.
+use busbar_contract::abi::sdk::store::v4::conformance::slot;
 use busbar_contract::persistence::{control, *};
 use busbar_contract::Secret;
 use busbar_plugin_loader::dispatch::kinds::store_v4::StoreV4;
@@ -107,12 +108,15 @@ fn candidate(
     })
     .unwrap()
 }
-fn applied(store: &LoadedPersistence, candidate: PreparedCandidate) {
-    let expected = candidate.candidate().result.clone();
-    match run(store.commit(candidate)) {
-        Ok(Decision::Applied(result)) => assert_eq!(result, expected),
+fn applied(store: &LoadedPersistence, candidate: PreparedCandidate, key: CommitKey) {
+    match run(store.commit(candidate, key)) {
+        // Results are never echoed: an Applied answer carries no bytes.
+        Ok(Decision::Applied(result)) => assert_eq!(result, Secret::new(Vec::new())),
         other => panic!("expected native Applied, got {other:?}"),
     }
+}
+fn self_fenced(candidate: &PreparedCandidate) -> CommitKey {
+    CommitKey::self_fenced(&SelfFenced::check(candidate).expect("single-shot candidate"))
 }
 fn scan_request(info: BackendInfo, namespace: NamespaceId, prefix: Vec<u8>) -> Scan {
     Scan {
@@ -274,10 +278,16 @@ fn native_door_primitives_replay_and_serialization_boundaries() {
         vec![put(root.clone(), &dataset), put(writer.clone(), &initial)],
         None,
     );
-    applied(&store, bootstrap.clone());
+    applied(&store, bootstrap.clone(), self_fenced(&bootstrap));
     let reopened = open(&url);
     assert_eq!(reopened.info(), info);
-    applied(&reopened, bootstrap);
+    // A resent initialization is an ordinary candidate once the dataset is not
+    // empty: its registrar is admitted and its Absent predicates fail.
+    let key = self_fenced(&bootstrap);
+    assert!(matches!(
+        run(reopened.commit(bootstrap, key)),
+        Ok(Decision::ConditionConflict)
+    ));
     let namespace = NamespaceId([9; 16]);
     let prefix = vec![0; 4096];
     let make = |tail: &[u8]| {
@@ -298,8 +308,8 @@ fn native_door_primitives_replay_and_serialization_boundaries() {
         .collect();
     let write = candidate(info, 2, 1, vec![], mutations, None);
     // Discard the original return, then retry exactly through a reopened door.
-    applied(&store, write.clone());
-    applied(&reopened, write);
+    applied(&store, write.clone(), slot(2, 1));
+    applied(&reopened, write, slot(2, 1));
     keys.sort();
     let mut request = scan_request(info, namespace, prefix.clone());
     let first = run(store.scan(Arc::new(request))).unwrap();
@@ -346,6 +356,7 @@ fn native_door_primitives_replay_and_serialization_boundaries() {
             vec![put(at(namespace, b"other"), b"x")],
             None,
         ),
+        slot(3, 1),
     );
     request = scan_request(info, namespace, prefix.clone());
     request.after = Some(keys[1].clone());
@@ -356,17 +367,22 @@ fn native_door_primitives_replay_and_serialization_boundaries() {
     ));
     let generation_at = at(control::GENERATION_NAMESPACE, &namespace.0);
     assert!(matches!(
-        run(store.commit(candidate(
-            info,
-            4,
-            1,
-            vec![Predicate {
-                address: generation_at.clone(),
-                expected: ExpectedValue::Exact(Secret::new(old_generation.to_le_bytes().to_vec()))
-            }],
-            vec![put(at(namespace, b"guarded"), b"x")],
-            None
-        ))),
+        run(store.commit(
+            candidate(
+                info,
+                4,
+                1,
+                vec![Predicate {
+                    address: generation_at.clone(),
+                    expected: ExpectedValue::Exact(Secret::new(
+                        old_generation.to_le_bytes().to_vec()
+                    ))
+                }],
+                vec![put(at(namespace, b"guarded"), b"x")],
+                None
+            ),
+            slot(4, 1)
+        )),
         Ok(Decision::ConditionConflict)
     ));
     applied(
@@ -383,6 +399,7 @@ fn native_door_primitives_replay_and_serialization_boundaries() {
             }],
             None,
         ),
+        slot(5, 1),
     );
     let page = run(store.scan(Arc::new(scan_request(info, namespace, prefix.clone())))).unwrap();
     assert_eq!(page.rows.len(), 1);
@@ -473,7 +490,8 @@ fn native_door_primitives_replay_and_serialization_boundaries() {
     );
     let worker = store.clone();
     let (sent, received) = mpsc::channel();
-    let join = std::thread::spawn(move || sent.send(run(worker.commit(delayed))).unwrap());
+    let join =
+        std::thread::spawn(move || sent.send(run(worker.commit(delayed, slot(6, 1)))).unwrap());
     std::thread::sleep(Duration::from_millis(200));
     assert!(
         matches!(received.try_recv(), Err(mpsc::TryRecvError::Empty)),
@@ -526,20 +544,19 @@ fn native_door_primitives_replay_and_serialization_boundaries() {
     }
     .encode()
     .unwrap();
-    applied(
-        &store,
-        candidate(
-            info,
-            7,
-            1,
-            vec![Predicate {
-                address: writer.clone(),
-                expected: ExpectedValue::Exact(Secret::new(initial.to_vec())),
-            }],
-            vec![put(writer.clone(), &admitted)],
-            None,
-        ),
+    let grant = candidate(
+        info,
+        7,
+        1,
+        vec![Predicate {
+            address: writer.clone(),
+            expected: ExpectedValue::Exact(Secret::new(initial.to_vec())),
+        }],
+        vec![put(writer.clone(), &admitted)],
+        None,
     );
+    let key = self_fenced(&grant);
+    applied(&store, grant, key);
     eprintln!("native stage: retirement barrier");
     // An epoch-1 writer has passed authority admission and waits on its partition.
     lock_record(&mut fixture, &generation_at);
@@ -554,7 +571,8 @@ fn native_door_primitives_replay_and_serialization_boundaries() {
     let earlier_replay = delayed.clone();
     let worker = store.clone();
     let (sent, received) = mpsc::channel();
-    let earlier = std::thread::spawn(move || sent.send(run(worker.commit(delayed))).unwrap());
+    let earlier =
+        std::thread::spawn(move || sent.send(run(worker.commit(delayed, slot(8, 1)))).unwrap());
     let earlier_thread = native_wait(&mut observer, &generation_at, "SELECT raw_key,value");
     let retired = control::Writer {
         retired_through: 1,
@@ -578,8 +596,12 @@ fn native_door_primitives_replay_and_serialization_boundaries() {
     );
     let worker = reopened.clone();
     let (sent_retired, received_retired) = mpsc::channel();
-    let retiring =
-        std::thread::spawn(move || sent_retired.send(run(worker.commit(retirement))).unwrap());
+    let retire_key = self_fenced(&retirement);
+    let retiring = std::thread::spawn(move || {
+        sent_retired
+            .send(run(worker.commit(retirement, retire_key)))
+            .unwrap()
+    });
     std::thread::sleep(Duration::from_millis(200));
     match received_retired.try_recv() {
         Err(mpsc::TryRecvError::Empty) => (),
@@ -622,19 +644,32 @@ fn native_door_primitives_replay_and_serialization_boundaries() {
     earlier.join().unwrap();
     retiring.join().unwrap();
     assert!(matches!(
-        run(store.commit(candidate(
-            info,
-            10,
-            1,
-            vec![],
-            vec![put(at(namespace, b"too-late"), b"x")],
-            None
-        ))),
-        Ok(Decision::ExpiredUnknown)
+        run(store.commit(
+            candidate(
+                info,
+                10,
+                1,
+                vec![],
+                vec![put(at(namespace, b"too-late"), b"x")],
+                None
+            ),
+            slot(10, 1)
+        )),
+        Ok(Decision::Fenced)
     ));
-    applied(&store, earlier_replay.clone());
-    // A matching receipt precedes authority decoding, even when a later physical
-    // fault corrupts that authority. Failed separate maintenance cannot erase it.
+    // The retired epoch's send wrote nothing: no slot row was recorded for it.
+    let recorded: Option<u64> = observer
+        .exec_first(
+            "SELECT COUNT(*) FROM busbar_v4_slots WHERE writer=? AND slot=10",
+            ([2u8; 16].as_slice(),),
+        )
+        .unwrap();
+    assert_eq!(recorded, Some(0));
+    // An equal-sequence resend replays its slot row; the slot row precedes fences,
+    // so the retired epoch replays rather than answering FENCED.
+    applied(&store, earlier_replay.clone(), slot(8, 1));
+    // The slot row also precedes authority decoding, even when a later physical
+    // fault corrupts that authority.
     fixture
         .exec_drop(
             "UPDATE busbar_v4_records SET value=? WHERE namespace=? AND address_hash=?",
@@ -645,6 +680,6 @@ fn native_door_primitives_replay_and_serialization_boundaries() {
             ),
         )
         .unwrap();
-    applied(&store, earlier_replay);
-    println!("native v4 witness passed: metadata/reopen, receipts, full-key pages/range/generation, post-lock read/commit time, shared-lock retirement barrier");
+    applied(&store, earlier_replay, slot(8, 1));
+    println!("native v4 witness passed: metadata/reopen, slot-row replay, full-key pages/range/generation, post-lock read/commit time, shared-lock retirement barrier");
 }

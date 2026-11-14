@@ -18,7 +18,7 @@ pub(super) const RESERVED_TABLES: &[&str] = &[
     "busbar_upgrade_control",
     "busbar_v4_meta",
     "busbar_v4_records",
-    "busbar_v4_receipts",
+    "busbar_v4_slots",
 ];
 const CONTROL: &str = "busbar_upgrade_control";
 const CONTROL_DDL: &str = "CREATE TABLE busbar_upgrade_control (k BINARY(1) NOT NULL PRIMARY KEY, payload LONGBLOB NOT NULL) ENGINE=InnoDB";
@@ -69,7 +69,8 @@ pub struct Upgrade {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Selection {
-    pub receipt: [u8; 32],
+    /// The host-computed phase digest (decision 185), written once.
+    pub phase_digest: [u8; 32],
     pub checkpoint: [u8; 32],
 }
 
@@ -111,7 +112,7 @@ fn decode(bytes: &[u8]) -> Result<Upgrade, Error> {
             .activation
             .iter()
             .chain(row.completed.iter())
-            .any(|s| s.receipt == [0; 32] || s.checkpoint == [0; 32])
+            .any(|s| s.phase_digest == [0; 32] || s.checkpoint == [0; 32])
     {
         return Err(Error::Corrupt);
     }
@@ -495,7 +496,7 @@ pub(crate) fn selector_digest(row: &Upgrade) -> Result<[u8; 32], Error> {
     hash.update(b"mysql.native.selector.v1\0");
     hash.update(row.target);
     hash.update(source_digest(row));
-    hash.update(selected.receipt);
+    hash.update(selected.phase_digest);
     hash.update(selected.checkpoint);
     Ok(hash.finalize().into())
 }

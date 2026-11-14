@@ -53,11 +53,11 @@ large_stack_arrays = "deny"
 large_futures = "deny"
 
 [workspace.dependencies]
-busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "e44cb316aeeda55030a6f36cf8d1396eac6eaee9" }
-busbar-plugin-loader = { git = "https://github.com/GetBusbar/busbar", rev = "e44cb316aeeda55030a6f36cf8d1396eac6eaee9" }
-"busbar-core-connector" = { "git" = "https://github.com/GetBusbar/busbar", "rev" = "92601152796081efe686ee2b211d3eed20eff7a1" }
-"busbar-transport-tcp" = { "git" = "https://github.com/GetBusbar/busbar-transport-tcp", "rev" = "df4852895f92f0282b895fdcaf889943dcfd9785" }
-# busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
+busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "7aeb81c0e5da9c3cf517a051224e926a83604663" }
+busbar-plugin-loader = { git = "https://github.com/GetBusbar/busbar", rev = "7aeb81c0e5da9c3cf517a051224e926a83604663" }
+"busbar-core-connector" = { git = "https://github.com/GetBusbar/busbar", rev = "7aeb81c0e5da9c3cf517a051224e926a83604663" }
+"busbar-transport-tcp" = { git = "https://github.com/GetBusbar/busbar-transport-tcp", rev = "35c4d0c482a26a9f3fa58f1875a54c487e4ef556" }
+# busbar's root [workspace.dependencies], third-party rows, at 892773b8ed5d0cc78694bbcf5a10d89346ad61e6
 arc-swap = "1"
 async-trait = "0.1"
 aws-lc-sys = { version = "=0.47.0", default-features = false }

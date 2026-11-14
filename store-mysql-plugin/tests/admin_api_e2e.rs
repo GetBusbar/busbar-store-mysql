@@ -3,7 +3,7 @@
 
 //! Installs the actual plugin over HTTP, restarts with a fresh native target,
 //! mints a key and credential, then checks the HTTP result and physical records
-//! and receipts independently through MySQL.
+//! and slot rows independently through MySQL.
 
 mod common;
 
@@ -365,7 +365,7 @@ fn install_over_admin_api_then_mint_a_key_and_verify_mysql_directly() {
         let tables: u64 = schema_observer
             .query_first(
                 "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE()
-             AND table_name IN ('busbar_v4_meta','busbar_v4_records','busbar_v4_receipts')",
+             AND table_name IN ('busbar_v4_meta','busbar_v4_records','busbar_v4_slots')",
             )
             .unwrap()
             .unwrap();
@@ -401,10 +401,6 @@ fn install_over_admin_api_then_mint_a_key_and_verify_mysql_directly() {
 
     let records_before: u64 = schema_observer
         .query_first("SELECT COUNT(*) FROM busbar_v4_records")
-        .unwrap()
-        .unwrap();
-    let receipts_before: u64 = schema_observer
-        .query_first("SELECT COUNT(*) FROM busbar_v4_receipts")
         .unwrap()
         .unwrap();
 
@@ -467,13 +463,14 @@ fn install_over_admin_api_then_mint_a_key_and_verify_mysql_directly() {
         .query_first("SELECT COUNT(*) FROM busbar_v4_records")
         .unwrap()
         .unwrap();
-    let receipts: u64 = schema_observer
-        .query_first("SELECT COUNT(*) FROM busbar_v4_receipts")
+    // Slot rows are per (writer, queue slot), reused in place: bounded, not per request.
+    let slots: u64 = schema_observer
+        .query_first("SELECT COUNT(*) FROM busbar_v4_slots")
         .unwrap()
         .unwrap();
     assert!(
-        records > records_before && receipts > receipts_before,
-        "confirmed identity publication has native records and receipts"
+        records > records_before && slots > 0,
+        "confirmed identity publication has native records and the live writer's slot rows"
     );
 
     drop(guard2);
