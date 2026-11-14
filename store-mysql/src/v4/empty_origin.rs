@@ -192,10 +192,7 @@ pub(super) async fn empty(conn: &mut Conn) -> Result<bool> {
             "busbar_v4_records",
             "SELECT COUNT(*) FROM busbar_v4_records",
         ),
-        (
-            "busbar_v4_receipts",
-            "SELECT COUNT(*) FROM busbar_v4_receipts",
-        ),
+        ("busbar_v4_slots", "SELECT COUNT(*) FROM busbar_v4_slots"),
     ] {
         if tables.iter().any(|name| name == table) {
             super::schema::verify(conn, table).await?;

@@ -15,6 +15,7 @@ pub(crate) const ER_DUP_ENTRY: u16 = 1062;
 
 mod credentials;
 pub(crate) mod legacy;
+mod query_hash;
 // busbar:request-path
 #[cfg_attr(
     not(test),

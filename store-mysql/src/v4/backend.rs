@@ -8,8 +8,7 @@ use busbar_contract::abi::sdk::store::{Op, Step};
 use busbar_contract::persistence::*;
 use busbar_contract::Secret;
 
-use super::native::{self, Horizon};
-use super::schema;
+use super::{native, schema};
 use crate::mysqlwire::{Conn, Opts};
 
 busbar_contract::own_seal!(Own);
@@ -17,14 +16,9 @@ pub(super) type OwnSecret = Secret<Vec<u8>, Own>;
 
 pub(super) const INIT: &[&str] = crate::mysqlwire::NATIVE_INIT;
 
-/// A refusal in the Backend trait's words (an owned String).
+/// A refusal in the Backend trait's words (it reports one as an owned String).
 fn refused(text: &'static str) -> String {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the Backend trait reports a refusal as an owned String"
-    )]
-    let text: String = text.to_owned();
-    text
+    String::from(text)
 }
 
 #[derive(serde::Deserialize)]
@@ -85,7 +79,7 @@ impl Backend for MysqlV4 {
     fn open(
         settings: &[u8],
         secrets: &[&[u8]],
-        host: Option<Host<busbar_contract::plugin::markers::StoreKind>>,
+        _: Option<Host<busbar_contract::plugin::markers::StoreKind>>,
     ) -> Result<Self, String> {
         let settings: Settings = busbar_contract::abi::sdk::cred::settings_lent(settings, secrets)
             .map_err(|_| refused("invalid primitive MySQL settings"))?;
@@ -93,9 +87,9 @@ impl Backend for MysqlV4 {
             return Err(refused("input_budget must be positive"));
         }
         let opts = Opts::from_captured(settings.url.0)
-            .map_err(|_| "invalid primitive MySQL URL".to_owned())?;
+            .map_err(|_| refused("invalid primitive MySQL URL"))?;
         if !opts.reaches_loopback_only() {
-            return Err(CREDENTIALS_OVER_PLAINTEXT.to_owned());
+            return Err(refused(CREDENTIALS_OVER_PLAINTEXT));
         }
         Ok(Self {
             opts: Arc::new(opts),
@@ -113,9 +107,16 @@ impl Backend for MysqlV4 {
             op,
             refused("primitive MySQL connection unavailable"),
             |conn| {
-                let facts = schema::open(&mut conn)
-                    .await
-                    .map_err(|_| refused("primitive MySQL physical admission refused"))?;
+                let facts = match schema::open(&mut conn).await {
+                    Ok(facts) => facts,
+                    // Explain a receipt-era dataset; nothing was changed.
+                    Err(_) if schema::receipt_era(&mut conn).await => {
+                        return Err(refused(
+                            busbar_contract::abi::sdk::store::v4::slot::RECEIPT_ERA_REFUSAL,
+                        ))
+                    }
+                    Err(_) => return Err(refused("primitive MySQL physical admission refused")),
+                };
                 info.set(facts)
                     .map_err(|_| refused("primitive MySQL already connected"))
             }

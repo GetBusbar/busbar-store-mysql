@@ -21,7 +21,6 @@ pub(super) fn split_url(
         Some(a) if strict.is_some() && !rest[..a].contains(['/', '#']) => PasswordAt::Userinfo,
         _ => PasswordAt::UserinfoUnencoded,
     };
-    // busbar:expect(bp::fresh_buffer, reason = "config: the public URL text is built once, when the settings are captured")
     let mut public = String::with_capacity(text.len());
     public.push_str(head);
     let mut password = None;
@@ -111,11 +110,12 @@ fn decode_with(s: &str, plus_is_space: bool) -> Bytes {
                 continue;
             }
         }
-        out.push(if plus_is_space && b[i] == b'+' {
+        let byte = if plus_is_space && b[i] == b'+' {
             b' '
         } else {
             b[i]
-        });
+        };
+        busbar_contract::secure::append(&mut out, &[byte]);
         i += 1;
     }
     out

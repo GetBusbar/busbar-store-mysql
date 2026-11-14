@@ -159,64 +159,56 @@ impl CredUrl {
             caps |= CLIENT_CONNECT_ATTRS;
         }
         let scramble = self.scramble(h.auth, h.nonce)?;
-        // The public bytes go in this thread's reused buffer: the prefix before the scramble,
-        // then (from `mid`) the suffix after it.
-        let response =
-            HANDSHAKE_PUBLIC.with_borrow_mut(|public| -> Result<SealedValue, Refused> {
-                public.clear();
-                public.extend_from_slice(&caps.to_le_bytes());
-                public.extend_from_slice(&h.max_packet.to_le_bytes());
-                public.push(h.collation);
-                public.extend_from_slice(&[0; 23]);
-                public.extend_from_slice(h.user);
-                public.push(0);
-                let mut suffix_nul = false;
-                if caps & CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA != 0 {
-                    lenenc(public, scramble.len() as u64);
-                } else if caps & CLIENT_SECURE_CONNECTION != 0 {
-                    let len = u8::try_from(scramble.len())
-                        .map_err(|_| Refused("the auth response does not fit a one-byte length"))?;
-                    public.push(len);
-                } else {
-                    suffix_nul = true;
-                }
-                let mid = public.len();
-                if suffix_nul {
-                    public.push(0);
-                }
-                if let Some(db) = h.database {
-                    public.extend_from_slice(db);
-                    public.push(0);
-                }
-                public.extend_from_slice(h.auth.name());
-                public.push(0);
-                if !h.attrs.is_empty() {
-                    let total: u64 = h
-                        .attrs
-                        .iter()
-                        .map(|(k, v)| {
-                            lenenc_len(k.len() as u64)
-                                + k.len() as u64
-                                + lenenc_len(v.len() as u64)
-                                + v.len() as u64
-                        })
-                        .sum();
-                    lenenc(public, total);
-                    for (key, value) in h.attrs {
-                        lenenc(public, key.len() as u64);
-                        public.extend_from_slice(key);
-                        lenenc(public, value.len() as u64);
-                        public.extend_from_slice(value);
-                    }
-                }
-                let (prefix, suffix) = public.split_at(mid);
-                Ok(SealedValue::compose(&[
-                    Part::Public(prefix),
-                    Part::Value(&scramble),
-                    Part::Public(suffix),
-                ]))
-            })?;
-        mysql_packet(h.seq, &response)
+        let mut prefix = Vec::new();
+        prefix.extend_from_slice(&caps.to_le_bytes());
+        prefix.extend_from_slice(&h.max_packet.to_le_bytes());
+        prefix.push(h.collation);
+        prefix.extend_from_slice(&[0; 23]);
+        prefix.extend_from_slice(h.user);
+        prefix.push(0);
+        let mut suffix = Vec::new();
+        if caps & CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA != 0 {
+            lenenc(&mut prefix, scramble.len() as u64);
+        } else if caps & CLIENT_SECURE_CONNECTION != 0 {
+            let len = u8::try_from(scramble.len())
+                .map_err(|_| Refused("the auth response does not fit a one-byte length"))?;
+            prefix.push(len);
+        } else {
+            suffix.push(0);
+        }
+        if let Some(db) = h.database {
+            suffix.extend_from_slice(db);
+            suffix.push(0);
+        }
+        suffix.extend_from_slice(h.auth.name());
+        suffix.push(0);
+        if !h.attrs.is_empty() {
+            let total: u64 = h
+                .attrs
+                .iter()
+                .map(|(k, v)| {
+                    lenenc_len(k.len() as u64)
+                        + k.len() as u64
+                        + lenenc_len(v.len() as u64)
+                        + v.len() as u64
+                })
+                .sum();
+            lenenc(&mut suffix, total);
+            for (key, value) in h.attrs {
+                lenenc(&mut suffix, key.len() as u64);
+                suffix.extend_from_slice(key);
+                lenenc(&mut suffix, value.len() as u64);
+                suffix.extend_from_slice(value);
+            }
+        }
+        mysql_packet(
+            h.seq,
+            &SealedValue::compose(&[
+                Part::Public(&prefix),
+                Part::Value(&scramble),
+                Part::Public(&suffix),
+            ]),
+        )
     }
 
     pub(crate) fn mysql_auth_switch_response(

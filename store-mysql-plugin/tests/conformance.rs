@@ -177,24 +177,3 @@ fn a_store_library_loaded_as_another_kind_is_refused() {
         dispatch::load_dropped::<dispatch::kinds::secret::Secret>(&library, &stated, bind).is_err()
     );
 }
-
-/// Core's `PersistenceBackend::commit` takes a `CommitKey` (LINT-RULES R9): a test that drives
-/// the loaded backend directly commits with the dev-only test key.
-trait CommitForTest {
-    fn commit_for_test(
-        &self,
-        candidate: busbar_contract::persistence::PreparedCandidate,
-    ) -> busbar_contract::persistence::Call<'_, busbar_contract::persistence::Decision>;
-}
-
-impl<T: busbar_contract::persistence::PersistenceBackend + ?Sized> CommitForTest for T {
-    fn commit_for_test(
-        &self,
-        candidate: busbar_contract::persistence::PreparedCandidate,
-    ) -> busbar_contract::persistence::Call<'_, busbar_contract::persistence::Decision> {
-        self.commit(
-            candidate,
-            busbar_contract::persistence::CommitKey::for_tests(),
-        )
-    }
-}
