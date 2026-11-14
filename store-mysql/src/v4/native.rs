@@ -580,11 +580,11 @@ pub(super) async fn commit(
     request: &PreparedCandidate<Own>,
 ) -> Result<Committed<Own>> {
     let candidate = request.candidate();
-    if candidate.validate().is_err() || candidate.id.dataset != info.dataset {
+    if candidate.id.dataset != info.dataset {
         return Err(Failure::Refused);
     }
     schema::posture(conn).await?;
-    let bootstrap = control::initialization(candidate, info.dataset);
+    let bootstrap = control::initialization(request, info.dataset);
     ahead(
         conn,
         lock_sql(bootstrap || changes_control(candidate, control::DATASET_KEY)),
@@ -630,7 +630,7 @@ async fn apply(
     // waiting for a prior writer's shared authority lock: that writer still needs
     // to insert its receipt. Only locator hashes are read here; full-key/content
     // checks and all authority validation remain after matching receipt replay.
-    let bootstrap = control::initialization(candidate, info.dataset);
+    let bootstrap = control::initialization(request, info.dataset);
     let root_at = address(control::NAMESPACE, control::DATASET_KEY);
     let root_exclusive = bootstrap || changes_control(candidate, control::DATASET_KEY);
     let mut writer_locks = BTreeMap::from([(id.writer, bootstrap)]);
