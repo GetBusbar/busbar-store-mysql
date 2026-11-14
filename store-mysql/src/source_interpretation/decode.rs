@@ -204,35 +204,7 @@ const USAGE_SCOPED: &[&str] = &[
     "bucket_scope",
 ];
 
-/// The most cells a historical row this reader interprets may carry (every table it reads has
-/// fewer columns).
-pub(super) const MAX_CELLS: usize = 32;
-
-/// A historical row's cells, read once into a fixed array (no per-row allocation).
-pub(super) struct Cells<'a> {
-    cells: [Cell<'a>; MAX_CELLS],
-    len: usize,
-}
-impl<'a> Cells<'a> {
-    /// The cells of `row`, or `None` when it carries more than [`MAX_CELLS`].
-    pub(super) fn read(row: Row<'a>) -> Option<Self> {
-        let len = row.cells().len();
-        if len > MAX_CELLS {
-            return None;
-        }
-        let mut cells = [Cell::Null; MAX_CELLS];
-        for (slot, cell) in cells.iter_mut().zip(row.cells()) {
-            *slot = cell;
-        }
-        Some(Self { cells, len })
-    }
-    /// The cell at column `at`.
-    pub(super) fn get(&self, at: usize) -> Option<Cell<'a>> {
-        self.cells[..self.len].get(at).copied()
-    }
-}
-
-struct Columns<'a, 'b, C> {
+struct Columns<'a, 'b> {
     unsigned: bool,
     decimal: bool,
     names: &'b [C],
@@ -249,7 +221,11 @@ impl<'a, 'b, C: AsRef<str>> Columns<'a, 'b, C> {
         {
             return Err(Error::Columns);
         }
-        let values = Cells::read(row).ok_or(Error::Columns)?;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "boot: a historical row's cells are read once, while the upgrade interprets the source"
+        )]
+        let values: Vec<Cell<'a>> = row.cells().collect();
         Ok(Self {
             unsigned,
             decimal: false,
@@ -258,11 +234,13 @@ impl<'a, 'b, C: AsRef<str>> Columns<'a, 'b, C> {
         })
     }
     fn cell(&self, name: &str) -> Cell<'a> {
-        self.names
+        // busbar:expect(bp::state_scan, reason = "boot: a historical row's columns are looked up while the upgrade interprets the source")
+        let at = self
+            .names
             .iter()
-            .position(|n| n.as_ref() == name)
-            .and_then(|at| self.values.get(at))
-            .expect("validated columns")
+            .position(|n| *n == name)
+            .expect("validated columns");
+        self.values[at]
     }
     fn bytes(&self, name: &str) -> Result<&'a [u8], Error> {
         match self.cell(name) {
@@ -272,9 +250,14 @@ impl<'a, 'b, C: AsRef<str>> Columns<'a, 'b, C> {
     }
     /// A text column, copied into the text the interpreted record owns.
     fn text(&self, name: &str) -> Result<String, Error> {
-        std::str::from_utf8(self.bytes(name)?)
-            .map(String::from)
-            .map_err(|_| Error::Type)
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "boot: a historical text column is copied once, while the upgrade interprets the source"
+        )]
+        let text: Result<String, Error> = std::str::from_utf8(self.bytes(name)?)
+            .map(str::to_owned)
+            .map_err(|_| Error::Type);
+        text
     }
     fn optional_text(&self, name: &str) -> Result<Option<String>, Error> {
         if self.cell(name) == Cell::Null {
@@ -348,7 +331,12 @@ impl<'a, 'b, C: AsRef<str>> Columns<'a, 'b, C> {
         .into_iter()
         .zip(RESERVED_UNITS)
         {
-            values.insert(String::from(unit), self.quantity(column)?);
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "boot: a historical usage unit is named once, while the upgrade interprets the source"
+            )]
+            let unit: String = unit.to_owned();
+            values.insert(unit, self.quantity(column)?);
         }
         Ok(values)
     }
@@ -430,14 +418,10 @@ pub fn decode<'a, C: AsRef<str>>(
         } else {
             Some(c.json("allowed_pools")?)
         };
-        // Each pool becomes a scope.
-        let allowed_scopes = pools.map(|pools| {
-            let mut scopes = Vec::with_capacity(pools.len());
-            for pool in pools {
-                scopes.push(ScopeRef::pool(pool));
-            }
-            scopes
-        });
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "boot: a historical key's pools are read once, while the upgrade interprets the source"
+        )]
         let mut key = VirtualKey {
             id: c.text("id")?,
             generation_hash: c.text("generation_hash")?,

@@ -108,10 +108,10 @@ fn candidate(
     })
     .unwrap()
 }
-fn applied(store: &LoadedPersistence, candidate: PreparedCandidate) {
-    let expected = candidate.candidate().result.clone();
-    match run(store.commit_for_test(candidate)) {
-        Ok(Decision::Applied(result)) => assert_eq!(result, expected),
+fn applied(store: &LoadedPersistence, candidate: PreparedCandidate, key: CommitKey) {
+    match run(store.commit(candidate, key)) {
+        // Results are never echoed: an Applied answer carries no bytes.
+        Ok(Decision::Applied(result)) => assert_eq!(result, Secret::new(Vec::new())),
         other => panic!("expected native Applied, got {other:?}"),
     }
 }
@@ -367,17 +367,22 @@ fn native_door_primitives_replay_and_serialization_boundaries() {
     ));
     let generation_at = at(control::GENERATION_NAMESPACE, &namespace.0);
     assert!(matches!(
-        run(store.commit_for_test(candidate(
-            info,
-            4,
-            1,
-            vec![Predicate {
-                address: generation_at.clone(),
-                expected: ExpectedValue::Exact(Secret::new(old_generation.to_le_bytes().to_vec()))
-            }],
-            vec![put(at(namespace, b"guarded"), b"x")],
-            None
-        ))),
+        run(store.commit(
+            candidate(
+                info,
+                4,
+                1,
+                vec![Predicate {
+                    address: generation_at.clone(),
+                    expected: ExpectedValue::Exact(Secret::new(
+                        old_generation.to_le_bytes().to_vec()
+                    ))
+                }],
+                vec![put(at(namespace, b"guarded"), b"x")],
+                None
+            ),
+            slot(4, 1)
+        )),
         Ok(Decision::ConditionConflict)
     ));
     applied(
@@ -485,7 +490,8 @@ fn native_door_primitives_replay_and_serialization_boundaries() {
     );
     let worker = store.clone();
     let (sent, received) = mpsc::channel();
-    let join = std::thread::spawn(move || sent.send(run(worker.commit_for_test(delayed))).unwrap());
+    let join =
+        std::thread::spawn(move || sent.send(run(worker.commit(delayed, slot(6, 1)))).unwrap());
     std::thread::sleep(Duration::from_millis(200));
     assert!(
         matches!(received.try_recv(), Err(mpsc::TryRecvError::Empty)),
@@ -566,7 +572,7 @@ fn native_door_primitives_replay_and_serialization_boundaries() {
     let worker = store.clone();
     let (sent, received) = mpsc::channel();
     let earlier =
-        std::thread::spawn(move || sent.send(run(worker.commit_for_test(delayed))).unwrap());
+        std::thread::spawn(move || sent.send(run(worker.commit(delayed, slot(8, 1)))).unwrap());
     let earlier_thread = native_wait(&mut observer, &generation_at, "SELECT raw_key,value");
     let retired = control::Writer {
         retired_through: 1,
@@ -590,9 +596,10 @@ fn native_door_primitives_replay_and_serialization_boundaries() {
     );
     let worker = reopened.clone();
     let (sent_retired, received_retired) = mpsc::channel();
+    let retire_key = self_fenced(&retirement);
     let retiring = std::thread::spawn(move || {
         sent_retired
-            .send(run(worker.commit_for_test(retirement)))
+            .send(run(worker.commit(retirement, retire_key)))
             .unwrap()
     });
     std::thread::sleep(Duration::from_millis(200));
@@ -637,15 +644,18 @@ fn native_door_primitives_replay_and_serialization_boundaries() {
     earlier.join().unwrap();
     retiring.join().unwrap();
     assert!(matches!(
-        run(store.commit_for_test(candidate(
-            info,
-            10,
-            1,
-            vec![],
-            vec![put(at(namespace, b"too-late"), b"x")],
-            None
-        ))),
-        Ok(Decision::ExpiredUnknown)
+        run(store.commit(
+            candidate(
+                info,
+                10,
+                1,
+                vec![],
+                vec![put(at(namespace, b"too-late"), b"x")],
+                None
+            ),
+            slot(10, 1)
+        )),
+        Ok(Decision::Fenced)
     ));
     // The retired epoch's send wrote nothing: no slot row was recorded for it.
     let recorded: Option<u64> = observer

@@ -61,7 +61,7 @@ async fn applied(store: &dyn PersistenceBackend, candidate: p::PreparedCandidate
         ),
     };
     assert!(
-        matches!(store.commit_for_test(candidate).await.unwrap(),p::Decision::Applied(result) if result==expected)
+        matches!(store.commit(candidate, key).await.unwrap(),p::Decision::Applied(result) if result==Secret::new(Vec::new()))
     );
 }
 fn prepared(url: &str) -> LoadedPrepared {

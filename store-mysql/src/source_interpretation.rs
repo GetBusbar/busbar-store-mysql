@@ -77,9 +77,17 @@ pub(crate) fn interpret<O: OwnerSeal>(
     }
     let profile = profile(physical)?;
     let role = AccountingRole::Fragment;
-    let columns = table.columns.as_slice();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "boot: a source table's column names are listed once per row, while the upgrade interprets the source"
+    )]
+    let columns: Vec<&str> = table.columns.iter().map(String::as_str).collect();
     let row = Row::decode(bytes).map_err(|_| Error::Corrupt)?;
-    let decoded = decode::decode(profile, &table.name, columns, row).map_err(corrupt)?;
+    let decoded = decode::decode(profile, &table.name, &columns, row).map_err(corrupt)?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "boot: a credential's envelope is copied once, while the upgrade interprets the source"
+    )]
     let fact = match decoded {
         HistoricalRow::Key { key, updated_at } => HistoricalFact::Key {
             value: key,
@@ -159,7 +167,11 @@ pub(crate) fn interpret<O: OwnerSeal>(
     group.update(b"mysql.interpreted-row/1\0");
     group.update(&original.table.to_le_bytes());
     group.update(original.native_key.expose_own(owner));
-    let group = Vec::from(group.finish());
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "boot: a row's group digest is kept once, while the upgrade interprets the source"
+    )]
+    let group: Vec<u8> = group.finish().to_vec();
     Ok(SourceChunk {
         reader: descriptor(physical)?,
         family: fact.family(),
@@ -179,7 +191,11 @@ fn archival<O: OwnerSeal>(
     columns: &[String],
     row: Row<'_>,
 ) -> Result<HistoricalFact<O>, Error> {
-    let values = decode::Cells::read(row).ok_or(Error::Corrupt)?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "boot: an archived row's cells are read once, while the upgrade interprets the source"
+    )]
+    let values: Vec<Cell<'_>> = row.cells().collect();
     let cell = |name: &str| -> Result<Cell<'_>, Error> {
         columns
             .iter()
@@ -213,7 +229,10 @@ fn archival<O: OwnerSeal>(
             _ => Err(Error::Corrupt),
         }
     };
-    // The archived fact owns copies of the row's fields.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "boot: an archived row's fields are copied once, while the upgrade interprets the source"
+    )]
     let fact = match table {
         "store_records" => HistoricalFact::Record {
             schema: String::from(text("schema_id")?),

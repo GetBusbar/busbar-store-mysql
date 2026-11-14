@@ -4,11 +4,8 @@ use busbar_contract::abi::sdk::chip::{
     rsa_public_key_sha256, CredentialPart as Part, Digest, Refused, SealedValue,
 };
 use busbar_contract::abi::sdk::cred::Seal;
-
-thread_local! {
-    /// A handshake response's public bytes, reused by every handshake on this thread.
-    static HANDSHAKE_PUBLIC: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-}
+use mysql_common::io::WriteMysqlExt;
+use mysql_common::misc::lenenc_int_len as lenenc_len;
 /// RULING S4: a MySQL server asked for `mysql_clear_password`.
 pub(crate) const MYSQL_CLEAR_REFUSED: Refused = Refused(
     "the server asked for mysql_clear_password (the password in clear), which the operator's URL \

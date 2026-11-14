@@ -43,12 +43,22 @@ impl OldVerifier {
         if nonce.len() < 8 {
             return Err(Refused("mysql_old_password requires an eight-byte nonce"));
         }
-        // One allocation (eight scramble bytes and the NUL), so no unwiped copy is left behind.
-        let mut out = Zeroizing::new(Vec::with_capacity(9));
+        // Its exact size up front, so the wiping buffer never grows (LINT-RULES LR-117).
+        let mut out = Zeroizing::new(vec![0_u8; if self.empty { 0 } else { 9 }]);
         if !self.empty {
-            let scramble = Zeroizing::new(scramble_323_from_verifier(&nonce[..8], *self.words));
-            out.extend_from_slice(&scramble[..]);
-            out.push(0);
+            const MAX: u32 = 0x3fff_ffff;
+            let hm = hash_323(&nonce[..8]);
+            let mut seeds =
+                Zeroizing::new([(self.words[0] ^ hm[0]) % MAX, (self.words[1] ^ hm[1]) % MAX]);
+            for byte in &mut out[..8] {
+                let random = random_323(&mut seeds);
+                *byte = ((*random * 31.0).floor() + 64.0) as u8;
+            }
+            let random = random_323(&mut seeds);
+            let extra = Zeroizing::new((*random * 31.0).floor() as u8);
+            for byte in &mut out[..8] {
+                *byte ^= *extra;
+            }
         }
         Ok(Cred::captured(out)
             .require_secure_if(self.secure || secure_required)
