@@ -489,11 +489,56 @@ pub(super) async fn scan(conn: &mut Conn, info: BackendInfo, request: &Scan) -> 
     })
 }
 
-/// The fixed Finish compare-and-write (decision 185): the host verified the proof and
-/// decided the phase digest; the store neither decodes the marker nor computes a digest.
-/// A filled slot replays an equal digest with no write and refuses another. An empty
-/// slot (a Complete also needs the Activation slot) requires the stored checkpoint and
-/// marker bytes to hash to the supplied digests, then takes the phase digest.
+struct Receipt {
+    fingerprint: [u8; 32],
+    writer_epoch: u64,
+    execution_epoch: u64,
+    time: u64,
+    result: OwnSecret,
+}
+fn decode_receipt(payload: Vec<u8>) -> Result<Receipt> {
+    let mut payload = Zeroizing::new(payload);
+    if payload.len() < 64 || &payload[..8] != RECEIPT_PREFIX {
+        return Err(Failure::Corrupt);
+    }
+    let fingerprint = payload[8..40].try_into().map_err(|_| Failure::Corrupt)?;
+    let writer_epoch =
+        u64::from_le_bytes(payload[40..48].try_into().map_err(|_| Failure::Corrupt)?);
+    let execution_epoch =
+        u64::from_le_bytes(payload[48..56].try_into().map_err(|_| Failure::Corrupt)?);
+    let time = u64::from_le_bytes(payload[56..64].try_into().map_err(|_| Failure::Corrupt)?);
+    if writer_epoch == 0 || execution_epoch == 0 {
+        return Err(Failure::Corrupt);
+    }
+    let result = OwnSecret::held(payload.split_off(64));
+    Ok(Receipt {
+        fingerprint,
+        writer_epoch,
+        execution_epoch,
+        time,
+        result,
+    })
+}
+fn receipt_bytes(request: &PreparedCandidate<Own>, time: u64) -> Result<Zeroizing<Vec<u8>>> {
+    let candidate = request.candidate();
+    let size = 64usize
+        .checked_add(bytes(&candidate.result).len())
+        .ok_or(Failure::Overloaded)?;
+    let mut payload = Zeroizing::new(Vec::new());
+    payload
+        .try_reserve_exact(size)
+        .map_err(|_| Failure::Overloaded)?;
+    busbar_contract::secure::append(&mut payload, RECEIPT_PREFIX);
+    busbar_contract::secure::append(&mut payload, &request.fingerprint());
+    busbar_contract::secure::append(&mut payload, &candidate.id.writer_epoch.to_le_bytes());
+    busbar_contract::secure::append(&mut payload, &candidate.id.execution_epoch.to_le_bytes());
+    busbar_contract::secure::append(&mut payload, &time.to_le_bytes());
+    busbar_contract::secure::append(&mut payload, bytes(&candidate.result));
+    Ok(payload)
+}
+
+/// Verify the original physical Applied receipt and current exact checkpoint in
+/// one transaction. The plugin does not interpret core checkpoint contents.
 pub(super) async fn finish_upgrade(
     conn: &mut Conn,
     row: &crate::legacy::lifecycle::Upgrade,

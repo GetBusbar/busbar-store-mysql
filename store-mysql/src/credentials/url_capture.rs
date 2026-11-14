@@ -106,16 +106,12 @@ fn decode_with(s: &str, plus_is_space: bool) -> Bytes {
     while i < b.len() {
         if b[i] == b'%' && i + 2 < b.len() {
             if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
-                out.push(h << 4 | l);
+                busbar_contract::secure::append(&mut out, &[h << 4 | l]);
                 i += 3;
                 continue;
             }
         }
-        out.push(if plus_is_space && b[i] == b'+' {
-            b' '
-        } else {
-            b[i]
-        });
+        busbar_contract::secure::append(&mut out, &[b[i]]);
         i += 1;
     }
     out
