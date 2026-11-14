@@ -13,6 +13,7 @@ pub(crate) const KEPT_CONNECTIONS: usize = 8;
 /// MySQL duplicate-key error, interpreted by the physical transport.
 pub(crate) const ER_DUP_ENTRY: u16 = 1062;
 
+mod clock;
 mod credentials;
 pub(crate) mod legacy;
 mod query_hash;

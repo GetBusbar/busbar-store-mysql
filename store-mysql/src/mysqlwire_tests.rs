@@ -205,7 +205,7 @@ fn a_lying_column_count_is_refused_not_an_allocation() {
     });
     assert!(matches!(
         run(conn.handle_result_set()),
-        Err(Error::DriverError(DriverError::UnexpectedPacket))
+        Err(Error::Driver(DriverError::UnexpectedPacket))
     ));
     assert!(conn.broken);
     server.join().unwrap();
@@ -219,7 +219,7 @@ fn a_column_count_above_mysqls_ceiling_is_refused_as_an_unexpected_packet() {
     });
     let got = run(conn.handle_result_set()).err();
     assert!(
-        matches!(got, Some(Error::DriverError(DriverError::UnexpectedPacket))),
+        matches!(got, Some(Error::Driver(DriverError::UnexpectedPacket))),
         "{got:?}"
     );
     assert!(conn.broken, "the connection must not be kept");
@@ -276,7 +276,7 @@ fn an_auth_switch_to_ed25519_is_refused_not_a_panic() {
     assert!(
         matches!(
             got,
-            Err(Error::DriverError(DriverError::UnknownAuthPlugin(ref n))) if n == "client_ed25519"
+            Err(Error::Driver(DriverError::UnknownAuthPlugin(ref n))) if n == "client_ed25519"
         ),
         "{got:?}"
     );
@@ -306,7 +306,7 @@ fn a_cleartext_switch_with_the_plugin_off_is_named_as_disabled() {
     assert!(
         matches!(
             got,
-            Err(Error::DriverError(DriverError::CleartextPluginDisabled))
+            Err(Error::Driver(DriverError::CleartextPluginDisabled))
         ),
         "{got:?}"
     );

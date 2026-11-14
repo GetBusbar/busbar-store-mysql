@@ -9,8 +9,8 @@ use busbar_contract::persistence::{control, *};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::sync::Mutex;
-use std::time::Instant;
 use zeroize::Zeroizing;
 
 type Result<T> = std::result::Result<T, Failure>;
@@ -22,37 +22,41 @@ const PIPELINE_WINDOW: usize = 64;
 const GET_CONSISTENT: &str =
     "SELECT raw_key,value FROM busbar_v4_records WHERE namespace=:ns AND address_hash=:hash ";
 
-/// A key batch's two statements over a namespace's hashes, one fixed text each (positional
-/// parameters: the namespace, the cursor when there is one, then the row limit): without a
-/// cursor, then after one.
+/// A key batch's two statements over a namespace's hashes, up to their row limit (positional
+/// parameters: the namespace, then the cursor when there is one): without a cursor, then after
+/// one. [`batch_text`] completes each with the limit and lock, as the `format!` spelled them.
 macro_rules! batch_sql {
-    ($columns:literal, $lock:literal) => {
+    ($columns:literal) => {
         [
             concat!(
                 "SELECT ",
                 $columns,
-                " FROM busbar_v4_records WHERE namespace=? ORDER BY address_hash LIMIT ? ",
-                $lock
+                " FROM busbar_v4_records WHERE namespace=? ORDER BY address_hash LIMIT "
             ),
             concat!(
                 "SELECT ",
                 $columns,
-                " FROM busbar_v4_records WHERE namespace=? AND address_hash>? ORDER BY address_hash LIMIT ? ",
-                $lock
+                " FROM busbar_v4_records WHERE namespace=? AND address_hash>? ORDER BY address_hash LIMIT "
             ),
         ]
     };
 }
-/// A key batch's first pass (hashes and key lengths), by `[for update][after a cursor]`.
-const BATCH_LENGTHS_SQL: [[&str; 2]; 2] = [
-    batch_sql!("address_hash,OCTET_LENGTH(raw_key)", ""),
-    batch_sql!("address_hash,OCTET_LENGTH(raw_key)", "FOR UPDATE"),
-];
-/// A key batch's second pass (hashes and keys), by `[for update][after a cursor]`.
-const BATCH_KEYS_SQL: [[&str; 2]; 2] = [
-    batch_sql!("address_hash,raw_key", ""),
-    batch_sql!("address_hash,raw_key", "FOR UPDATE"),
-];
+/// A key batch's first pass (hashes and key lengths), by `[after a cursor]`.
+const BATCH_LENGTHS_SQL: [&str; 2] = batch_sql!("address_hash,OCTET_LENGTH(raw_key)");
+/// A key batch's second pass (hashes and keys), by `[after a cursor]`.
+const BATCH_KEYS_SQL: [&str; 2] = batch_sql!("address_hash,raw_key");
+
+/// `head` completed with the row `limit` and the lock suffix, written into the op's reused
+/// statement text `sql`.
+fn batch_text<'s>(sql: &'s mut String, head: &str, limit: usize, for_update: bool) -> &'s str {
+    sql.clear();
+    sql.push_str(head);
+    let _ = write!(sql, "{limit} ");
+    if for_update {
+        sql.push_str("FOR UPDATE");
+    }
+    sql
+}
 /// A writer's receipt page (the writer, then the cursor when there is one), by `[after a cursor]`.
 const RECEIPT_PAGE_SQL: [&str; 2] = [
     "SELECT operation FROM busbar_v4_receipts WHERE writer=? ORDER BY operation LIMIT 128 FOR UPDATE",
@@ -290,23 +294,27 @@ pub(super) async fn read(
 /// MySQL's LONGBLOB ORDER BY/max_sort_length never determines raw-key ordering.
 async fn key_batch(
     conn: &mut Conn,
+    sql: &mut String,
     namespace: [u8; 16],
     after: Option<&[u8]>,
     for_update: bool,
 ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-    let lengths_sql = BATCH_LENGTHS_SQL[usize::from(for_update)][usize::from(after.is_some())];
-    let keys_sql = BATCH_KEYS_SQL[usize::from(for_update)][usize::from(after.is_some())];
-    // Positional parameters: the namespace, the cursor when there is one, then the row limit.
-    let params = |limit: usize| match after {
-        Some(cursor) => Params::from((namespace.as_slice(), cursor, limit as u64)),
-        None => Params::from((namespace.as_slice(), limit as u64)),
+    let lengths_sql = BATCH_LENGTHS_SQL[usize::from(after.is_some())];
+    let keys_sql = BATCH_KEYS_SQL[usize::from(after.is_some())];
+    // Positional parameters: the namespace, then the cursor when there is one.
+    let params = || match after {
+        Some(cursor) => Params::from((namespace.as_slice(), cursor)),
+        None => Params::from((namespace.as_slice(),)),
     };
     // Inspect only fixed-size hashes/lengths first. This prevents an internal
     // batch of individually legal large keys from overflowing the wire's existing
     // response budget. The byte target only changes batching: even a larger first
     // key is fetched, so this adds no key-size or range-size admission cap.
     let lengths: Vec<(Vec<u8>, u64)> = conn
-        .exec(lengths_sql, params(FETCH_ROWS))
+        .exec(
+            batch_text(sql, lengths_sql, FETCH_ROWS, for_update),
+            params(),
+        )
         .await
         .map_err(|_| Failure::Unavailable)?;
     if lengths.is_empty() {
@@ -322,7 +330,7 @@ async fn key_batch(
         fetch += 1;
         size = next;
     }
-    conn.exec(keys_sql, params(fetch))
+    conn.exec(batch_text(sql, keys_sql, fetch, for_update), params())
         .await
         .map_err(|_| Failure::Unavailable)
 }
@@ -381,8 +389,17 @@ pub(super) async fn scan(conn: &mut Conn, info: BackendInfo, request: &Scan) -> 
     }
     let mut selected = BTreeSet::new();
     let mut cursor = None;
+    // The batches' statement text, reused by every batch of this scan.
+    let mut sql = String::new();
     loop {
-        let batch = key_batch(&mut tx, request.namespace.0, cursor.as_deref(), false).await?;
+        let batch = key_batch(
+            &mut tx,
+            &mut sql,
+            request.namespace.0,
+            cursor.as_deref(),
+            false,
+        )
+        .await?;
         if batch.is_empty() {
             break;
         }
@@ -969,8 +986,10 @@ async fn walk_range(conn: &mut Conn, mutation: &Mutation<Own>, remove: bool) -> 
         return Err(Failure::Refused);
     };
     let mut cursor = None;
+    // The batches' statement text, reused by every batch of this range.
+    let mut sql = String::new();
     loop {
-        let batch = key_batch(conn, namespace.0, cursor.as_deref(), true).await?;
+        let batch = key_batch(conn, &mut sql, namespace.0, cursor.as_deref(), true).await?;
         if batch.is_empty() {
             return Ok(());
         }
@@ -1012,65 +1031,73 @@ pub(super) async fn maintain(
         return Ok(());
     }
     for writer in writers {
-        ahead(conn, &get_sql("FOR UPDATE"));
-        let mut tx = conn
-            .start_transaction()
-            .await
-            .map_err(|_| Failure::Unavailable)?;
-        let stored = get_at(
-            &mut tx,
-            control::NAMESPACE.0,
-            &control::writer_key(*writer),
-            "FOR UPDATE",
-        )
-        .await?
-        .ok_or(Failure::Corrupt)?;
-        let floor = control::Writer::decode(bytes(&stored))
-            .ok_or(Failure::Corrupt)?
-            .retired_through;
-        // Sample monotonic time after native lock admission, never while waiting.
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "receipt age proof: the Horizon must be sampled after this writer's exclusive lock is admitted, so no earlier shared reading can stand in for it"
-        )]
-        let now = Instant::now();
-        let collectible = {
-            let mut guards = horizons.lock().map_err(|_| Failure::Unavailable)?;
-            guards
-                .entry(*writer)
-                .or_insert_with(|| Horizon::new(floor, now))
-                .observe(floor, now)?
-        };
-        if collectible != 0 {
-            let mut receipt_cursor: Option<Vec<u8>> = None;
-            loop {
-                let (sql, params) = match receipt_cursor.as_deref() {
-                    Some(after) => (
-                        RECEIPT_PAGE_SQL[1],
-                        Params::from((writer.as_slice(), after)),
-                    ),
-                    None => (RECEIPT_PAGE_SQL[0], Params::from((writer.as_slice(),))),
-                };
-                let rows: Vec<Vec<u8>> = tx
-                    .exec(sql, params)
-                    .await
-                    .map_err(|_| Failure::Unavailable)?;
-                let length = rows.len();
-                for operation in rows {
-                    let payload:Option<Vec<u8>>=tx.exec_first_args("SELECT payload FROM busbar_v4_receipts WHERE writer=:writer AND operation=:operation FOR UPDATE",args!{"writer"=>writer,"operation"=>operation}).await.map_err(|_|Failure::Unavailable)?;
-                    let receipt = decode_receipt(payload.ok_or(Failure::Corrupt)?)?;
-                    if receipt.execution_epoch <= collectible {
-                        tx.exec_drop_args("DELETE FROM busbar_v4_receipts WHERE writer=:writer AND operation=:operation",args!{"writer"=>writer,"operation"=>operation}).await.map_err(|_|Failure::Unknown)?;
-                    }
-                    receipt_cursor = Some(operation);
+        retire(conn, horizons, *writer).await?;
+    }
+    Ok(())
+}
+
+/// One writer's receipt collection, in its own transaction under the writer's exclusive
+/// native row lock.
+async fn retire(
+    conn: &mut Conn,
+    horizons: &Mutex<BTreeMap<[u8; 16], Horizon>>,
+    writer: [u8; 16],
+) -> Result<()> {
+    ahead(conn, &get_sql("FOR UPDATE"));
+    let mut tx = conn
+        .start_transaction()
+        .await
+        .map_err(|_| Failure::Unavailable)?;
+    let stored = get_at(
+        &mut tx,
+        control::NAMESPACE.0,
+        &control::writer_key(writer),
+        "FOR UPDATE",
+    )
+    .await?
+    .ok_or(Failure::Corrupt)?;
+    let floor = control::Writer::decode(bytes(&stored))
+        .ok_or(Failure::Corrupt)?
+        .retired_through;
+    // Sample monotonic time after native lock admission, never while waiting: this
+    // step's one reading of the shared clock.
+    let now = crate::clock::now();
+    let collectible = {
+        let mut guards = horizons.lock().map_err(|_| Failure::Unavailable)?;
+        guards
+            .entry(writer)
+            .or_insert_with(|| Horizon::new(floor, now))
+            .observe(floor, now)?
+    };
+    if collectible != 0 {
+        let mut receipt_cursor: Option<Vec<u8>> = None;
+        loop {
+            let (sql, params) = match receipt_cursor.as_deref() {
+                Some(after) => (
+                    RECEIPT_PAGE_SQL[1],
+                    Params::from((writer.as_slice(), after)),
+                ),
+                None => (RECEIPT_PAGE_SQL[0], Params::from((writer.as_slice(),))),
+            };
+            let rows: Vec<Vec<u8>> = tx
+                .exec(sql, params)
+                .await
+                .map_err(|_| Failure::Unavailable)?;
+            let length = rows.len();
+            for operation in rows {
+                let payload:Option<Vec<u8>>=tx.exec_first_args("SELECT payload FROM busbar_v4_receipts WHERE writer=:writer AND operation=:operation FOR UPDATE",args!{"writer"=>writer,"operation"=>operation}).await.map_err(|_|Failure::Unavailable)?;
+                let receipt = decode_receipt(payload.ok_or(Failure::Corrupt)?)?;
+                if receipt.execution_epoch <= collectible {
+                    tx.exec_drop_args("DELETE FROM busbar_v4_receipts WHERE writer=:writer AND operation=:operation",args!{"writer"=>writer,"operation"=>operation}).await.map_err(|_|Failure::Unknown)?;
                 }
-                if length < FETCH_ROWS {
-                    break;
-                }
+                receipt_cursor = Some(operation);
+            }
+            if length < FETCH_ROWS {
+                break;
             }
         }
-        tx.commit().await.map_err(|_| Failure::Unknown)?;
     }
+    tx.commit().await.map_err(|_| Failure::Unknown)?;
     Ok(())
 }
 

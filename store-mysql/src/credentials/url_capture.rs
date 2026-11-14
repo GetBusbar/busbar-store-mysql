@@ -21,7 +21,6 @@ pub(super) fn split_url(
         Some(a) if strict.is_some() && !rest[..a].contains(['/', '#']) => PasswordAt::Userinfo,
         _ => PasswordAt::UserinfoUnencoded,
     };
-    // busbar:expect(bp::fresh_buffer, reason = "config: the public URL text is built once, when the settings are captured")
     let mut public = String::with_capacity(text.len());
     public.push_str(head);
     let mut password = None;

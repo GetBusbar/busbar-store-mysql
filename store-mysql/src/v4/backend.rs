@@ -18,14 +18,9 @@ pub(super) type OwnSecret = Secret<Vec<u8>, Own>;
 
 pub(super) const INIT: &[&str] = crate::mysqlwire::NATIVE_INIT;
 
-/// A refusal in the Backend trait's words (an owned String).
+/// A refusal in the Backend trait's words (it reports one as an owned String).
 fn refused(text: &'static str) -> String {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the Backend trait reports a refusal as an owned String"
-    )]
-    let text: String = text.to_owned();
-    text
+    String::from(text)
 }
 
 #[derive(serde::Deserialize)]

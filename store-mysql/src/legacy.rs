@@ -1017,7 +1017,7 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(
-                matches!(refusal, crate::mysqlwire::Error::MySqlError(ref error) if error.code == 1792)
+                matches!(refusal, crate::mysqlwire::Error::MySql(ref error) if error.code == 1792)
             );
             let mut writer = Conn::open_tcp(&opts, init).await.unwrap();
             writer
