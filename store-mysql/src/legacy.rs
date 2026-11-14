@@ -746,7 +746,7 @@ impl Drop for WipingRows {
 /// MySQL's UUID and MariaDB's native UID are intentionally different identity kinds.
 pub(crate) async fn native_identity(conn: &mut Conn) -> Result<Vec<u8>, Error> {
     let rows: Vec<(String, Option<String>)> =
-        match conn.query("SELECT @@GLOBAL.server_uuid,DATABASE()").await {
+        match conn.query(crate::mysqlwire::IDENTITY_QUERY).await {
             Ok(rows) => rows,
             Err(error) if crate::mysqlwire::batching_refused(&error) => {
                 return native_identity_compat(conn).await;
