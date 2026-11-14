@@ -25,6 +25,7 @@ crate-type = ["rlib"]
 # The ONE busbar crate a plugin names (#40: contract only; DECISIONS #84 merged the plugin SDK into it
 # as `busbar_contract::abi::sdk`). Pinned by git rev to the busbar commit in `.busbar-ref`.
 busbar-contract = { workspace = true }
+foldhash = { workspace = true }
 zeroize = { workspace = true }
 tracing = { workspace = true }
 # THE MYSQL CLIENT PROTOCOL WITHOUT A SOCKET (busbar THE DESIGN, the connections section: the store

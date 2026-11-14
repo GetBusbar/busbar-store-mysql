@@ -192,7 +192,7 @@ impl Snapshot {
     /// Require the coordinator's registered native catalogue profile before reading
     /// payloads. The digest must come from a trusted migration edge, not a plan's
     /// unverified claim about its own source.
-    pub fn admit_catalogue(&mut self, registered: [u8; 32]) -> Result<(), Error> {
+    pub(crate) fn admit_catalogue(&mut self, registered: [u8; 32]) -> Result<(), Error> {
         if self.poisoned || registered != self.metadata.catalogue_digest {
             self.poisoned = true;
             return Err(Error::UnknownFormat);

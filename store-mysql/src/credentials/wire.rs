@@ -10,19 +10,19 @@ thread_local! {
     static HANDSHAKE_PUBLIC: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 /// RULING S4: a MySQL server asked for `mysql_clear_password`.
-pub const MYSQL_CLEAR_REFUSED: Refused = Refused(
+pub(crate) const MYSQL_CLEAR_REFUSED: Refused = Refused(
     "the server asked for mysql_clear_password (the password in clear), which the operator's URL \
      does not allow: add `enable_cleartext_plugin=true` to allow it",
 );
 
 /// RULING S4: a MySQL server asked for `mysql_old_password`.
-pub const MYSQL_OLD_REFUSED: Refused = Refused(
+pub(crate) const MYSQL_OLD_REFUSED: Refused = Refused(
     "the server asked for mysql_old_password (the pre-4.1 scramble), which the operator's URL \
      does not allow: add `secure_auth=false` to allow it",
 );
 
 /// RULING S5: the server's RSA key is not the one the operator pinned.
-pub const MYSQL_RSA_PIN_MISMATCH: Refused = Refused(
+pub(crate) const MYSQL_RSA_PIN_MISMATCH: Refused = Refused(
     "the MySQL server's RSA public key does not match the operator's `server_public_key_sha256` \
      pin, so the password was not sent: check the pin against the server's key",
 );
