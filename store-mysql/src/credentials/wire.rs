@@ -4,6 +4,8 @@ use busbar_contract::abi::sdk::chip::{
     rsa_public_key_sha256, CredentialPart as Part, Digest, Refused, SealedValue,
 };
 use busbar_contract::abi::sdk::cred::Seal;
+use mysql_common::io::WriteMysqlExt;
+use mysql_common::misc::lenenc_int_len as lenenc_len;
 /// RULING S4: a MySQL server asked for `mysql_clear_password`.
 pub const MYSQL_CLEAR_REFUSED: Refused = Refused(
     "the server asked for mysql_clear_password (the password in clear), which the operator's URL \
@@ -77,31 +79,9 @@ const CLIENT_PLUGIN_AUTH: u32 = 0x0008_0000;
 const CLIENT_CONNECT_ATTRS: u32 = 0x0010_0000;
 const CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA: u32 = 0x0020_0000;
 
+/// MySQL's length-encoded integer, appended (mysql_common's writer; a Vec write cannot fail).
 fn lenenc(out: &mut Vec<u8>, n: u64) {
-    match n {
-        0..=250 => out.push(n as u8),
-        251..=0xffff => {
-            out.push(0xfc);
-            out.extend_from_slice(&(n as u16).to_le_bytes());
-        }
-        0x1_0000..=0xff_ffff => {
-            out.push(0xfd);
-            out.extend_from_slice(&(n as u32).to_le_bytes()[..3]);
-        }
-        _ => {
-            out.push(0xfe);
-            out.extend_from_slice(&n.to_le_bytes());
-        }
-    }
-}
-
-fn lenenc_len(n: u64) -> u64 {
-    match n {
-        0..=250 => 1,
-        251..=0xffff => 3,
-        0x1_0000..=0xff_ffff => 4,
-        _ => 9,
-    }
+    let _ = out.write_lenenc_int(n);
 }
 
 fn mysql_packet(seq: u8, payload: &SealedValue) -> Result<Seal, Refused> {
