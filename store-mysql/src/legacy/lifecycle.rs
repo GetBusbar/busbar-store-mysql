@@ -151,11 +151,15 @@ pub(crate) async fn acquire(conn: &mut Conn) -> Result<(), Error> {
     Ok(())
 }
 
+/// Whether the upgrade control table exists ([`load`]'s first statement).
+pub(crate) const EXISTS_SQL: &str =
+    "SELECT COUNT(*) FROM information_schema.tables WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=:name";
+
 pub(crate) async fn load(conn: &mut Conn) -> Result<Option<Upgrade>, Error> {
-    let exists: Option<u64> = conn.exec_first(
-        "SELECT COUNT(*) FROM information_schema.tables WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=:name",
-        params!{"name" => CONTROL},
-    ).await.map_err(native)?;
+    let exists: Option<u64> = conn
+        .exec_first(EXISTS_SQL, params! {"name" => CONTROL})
+        .await
+        .map_err(native)?;
     match exists {
         Some(0) => Ok(None),
         Some(1) => {

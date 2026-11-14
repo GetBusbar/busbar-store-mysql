@@ -2,16 +2,22 @@
 //! Native InnoDB transactions; every locking prestate read survives until COMMIT.
 use super::backend::{Own, OwnSecret};
 use super::schema;
-use crate::mysqlwire::Conn;
+use crate::mysqlwire::{args, Conn};
 use busbar_contract::abi::sdk::store::v4::backend::{CommitSlot, Committed};
 use busbar_contract::abi::sdk::store::v4::slot::{SlotRow, Verdict};
 use busbar_contract::persistence::{control, *};
 use mysql_common::params;
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 type Result<T> = std::result::Result<T, Failure>;
 const FETCH_ROWS: usize = 128;
+/// The most page reads [`scan`] keeps in flight at once.
+const PIPELINE_WINDOW: usize = 64;
+/// `get` with no lock (a consistent read), as its `format!` spelled it.
+const GET_CONSISTENT: &str =
+    "SELECT raw_key,value FROM busbar_v4_records WHERE namespace=:ns AND address_hash=:hash ";
 
 fn hash_parts(namespace: [u8; 16], key: &[u8]) -> [u8; 32] {
     let mut digest = Sha256::new();
@@ -48,10 +54,80 @@ fn generation(value: Option<&[u8]>) -> Result<u64> {
     }
 }
 
+/// The statement text `format!("{prefix} {lock}")` spelled, static for the three locks used.
+fn locked(
+    lock: &str,
+    [plain, share, update]: [&'static str; 3],
+    prefix: &str,
+) -> Cow<'static, str> {
+    match lock {
+        "" => Cow::Borrowed(plain),
+        "LOCK IN SHARE MODE" => Cow::Borrowed(share),
+        "FOR UPDATE" => Cow::Borrowed(update),
+        other => Cow::Owned(format!("{prefix} {other}")),
+    }
+}
+macro_rules! locked {
+    ($lock:expr, $prefix:literal) => {
+        locked(
+            $lock,
+            [
+                concat!($prefix, " "),
+                concat!($prefix, " LOCK IN SHARE MODE"),
+                concat!($prefix, " FOR UPDATE"),
+            ],
+            $prefix,
+        )
+    };
+}
+
+fn get_sql(lock: &str) -> Cow<'static, str> {
+    locked!(
+        lock,
+        "SELECT raw_key,value FROM busbar_v4_records WHERE namespace=:ns AND address_hash=:hash"
+    )
+}
+fn lock_sql(exclusive: bool) -> &'static str {
+    if exclusive {
+        "SELECT address_hash FROM busbar_v4_records WHERE namespace=:ns AND address_hash=:hash FOR UPDATE"
+    } else {
+        "SELECT address_hash FROM busbar_v4_records WHERE namespace=:ns AND address_hash=:hash LOCK IN SHARE MODE"
+    }
+}
+const PUT_SQL: &str = "INSERT INTO busbar_v4_records(namespace,address_hash,raw_key,value) VALUES(:ns,:hash,:key,:value) ON DUPLICATE KEY UPDATE value=VALUES(value)";
+const DELETE_SQL: &str = "DELETE FROM busbar_v4_records WHERE namespace=:ns AND address_hash=:hash";
+const SLOT_LOCK_SQL: &str =
+    "SELECT seq,fp,verdict,observed FROM busbar_v4_slots WHERE writer=:w AND slot=:s FOR UPDATE";
+const SLOT_RECORD_SQL: &str =
+    "UPDATE busbar_v4_slots SET seq=:q,fp=:f,verdict=:v,observed=:o WHERE writer=:w AND slot=:s";
+
+/// Declare the statement that follows the next one on the expected path, so its prepare
+/// rides in the same write ([`Conn::will_prepare`]). Only a hint: a refusal surfaces, as
+/// before, from that statement's own execute.
+fn ahead(conn: &mut Conn, sql: &str) {
+    let _ = conn.will_prepare(sql);
+}
+
+/// Declare the write that follows: `next`'s statement, else (after the last mutation) the
+/// generation put, which every commit with a mutation makes.
+fn ahead_write(conn: &mut Conn, next: Option<&Mutation<Own>>, generations: bool) {
+    match next {
+        Some(Mutation::Put { .. }) => ahead(conn, PUT_SQL),
+        Some(Mutation::Delete(_)) => ahead(conn, DELETE_SQL),
+        Some(Mutation::DeleteRange { .. }) => {}
+        None if generations => ahead(conn, PUT_SQL),
+        None => ahead(conn, SLOT_RECORD_SQL),
+    }
+}
+
 /// Empty suffix is a consistent read. Callers use explicit shared/exclusive locks
 /// for admission; full stored keys are always checked even though the index is hashed.
 async fn get(conn: &mut Conn, at: &Address, lock: &str) -> Result<Option<OwnSecret>> {
-    let row: Option<(Vec<u8>, Vec<u8>)> = conn.exec_first(format!("SELECT raw_key,value FROM busbar_v4_records WHERE namespace=:ns AND address_hash=:hash {lock}"), params! {"ns"=>at.namespace.as_slice(),"hash"=>hash(at).as_slice()}).await.map_err(|_|Failure::Unavailable)?;
+    let sql = get_sql(lock);
+    let row: Option<(Vec<u8>, Vec<u8>)> = conn
+        .exec_first_args(&sql, args! {"ns"=>at.namespace,"hash"=>hash(at)})
+        .await
+        .map_err(|_| Failure::Unavailable)?;
     match row {
         None => Ok(None),
         Some((key, value)) => {
@@ -76,24 +152,27 @@ pub(super) async fn admission_marker(conn: &mut Conn) -> Result<Option<OwnSecret
     .await
 }
 async fn lock_locator(conn: &mut Conn, at: &Address, exclusive: bool) -> Result<()> {
-    let lock = if exclusive {
-        "FOR UPDATE"
-    } else {
-        "LOCK IN SHARE MODE"
-    };
-    let _:Option<Vec<u8>>=conn.exec_first(format!("SELECT address_hash FROM busbar_v4_records WHERE namespace=:ns AND address_hash=:hash {lock}"),params!{"ns"=>at.namespace.as_slice(),"hash"=>hash(at).as_slice()}).await.map_err(|_|Failure::Unknown)?;
+    let _: Option<Vec<u8>> = conn
+        .exec_first_args(
+            lock_sql(exclusive),
+            args! {"ns"=>at.namespace,"hash"=>hash(at)},
+        )
+        .await
+        .map_err(|_| Failure::Unknown)?;
     Ok(())
 }
 async fn put(conn: &mut Conn, at: &Address, value: &[u8]) -> Result<()> {
-    conn.exec_drop("INSERT INTO busbar_v4_records(namespace,address_hash,raw_key,value) VALUES(:ns,:hash,:key,:value) ON DUPLICATE KEY UPDATE value=VALUES(value)",params!{"ns"=>at.namespace.as_slice(),"hash"=>hash(at).as_slice(),"key"=>&at.key,"value"=>value}).await.map_err(|_|Failure::Unknown)
-}
-async fn delete(conn: &mut Conn, at: &Address) -> Result<()> {
-    conn.exec_drop(
-        "DELETE FROM busbar_v4_records WHERE namespace=:ns AND address_hash=:hash",
-        params! {"ns"=>at.namespace.as_slice(),"hash"=>hash(at).as_slice()},
+    conn.exec_drop_args(
+        PUT_SQL,
+        args! {"ns"=>at.namespace,"hash"=>hash(at),"key"=>at.key,"value"=>value},
     )
     .await
     .map_err(|_| Failure::Unknown)
+}
+async fn delete(conn: &mut Conn, at: &Address) -> Result<()> {
+    conn.exec_drop_args(DELETE_SQL, args! {"ns"=>at.namespace,"hash"=>hash(at)})
+        .await
+        .map_err(|_| Failure::Unknown)
 }
 
 pub(super) async fn clock(conn: &mut Conn, info: BackendInfo) -> Result<ClockObservation> {
@@ -115,6 +194,9 @@ pub(super) async fn read(
 ) -> Result<ReadResult<Own>> {
     if request.dataset != info.dataset {
         return Err(Failure::Refused);
+    }
+    if !request.addresses.is_empty() {
+        ahead(conn, &get_sql("LOCK IN SHARE MODE"));
     }
     let mut tx = conn
         .start_transaction()
@@ -243,34 +325,71 @@ pub(super) async fn scan(conn: &mut Conn, info: BackendInfo, request: &Scan) -> 
             );
         }
     }
-    let mut rows = Vec::new();
+    // The page's values are lock-free reads of one consistent snapshot, so they are pipelined
+    // (`Conn::send_args`): the same statements in the same order, judged in the same order;
+    // reads sent ahead of a stop are drained and have no effect. The window starts small and
+    // doubles, so a page cut short by `max_bytes` reads at most about as much again ahead.
+    let mut keys: Vec<Vec<u8>> = selected.into_iter().collect();
+    let fetch = keys.len().min(request.max_items);
+    let mut rows = Vec::with_capacity(fetch);
     let mut used = 0usize;
-    let mut more = false;
-    for key in selected {
-        if rows.len() == request.max_items {
-            more = true;
-            break;
-        }
-        let at = Address {
-            namespace: request.namespace.0,
-            key,
-        };
-        let value = get(&mut tx, &at, "").await?.ok_or(Failure::Corrupt)?;
-        let size = at
-            .key
-            .len()
-            .checked_add(bytes(&value).len())
-            .ok_or(Failure::Overloaded)?;
-        let total = used.checked_add(size).ok_or(Failure::Overloaded)?;
-        if total > request.max_bytes {
-            if rows.is_empty() {
+    let mut more = keys.len() > fetch;
+    let mut hashes: Vec<[u8; 32]> = Vec::with_capacity(fetch.min(PIPELINE_WINDOW));
+    let mut done = 0usize;
+    let mut window = 4usize;
+    let namespace = request.namespace.0;
+    'page: while done < fetch {
+        let end = fetch.min(done + window);
+        hashes.clear();
+        hashes.extend(keys[done..end].iter().map(|key| hash_parts(namespace, key)));
+        let sent = tx
+            .send_args(GET_CONSISTENT, ["ns", "hash"], &hashes, |hash| {
+                [&namespace[..], &hash[..]]
+            })
+            .await
+            .map_err(|_| Failure::Unavailable)?;
+        for index in 0..sent {
+            let key = std::mem::take(&mut keys[done + index]);
+            let answer = tx.recv_first_args::<(Vec<u8>, Vec<u8>)>().await;
+            let ahead = sent - index - 1;
+            let value = match answer {
+                Ok(Some((stored, value))) => {
+                    let value = OwnSecret::held(value);
+                    if stored != key {
+                        tx.drain(ahead).await;
+                        return Err(Failure::Corrupt);
+                    }
+                    value
+                }
+                Ok(None) => {
+                    tx.drain(ahead).await;
+                    return Err(Failure::Corrupt);
+                }
+                Err(_) => {
+                    tx.drain(ahead).await;
+                    return Err(Failure::Unavailable);
+                }
+            };
+            let at = Address { namespace, key };
+            let size = at.key.len().checked_add(bytes(&value).len());
+            let total = size.and_then(|size| used.checked_add(size));
+            let Some(total) = total else {
+                tx.drain(ahead).await;
                 return Err(Failure::Overloaded);
+            };
+            if total > request.max_bytes {
+                tx.drain(ahead).await;
+                if rows.is_empty() {
+                    return Err(Failure::Overloaded);
+                }
+                more = true;
+                break 'page;
             }
-            more = true;
-            break;
+            used = total;
+            rows.push((at, value));
         }
-        used = total;
-        rows.push((at, value));
+        done += sent;
+        window = (window * 2).min(PIPELINE_WINDOW);
     }
     let next = if more {
         rows.last().map(|(at, _)| at.key.clone())
@@ -371,10 +490,7 @@ async fn lock_slot(
     slot: u32,
 ) -> Result<Option<Option<SlotRow>>> {
     let row: Option<(u64, Vec<u8>, u8, i64)> = conn
-        .exec_first(
-            "SELECT seq,fp,verdict,observed FROM busbar_v4_slots WHERE writer=:w AND slot=:s FOR UPDATE",
-            params! {"w"=>writer.as_slice(),"s"=>slot},
-        )
+        .exec_first(SLOT_LOCK_SQL, params! {"w"=>writer.as_slice(),"s"=>slot})
         .await
         .map_err(|_| Failure::Unknown)?;
     // A corrupt row is never treated as absent.
@@ -405,7 +521,7 @@ async fn record(
     };
     let observed = i64::try_from(observed_at.unix_seconds).map_err(|_| Failure::Corrupt)?;
     conn.exec_drop(
-        "UPDATE busbar_v4_slots SET seq=:q,fp=:f,verdict=:v,observed=:o WHERE writer=:w AND slot=:s",
+        SLOT_RECORD_SQL,
         params! {
             "q"=>slot.seq(),
             "f"=>request.fingerprint().as_slice(),
@@ -444,6 +560,11 @@ pub(super) async fn commit(
         return Err(Failure::Refused);
     }
     schema::posture(conn).await?;
+    let bootstrap = control::initialization(candidate, info.dataset);
+    ahead(
+        conn,
+        lock_sql(bootstrap || changes_control(candidate, control::DATASET_KEY)),
+    );
     // No write has happened yet; a failed START TRANSACTION is not indeterminate.
     let mut tx = conn
         .start_transaction()
@@ -490,7 +611,6 @@ async fn apply(
     let bootstrap = control::initialization(candidate, info.dataset);
     let root_at = address(control::NAMESPACE, control::DATASET_KEY);
     let root_exclusive = bootstrap || changes_control(candidate, control::DATASET_KEY);
-    lock_locator(conn, &root_at, root_exclusive).await?;
     let mut writer_locks = BTreeMap::from([(id.writer, bootstrap)]);
     let mut closed = BTreeSet::new();
     for mutation in &candidate.mutations {
@@ -508,7 +628,14 @@ async fn apply(
             }
         }
     }
-    for (writer, exclusive) in writer_locks {
+    ahead(conn, lock_sql(writer_locks.values().next() == Some(&true)));
+    lock_locator(conn, &root_at, root_exclusive).await?;
+    let mut writer_locks = writer_locks.into_iter().peekable();
+    while let Some((writer, exclusive)) = writer_locks.next() {
+        match writer_locks.peek() {
+            Some((_, next)) => ahead(conn, lock_sql(*next)),
+            None => ahead(conn, SLOT_LOCK_SQL),
+        }
         lock_locator(
             conn,
             &address(control::NAMESPACE, &control::writer_key(writer)),
@@ -560,12 +687,16 @@ async fn apply(
     } else {
         "LOCK IN SHARE MODE"
     };
-    let root = get(conn, &root_at, root_lock).await?;
     let writer_lock = if bootstrap || changes_control(candidate, &writer_at.key) {
         "FOR UPDATE"
     } else {
         "LOCK IN SHARE MODE"
     };
+    ahead(conn, &get_sql(writer_lock));
+    let root = get(conn, &root_at, root_lock).await?;
+    if !bootstrap && !candidate.mutations.is_empty() {
+        ahead(conn, &get_sql("FOR UPDATE"));
+    }
     let writer = get(conn, &writer_at, writer_lock).await?;
     // An initialization is exempt from fences only on a dataset with no records,
     // slot rows or authority. On any other dataset it is an ordinary candidate: a
@@ -615,7 +746,11 @@ async fn apply(
         invalid = Some(Failure::Refused);
     }
     let mut generations = Vec::new();
-    for namespace in namespaces {
+    let last = namespaces.len();
+    for (index, namespace) in namespaces.into_iter().enumerate() {
+        if index + 1 == last && !candidate.predicates.is_empty() {
+            ahead(conn, &get_sql("LOCK IN SHARE MODE"));
+        }
         let at = generation_address(namespace);
         let previous = get(conn, &at, "FOR UPDATE").await?;
         match generation(previous.as_ref().map(bytes))?.checked_add(1) {
@@ -672,6 +807,11 @@ async fn apply(
         }
     }
     // Step 5: time guard, then predicates. Step 6 records every evaluated verdict.
+    ahead_write(
+        conn,
+        candidate.mutations.first(),
+        !candidate.mutations.is_empty(),
+    );
     let observed_at = clock(conn, info).await?;
     if candidate
         .time
@@ -699,14 +839,21 @@ async fn apply(
     if let Some(error) = invalid {
         return Err(error);
     }
-    for mutation in &candidate.mutations {
+    for (index, mutation) in candidate.mutations.iter().enumerate() {
+        if !matches!(mutation, Mutation::DeleteRange { .. }) {
+            ahead_write(conn, candidate.mutations.get(index + 1), true);
+        }
         match mutation {
             Mutation::Put { address, value } => put(conn, address, bytes(value)).await?,
             Mutation::Delete(at) => delete(conn, at).await?,
             Mutation::DeleteRange { .. } => walk_range(conn, mutation, true).await?,
         }
     }
-    for (at, next) in generations {
+    let last = generations.len();
+    for (index, (at, next)) in generations.into_iter().enumerate() {
+        if index + 1 == last {
+            ahead(conn, SLOT_RECORD_SQL);
+        }
         put(conn, &at, &next.to_le_bytes()).await?;
     }
     record(conn, request, slot, Verdict::Applied, observed_at).await?;
@@ -766,6 +913,19 @@ async fn walk_range(conn: &mut Conn, mutation: &Mutation<Own>, remove: bool) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The static statement texts are exactly what the `format!` spellings produced.
+    #[test]
+    fn static_statement_texts_match_their_formatted_spelling() {
+        let get = "SELECT raw_key,value FROM busbar_v4_records WHERE namespace=:ns AND address_hash=:hash";
+        let lock =
+            "SELECT address_hash FROM busbar_v4_records WHERE namespace=:ns AND address_hash=:hash";
+        for suffix in ["", "LOCK IN SHARE MODE", "FOR UPDATE", "FOR SHARE"] {
+            assert_eq!(get_sql(suffix), format!("{get} {suffix}"));
+        }
+        assert_eq!(GET_CONSISTENT, format!("{get} "));
+        assert_eq!(lock_sql(true), format!("{lock} FOR UPDATE"));
+        assert_eq!(lock_sql(false), format!("{lock} LOCK IN SHARE MODE"));
+    }
     #[test]
     fn page_selection_orders_full_binary_keys_after_a_long_common_prefix() {
         let prefix = vec![0; 4096];

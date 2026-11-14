@@ -39,10 +39,13 @@ macro_rules! on_conn {
         let anchor = $self.bootstrap.anchor();
         drive_kept($op, &pool, move |wire| -> Body<_> {
             Box::pin(async move {
-                let mut $conn = match Conn::open(wire, &opts, 0, INIT).await {
-                    Ok(conn) => conn,
-                    Err(_) => return Err($fail),
-                };
+                let mut $conn =
+                    match Conn::open_ahead(wire, &opts, 0, INIT, crate::mysqlwire::IDENTITY_QUERY)
+                        .await
+                    {
+                        Ok(conn) => conn,
+                        Err(_) => return Err($fail),
+                    };
                 if super::bootstrap::bind_anchor(&mut $conn, &anchor)
                     .await
                     .is_err()

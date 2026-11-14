@@ -405,6 +405,72 @@ fn native_door_primitives_replay_and_serialization_boundaries() {
     assert_eq!(page.rows.len(), 1);
     assert_eq!(page.rows[0].0.key, make(&[0, 1]));
 
+    eprintln!("native stage: pipelined page reads");
+    // Page values are read ahead in growing windows; a page cut short by bytes or items
+    // drains the reads it sent ahead, and the kept connection stays in step for the next op.
+    let paged = NamespaceId([10; 16]);
+    let paged_keys: Vec<Vec<u8>> = (0..70u8).map(|i| vec![i, 0xa5]).collect();
+    let value = |key: &[u8]| {
+        let mut value = vec![key[0]; 1000];
+        value[999] = 0x5a;
+        value
+    };
+    applied(
+        &store,
+        candidate(
+            info,
+            200,
+            1,
+            vec![],
+            paged_keys
+                .iter()
+                .map(|key| put(at(paged, key), &value(key)))
+                .collect(),
+            None,
+        ),
+    );
+    let page_of = |max_items: usize, max_bytes: usize, after: Option<Vec<u8>>| {
+        let mut request = scan_request(info, paged, vec![]);
+        request.max_items = max_items;
+        request.max_bytes = max_bytes;
+        request.allow_change = true;
+        request.after = after;
+        run(store.scan(Arc::new(request)))
+    };
+    let mut seen = Vec::new();
+    let mut after = None;
+    loop {
+        // 9 rows of 1002 bytes fit 10_000: the 10th is cut with reads still in flight.
+        let page = page_of(64, 10_000, after.take()).unwrap();
+        assert!(page.rows.len() <= 9);
+        for (address, stored) in &page.rows {
+            assert!(*stored == Secret::new(value(&address.key)));
+            seen.push(address.key.clone());
+        }
+        match page.next {
+            Some(next) => {
+                assert_eq!(Some(&next), seen.last());
+                after = Some(next);
+            }
+            None => break,
+        }
+    }
+    assert_eq!(seen, paged_keys);
+    let full = page_of(64, 1 << 20, None).unwrap();
+    assert_eq!(full.rows.len(), 64);
+    assert_eq!(full.next.as_deref(), Some(paged_keys[63].as_slice()));
+    // A first row over the byte budget is refused (as the sequential reads refused it).
+    assert!(matches!(page_of(64, 500, None), Err(Failure::Refused)));
+    let read = run(store.read(Arc::new(Read {
+        dataset: info.dataset,
+        addresses: vec![at(paged, &paged_keys[69])],
+        time: None,
+    })))
+    .unwrap();
+    assert!(
+        matches!(read, ReadResult::Values { values, .. } if values == vec![Some(Secret::new(value(&paged_keys[69])))])
+    );
+
     let mut fixture = raw(&url);
     let mut observer = observer(&url);
     eprintln!("native stage: blocked commit expiry");
