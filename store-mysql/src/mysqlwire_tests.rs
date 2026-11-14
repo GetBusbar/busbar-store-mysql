@@ -641,7 +641,7 @@ fn guarded_rows_parse_text_and_binary_and_reject_partial_secret_rows() {
 }
 
 /// Exercise the selected production dependency, so a manifest heal cannot silently
-/// restore the unwiped registry codec (the patched mysql_common fork carries its own codec tests).
+/// restore the unwiped registry codec while the isolated vendor harness still passes.
 #[test]
 #[allow(unsafe_code)]
 fn production_codec_consumed_plaintext_is_erased() {
