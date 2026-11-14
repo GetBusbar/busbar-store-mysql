@@ -570,9 +570,12 @@ impl Opts {
                 "user" => opts.user = Some(value),
                 "host" => {
                     // A bare IPv6 literal (no brackets) is an address, not a domain name.
-                    opts.host = url::Host::parse(&value)
+                    opts.host = match url::Host::parse(&value)
                         .or_else(|_| value.parse::<std::net::Ipv6Addr>().map(url::Host::Ipv6))
-                        .unwrap_or_else(|_| url::Host::Domain(value));
+                    {
+                        Ok(host) => host,
+                        Err(_) => url::Host::Domain(value),
+                    };
                 }
                 "port" => opts.port = value.parse().map_err(|_| invalid_value(&key, &value))?,
                 "socket" => opts.socket = Some(value),
