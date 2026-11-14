@@ -1189,6 +1189,13 @@ impl Conn {
         Ok(c)
     }
 
+    /// A connection over an open TCP stream, no handshake run: this crate's tests drive a
+    /// scripted server with it.
+    #[cfg(test)]
+    pub(crate) fn over_tcp(stream: std::net::TcpStream, opts: &Arc<Opts>) -> Conn {
+        Conn::new(Io::Tcp(stream), opts.clone())
+    }
+
     /// The op is done with the connection: reset it for the next op (the driver pool's `reset_connection`: `COM_RESET_CONNECTION`, then the `init` statements again) and keep it; a connection whose stream failed, or that does not reset, is discarded.
     pub async fn release(mut self, init: &[&str]) {
         // A prepare written ahead is answered before the reset (the stream stays in order).

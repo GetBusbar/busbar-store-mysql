@@ -1068,4 +1068,55 @@ mod tests {
         assert_eq!(bytes(&receipt.result), &[0, 255, 0]);
         assert!(matches!(decode_receipt(vec![0; 64]), Err(Failure::Corrupt)));
     }
+    /// A key batch binds its row limit (`LIMIT ?`) instead of spelling it into the text, so one
+    /// statement serves every batch size and lock: the kept connection prepares it once, not
+    /// once per limit. A scripted server records the statement the batch prepares, then hangs up.
+    #[test]
+    fn key_batch_binds_its_row_limit() {
+        use std::future::Future;
+        use std::io::Read;
+        let cursor = [7u8; 32];
+        for (after, lock) in [(None, ""), (Some(&cursor[..]), "FOR UPDATE")] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                let mut stream = listener.accept().unwrap().0;
+                let mut head = [0u8; 4];
+                stream.read_exact(&mut head).unwrap();
+                let len = usize::from(head[0])
+                    | (usize::from(head[1]) << 8)
+                    | (usize::from(head[2]) << 16);
+                let mut body = vec![0; len];
+                stream.read_exact(&mut body).unwrap();
+                body
+            });
+            let opts = std::sync::Arc::new(
+                crate::mysqlwire::Opts::from_url("mysql://u@127.0.0.1/d").unwrap(),
+            );
+            let mut conn = Conn::over_tcp(std::net::TcpStream::connect(addr).unwrap(), &opts);
+            let batch = {
+                let mut batch = std::pin::pin!(key_batch(&mut conn, [9; 16], after, lock));
+                match batch
+                    .as_mut()
+                    .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+                {
+                    std::task::Poll::Ready(batch) => batch,
+                    std::task::Poll::Pending => panic!("the TCP transport must not pend"),
+                }
+            };
+            assert!(batch.is_err(), "the scripted server answers nothing");
+            let prepared = server.join().unwrap();
+            assert_eq!(
+                prepared.first(),
+                Some(&0x16),
+                "the batch prepares its statement"
+            );
+            let text = std::str::from_utf8(&prepared[1..]).unwrap();
+            assert!(
+                text.contains("ORDER BY address_hash LIMIT ? "),
+                "the row limit is bound, not spelled into the text: {text}"
+            );
+            assert!(text.ends_with(lock), "{text}");
+        }
+    }
 }
