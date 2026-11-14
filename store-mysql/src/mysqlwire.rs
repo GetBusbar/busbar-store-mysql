@@ -2352,7 +2352,7 @@ impl Conn {
     }
 
     /// The next pipelined answer ([`Conn::send_args`]), read and dropped.
-    pub async fn recv_drop(&mut self) -> Result<()> {
+    pub(crate) async fn recv_drop(&mut self) -> Result<()> {
         if self.can_pipeline() {
             self.rewind();
         }
