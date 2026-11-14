@@ -3,8 +3,6 @@
 
 //! Helpers shared by this crate's live-MySQL test binaries (`e2e.rs`, `admin_api_e2e.rs`, `conformance.rs`): one copy of each, so a fix lands once.
 
-#![allow(dead_code)]
-
 #[path = "../../../store-mysql/tests-support/mysql_io.rs"]
 pub mod mysql_io;
 
