@@ -906,9 +906,11 @@ impl Opts {
         Ok(opts)
     }
 
-    /// The target the store's need dials on the host's connector: `host:port`, or `unix:<path>`.
+    /// The target the store's need dials on the host's connector: `host:port`, or `unix:<path>`
+    /// (tests read it back; the store itself dials the kept text directly).
+    #[cfg(test)]
     #[must_use]
-    pub fn target(&self) -> &str {
+    pub(crate) fn target(&self) -> &str {
         &self.dial
     }
 
