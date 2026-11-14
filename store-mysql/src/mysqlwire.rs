@@ -4,11 +4,11 @@
 //! The MySQL client protocol over the host's connector: the `mysql` driver's connection logic (`mysql` 28, the `minimal-rust` build), every byte through the op's one connection ([`Wire`], the store SDK's `wire`), so this store opens no socket of its own.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use bytes::BytesMut;
 use mysql_common::constants::{
@@ -33,6 +33,7 @@ pub use mysql_common::row::Row;
 pub use mysql_common::value::Value;
 
 use crate::credentials::{CredUrl, MysqlAuth, MysqlHandshake, PasswordAt};
+use crate::query_hash::QueryMap;
 use busbar_contract::abi::sdk::cred::Seal;
 use busbar_contract::abi::sdk::store::wire::Wire;
 
@@ -161,32 +162,23 @@ macro_rules! args {
 }
 pub(crate) use args;
 
-/// The query-text hasher of the statement caches (FxHash). Keys are this crate's own SQL
-/// texts, never user input, and each cache is bounded by `stmt_cache_size`, so flooding is
-/// not a concern; SipHash over a few hundred bytes per statement was.
-#[derive(Default, Clone, Copy)]
-struct QueryHash;
-impl std::hash::BuildHasher for QueryHash {
-    type Hasher = FxHasher;
-    fn build_hasher(&self) -> FxHasher {
-        FxHasher(0)
-    }
+/// A value handed over by ownership (a row value the caller keeps, a long-data parameter the
+/// generic builder takes): its one allocation is the value itself, not a staging copy.
+fn owned_bytes(bytes: &[u8]) -> Vec<u8> {
+    let mut value = Vec::with_capacity(bytes.len());
+    value.extend_from_slice(bytes);
+    value
 }
-struct FxHasher(u64);
-impl std::hash::Hasher for FxHasher {
-    fn write(&mut self, bytes: &[u8]) {
-        const K: u64 = 0x51_7c_c1_b7_27_22_0a_95;
-        let (words, rest) = bytes.as_chunks::<8>();
-        for word in words {
-            self.0 = (self.0.rotate_left(5) ^ u64::from_le_bytes(*word)).wrapping_mul(K);
-        }
-        for &byte in rest {
-            self.0 = (self.0.rotate_left(5) ^ u64::from(byte)).wrapping_mul(K);
-        }
+
+/// The generic path's values for a statement that needs long data: each of `names` taken
+/// from `args` (absent ones empty), owned as the `Value`s the request builder takes.
+fn long_data_values(names: &[Vec<u8>], args: Args<'_>) -> SecretValues {
+    let mut values = SecretValues(Vec::with_capacity(names.len()));
+    for name in names {
+        let value = arg(args, name).unwrap_or_default();
+        values.0.push(Value::Bytes(owned_bytes(value)));
     }
-    fn finish(&self) -> u64 {
-        self.0
-    }
+    values
 }
 
 fn zip_args<'a, const N: usize>(
@@ -210,9 +202,12 @@ fn arg<'a>(args: Args<'a>, name: &[u8]) -> Option<&'a [u8]> {
 }
 
 fn missing(name: &[u8]) -> Error {
-    Error::DriverError(DriverError::MissingNamedParameter(
-        String::from_utf8_lossy(name).into_owned(),
-    ))
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: the refusal names the parameter the statement is missing"
+    )]
+    let name: String = String::from_utf8_lossy(name).into_owned();
+    Error::DriverError(DriverError::MissingNamedParameter(name))
 }
 
 /// The length of `n` as a MySQL length-encoded integer.
@@ -362,7 +357,7 @@ fn fast_row<T: BytesRow>(payload: &[u8], columns: &[Column]) -> Option<T> {
     if (0..columns.len()).any(|i| bitmap.is_null(i)) {
         return None;
     }
-    let mut next = || Some(input.checked_eat_lenenc_str()?.to_vec());
+    let mut next = || Some(owned_bytes(input.checked_eat_lenenc_str()?));
     T::build(&mut next)
 }
 
@@ -376,7 +371,7 @@ pub struct MySqlError {
 
 impl MySqlError {
     /// The server's text with any stored or offered VALUE left out: a duplicate entry names the key it hit (`duplicate credentials.uq_cred_public`), an incorrect-value error the column.
-    pub(crate) fn rendered(&self) -> String {
+    fn write_rendered(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.code {
             // ER_DUP_ENTRY: `Duplicate entry '<value>' for key '<key>'`. The value is arbitrary
             // text, so the key is read from the END of the message.
@@ -385,32 +380,27 @@ impl MySqlError {
                 .strip_suffix('\'')
                 .and_then(|m| m.rfind('\'').map(|at| &m[at + 1..]))
             {
-                Some(key) => format!("duplicate {key}"),
-                None => "duplicate key".to_owned(),
+                Some(key) => write!(f, "duplicate {key}"),
+                None => f.write_str("duplicate key"),
             },
 
             1292 | 1366 => match self.message.rfind(" for column ") {
                 Some(at) => {
                     let column = &self.message[at + " for column ".len()..];
                     let column = column.split(" at row ").next().unwrap_or(column);
-                    format!("invalid value for column {column}")
+                    write!(f, "invalid value for column {column}")
                 }
-                None => "invalid value".to_owned(),
+                None => f.write_str("invalid value"),
             },
-            _ => self.message.clone(),
+            _ => f.write_str(&self.message),
         }
     }
 }
 
 impl fmt::Display for MySqlError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "ERROR {} ({}): {}",
-            self.code,
-            self.state,
-            self.rendered()
-        )
+        write!(f, "ERROR {} ({}): ", self.code, self.state)?;
+        self.write_rendered(f)
     }
 }
 
@@ -422,13 +412,20 @@ impl fmt::Debug for MySqlError {
 
 impl<'a> From<mysql_common::packets::ServerError<'a>> for MySqlError {
     fn from(x: mysql_common::packets::ServerError<'a>) -> MySqlError {
-        MySqlError {
-            state: x
-                .sql_state_ref()
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: an ERR packet's state and text outlive the packet they arrived in"
+        )]
+        let (state, message): (String, String) = (
+            x.sql_state_ref()
                 .map(|x| x.as_str().as_ref().to_owned())
                 .unwrap_or_else(|| "HY000".to_owned()),
+            x.message_str().into_owned(),
+        );
+        MySqlError {
+            state,
             code: x.error_code(),
-            message: x.message_str().into_owned(),
+            message,
         }
     }
 }
@@ -547,7 +544,10 @@ impl From<url::ParseError> for UrlError {
 }
 
 /// A driver error, in the `mysql` crate's words (its variant names, which callers match on).
-#[allow(clippy::enum_variant_names)]
+#[expect(
+    clippy::enum_variant_names,
+    reason = "the variants keep the mysql crate's names, which callers match on"
+)]
 pub enum Error {
     IoError(String),
     CodecError(mysql_common::proto::codec::error::PacketCodecError),
@@ -600,7 +600,7 @@ impl std::error::Error for Error {}
 
 impl From<std::io::Error> for Error {
     fn from(e: std::io::Error) -> Self {
-        Error::IoError(e.to_string())
+        io_err(&e)
     }
 }
 
@@ -655,10 +655,23 @@ const MAX_PACKET_FLOOR: usize = 1024;
 const MAX_PACKET_CEILING: usize = 1 << 30;
 
 /// The refusal of a URL parameter this store accepts nowhere because it could never apply.
-fn not_supported(key: &str, why: &str) -> UrlError {
-    UrlError::Refused(format!(
-        "mysql store: URL parameter `{key}` is not supported: {why}"
-    ))
+fn not_supported(key: &str, why: fmt::Arguments<'_>) -> UrlError {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "config: a refused URL parameter is worded once, when the settings are read"
+    )]
+    let text: String = format!("mysql store: URL parameter `{key}` is not supported: {why}");
+    UrlError::Refused(text)
+}
+
+/// A URL parameter whose value does not parse, in the driver's words.
+fn invalid_value(key: &str, value: &str) -> UrlError {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "config: an invalid URL parameter is named once, when the settings are read"
+    )]
+    let (key, value): (String, String) = (key.to_owned(), value.to_owned());
+    UrlError::InvalidValue(key, value)
 }
 
 /// The packet ceiling a server-reported `@@max_allowed_packet` may set (0 when it could not be read) and must lie in
@@ -671,16 +684,27 @@ fn checked_packet_ceiling(n: usize) -> Result<usize> {
 }
 
 fn is_tls_parameter(k: &str) -> bool {
-    let k = k.to_ascii_lowercase();
-    k.starts_with("ssl")
-        || k.starts_with("tls")
-        || matches!(k.as_str(), "require_ssl" | "verify_ca" | "verify_identity")
+    let starts = |prefix: &str| {
+        k.as_bytes()
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+    };
+    starts("ssl")
+        || starts("tls")
+        || ["require_ssl", "verify_ca", "verify_identity"]
+            .into_iter()
+            .any(|name| k.eq_ignore_ascii_case(name))
 }
 
 fn decode(s: &str) -> String {
-    percent_encoding::percent_decode(s.as_bytes())
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "config: the URL's user and database are decoded once, when the settings are read"
+    )]
+    let text: String = percent_encoding::percent_decode(s.as_bytes())
         .decode_utf8_lossy()
-        .into_owned()
+        .into_owned();
+    text
 }
 
 impl Opts {
@@ -710,7 +734,6 @@ impl Opts {
     }
 
     fn parse_captured(credential_url: CredUrl) -> Result<Opts, UrlError> {
-        let url_str = credential_url.public();
         if credential_url.password_at() == Some(PasswordAt::UserinfoUnencoded) {
             return Err(UrlError::Refused(
                 "mysql store: invalid URL parameter (its text is withheld: the URL carries a password; percent-encode `?`, `@`, `/` and `:` inside it)".into(),
@@ -719,18 +742,28 @@ impl Opts {
         if credential_url.password_at() == Some(PasswordAt::Query("pass")) {
             return Err(UrlError::UnknownParameter("pass".into()));
         }
-        let url = url::Url::parse(url_str)?;
+        let has_password = credential_url.password().is_some();
+        let url = url::Url::parse(credential_url.public())?;
         if url.scheme() != "mysql" {
-            return Err(UrlError::UnsupportedScheme(url.scheme().to_string()));
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "config: a refused URL scheme is named once, when the settings are read"
+            )]
+            let scheme: String = url.scheme().to_string();
+            return Err(UrlError::UnsupportedScheme(scheme));
         }
         if url.cannot_be_a_base() {
             return Err(UrlError::BadUrl);
         }
         let user = Some(url.username()).filter(|u| !u.is_empty()).map(decode);
-        let host = url
-            .host()
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "config: the URL's host is read once, when the settings are read"
+        )]
+        let host_text: Option<String> = url.host().map(|host| host.to_string());
+        let host = host_text
             .ok_or(UrlError::BadUrl)
-            .and_then(|host| url::Host::parse(&host.to_string()).map_err(|_| UrlError::BadUrl))?;
+            .and_then(|host| url::Host::parse(&host).map_err(|_| UrlError::BadUrl))?;
         let port = url.port().unwrap_or(3306);
         let db_name = url
             .path_segments()
@@ -748,32 +781,41 @@ impl Opts {
             secure_auth: true,
             enable_cleartext_plugin: false,
             stmt_cache_size: STMT_CACHE_DEFAULT,
-            credential_url: credential_url.clone(),
+            credential_url,
             dial: String::new(),
         };
-        let pairs: HashMap<String, String> = url.query_pairs().into_owned().collect();
-        for (key, value) in &pairs {
-            let invalid = || UrlError::InvalidValue(key.to_string(), value.to_string());
+        for (index, (key, value)) in url.query_pairs().into_owned().enumerate() {
+            // A repeated parameter takes its last value, as the driver's map of them kept it.
+            if url
+                .query_pairs()
+                .skip(index + 1)
+                .any(|(later, _)| later == key.as_str())
+            {
+                continue;
+            }
             match key.as_str() {
                 "pool_min" | "pool_max" => {
                     return Err(not_supported(
-                        key,
-                        &format!(
+                        &key,
+                        format_args!(
                             "this store keeps {} connections over the host's connector",
                             crate::KEPT_CONNECTIONS
                         ),
                     ));
                 }
-                "user" => opts.user = Some(value.to_string()),
+                "user" => opts.user = Some(value),
                 "host" => {
                     // A bare IPv6 literal (no brackets) is an address, not a domain name.
-                    opts.host = url::Host::parse(value)
+                    opts.host = match url::Host::parse(&value)
                         .or_else(|_| value.parse::<std::net::Ipv6Addr>().map(url::Host::Ipv6))
-                        .unwrap_or_else(|_| url::Host::Domain(value.to_owned()));
+                    {
+                        Ok(host) => host,
+                        Err(_) => url::Host::Domain(value),
+                    };
                 }
-                "port" => opts.port = value.parse().map_err(|_| invalid())?,
-                "socket" => opts.socket = Some(value.to_string()),
-                "db_name" => opts.db_name = Some(value.to_string()),
+                "port" => opts.port = value.parse().map_err(|_| invalid_value(&key, &value))?,
+                "socket" => opts.socket = Some(value),
+                "db_name" => opts.db_name = Some(value),
 
                 "prefer_socket"
                 | "reset_connection"
@@ -783,97 +825,115 @@ impl Opts {
                 | "tcp_keepalive_probe_count"
                 | "tcp_user_timeout_ms" => {
                     return Err(not_supported(
-                        key,
-                        "the host's connector owns the connection and its sockets, so this \
-                         option could never apply",
+                        &key,
+                        format_args!(
+                            "the host's connector owns the connection and its sockets, so this \
+                             option could never apply"
+                        ),
                     ));
                 }
                 "enable_cleartext_plugin" => {
-                    opts.enable_cleartext_plugin = value.parse().map_err(|_| invalid())?;
+                    opts.enable_cleartext_plugin =
+                        value.parse().map_err(|_| invalid_value(&key, &value))?;
                 }
-                "secure_auth" => opts.secure_auth = value.parse().map_err(|_| invalid())?,
+                "secure_auth" => {
+                    opts.secure_auth = value.parse().map_err(|_| invalid_value(&key, &value))?;
+                }
                 "server_public_key_sha256" => {
                     if value.len() != 64 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
-                        return Err(invalid());
+                        return Err(invalid_value(&key, &value));
                     }
                 }
                 "compress" => {
                     opts.compress = true;
                     opts.compression_level = match value.parse::<u32>() {
                         Ok(level @ 0..=9) => level,
-                        Ok(_) => return Err(invalid()),
+                        Ok(_) => return Err(invalid_value(&key, &value)),
                         Err(_) => match value.as_str() {
                             "fast" => Compression::fast().level(),
                             "best" => Compression::best().level(),
                             "true" => Compression::default().level(),
-                            _ => return Err(invalid()),
+                            _ => return Err(invalid_value(&key, &value)),
                         },
                     };
                 }
                 "tcp_connect_timeout_ms" => {
-                    opts.tcp_connect_timeout_ms = Some(value.parse().map_err(|_| invalid())?);
+                    opts.tcp_connect_timeout_ms =
+                        Some(value.parse().map_err(|_| invalid_value(&key, &value))?);
                 }
                 "stmt_cache_size" => {
                     return Err(not_supported(
-                        key,
-                        "this store's per-connection statement cache has a fixed size",
+                        &key,
+                        format_args!(
+                            "this store's per-connection statement cache has a fixed size"
+                        ),
                     ));
                 }
                 "max_allowed_packet" => {
-                    let n: usize = value.parse().map_err(|_| invalid())?;
+                    let n: usize = value.parse().map_err(|_| invalid_value(&key, &value))?;
                     if !(MAX_PACKET_FLOOR..=MAX_PACKET_CEILING).contains(&n) {
-                        return Err(UrlError::Refused(format!(
+                        #[expect(
+                            clippy::disallowed_methods,
+                            reason = "config: an out-of-range URL parameter is refused once, when the settings are read"
+                        )]
+                        let text: String = format!(
                             "mysql store: URL parameter `max_allowed_packet` must be between \
                              {MAX_PACKET_FLOOR} and {MAX_PACKET_CEILING} bytes (MySQL's range)"
-                        )));
+                        );
+                        return Err(UrlError::Refused(text));
                     }
                     opts.max_allowed_packet = Some(n);
                 }
                 k if is_tls_parameter(k) => {
-                    let k = if credential_url.password().is_some() {
+                    let k = if has_password {
                         "withheld: the URL carries a password"
                     } else {
                         k
                     };
-                    return Err(UrlError::Refused(format!(
-                        "mysql store: URL parameter `{k}` is not supported: TLS is not supported by \
-                         this store (the connection is plaintext over the host's connector)"
-                    )));
+                    return Err(not_supported(
+                        k,
+                        format_args!(
+                            "TLS is not supported by this store (the connection is plaintext over \
+                             the host's connector)"
+                        ),
+                    ));
                 }
-                _ => return Err(UrlError::UnknownParameter(key.to_string())),
+                _ => return Err(UrlError::UnknownParameter(key)),
             }
         }
-        opts.dial = opts.target();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "config: the dial target is worded once, when the settings are read"
+        )]
+        let dial: String = match (&opts.socket, &opts.host) {
+            (Some(socket), _) => format!("unix:{socket}"),
+            (None, url::Host::Ipv6(ip)) => format!("[{ip}]:{}", opts.port),
+            (None, url::Host::Domain(d)) => format!("{d}:{}", opts.port),
+            (None, url::Host::Ipv4(ip)) => format!("{ip}:{}", opts.port),
+        };
+        opts.dial = dial;
         Ok(opts)
-    }
-
-    /// The host as the driver dialled it (an IPv6 address unbracketed).
-    fn host_name(&self) -> String {
-        match &self.host {
-            url::Host::Domain(d) => d.clone(),
-            url::Host::Ipv4(ip) => ip.to_string(),
-            url::Host::Ipv6(ip) => ip.to_string(),
-        }
     }
 
     /// The target the store's need dials on the host's connector: `host:port`, or `unix:<path>`.
     #[must_use]
-    pub fn target(&self) -> String {
-        if let Some(socket) = &self.socket {
-            return format!("unix:{socket}");
-        }
-        match &self.host {
-            url::Host::Ipv6(ip) => format!("[{ip}]:{}", self.port),
-            _ => format!("{}:{}", self.host_name(), self.port),
-        }
+    pub fn target(&self) -> &str {
+        &self.dial
     }
 
-    /// The address a failed connect names, as the driver named it.
+    /// The address a failed connect names, as the driver named it (an IPv6 address unbracketed).
     fn address(&self) -> String {
-        match &self.socket {
-            Some(socket) => socket.clone(),
-            None => format!("{}:{}", self.host_name(), self.port),
-        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: a failed connect names the address it dialled"
+        )]
+        let address: String = match (&self.socket, &self.host) {
+            (Some(socket), _) => socket.clone(),
+            (None, url::Host::Domain(d)) => format!("{d}:{}", self.port),
+            (None, url::Host::Ipv4(ip)) => format!("{ip}:{}", self.port),
+            (None, url::Host::Ipv6(ip)) => format!("{ip}:{}", self.port),
+        };
+        address
     }
 }
 
@@ -887,7 +947,7 @@ pub(crate) enum Io {
 impl Io {
     async fn write_sealed(&mut self, seal: Seal) -> Result<(), String> {
         match self {
-            Io::Wire(w) => w.write_sealed(seal).await.map_err(|e| e.to_string()),
+            Io::Wire(w) => w.write_sealed(seal).await.map_err(|e| failure_text(&e)),
             #[cfg(test)]
             Io::Tcp(s) => tests::write_sealed_tcp(s, seal),
         }
@@ -895,7 +955,7 @@ impl Io {
 
     async fn write_all(&mut self, bytes: &[u8]) -> Result<(), String> {
         match self {
-            Io::Wire(w) => w.write_all(bytes).await.map_err(|e| e.to_string()),
+            Io::Wire(w) => w.write_all(bytes).await.map_err(|e| failure_text(&e)),
             #[cfg(test)]
             Io::Tcp(s) => std::io::Write::write_all(s, bytes).map_err(|e| e.to_string()),
         }
@@ -905,7 +965,7 @@ impl Io {
     async fn fill(&mut self, into: &mut BytesMut) -> Result<usize, String> {
         match self {
             Io::Wire(w) => {
-                let n = w.fill().await.map_err(|e| e.to_string())?;
+                let n = w.fill().await.map_err(|e| failure_text(&e))?;
                 w.input(|i| {
                     reserve_wiping(into, i.len());
                     into.extend_from_slice(i);
@@ -958,9 +1018,9 @@ struct State {
     nonce: Vec<u8>,
     auth_plugin: AuthPlugin<'static>,
     /// Prepared statements by their (positional) query text.
-    stmts: HashMap<Vec<u8>, Arc<Stmt>, QueryHash>,
+    stmts: QueryMap<Vec<u8>, Arc<Stmt>>,
     /// Each query text's parse into (positional text, named-parameter order), so a repeated query is not re-parsed per execute.
-    parsed: HashMap<String, Arc<ParsedQuery>, QueryHash>,
+    parsed: QueryMap<String, Arc<ParsedQuery>>,
     /// The encoded outbound packets of one write, wiped and kept for the next (never above [`KEEP_BUFFER`]).
     out: SecretBytes,
     /// One outbound command payload, wiped and kept for the next.
@@ -970,10 +1030,10 @@ struct State {
     /// Column definitions this connection already parsed, by their exact packet bytes: the
     /// server repeats the same definitions for every execute of a statement, and the parse of
     /// identical bytes is identical, so a repeat reuses the parse (and its shared metadata).
-    columns: Vec<(Vec<u8>, Column)>,
+    columns: VecDeque<(Vec<u8>, Column)>,
     /// Result-set shapes this connection already built from [`State::columns`], shared again for an
     /// equal set (the same definitions in the same order).
-    sets: Vec<Arc<[Column]>>,
+    sets: VecDeque<Arc<[Column]>>,
     /// The columns of the result set being read (kept for the next).
     set: Vec<Column>,
     /// A throwaway target for re-deriving the codec's sequence state before a pipelined answer.
@@ -1032,24 +1092,63 @@ impl fmt::Debug for Conn {
     }
 }
 
-/// The connect attributes the driver sends (`performance_schema.session_connect_attrs`).
-fn connect_attrs() -> HashMap<String, String> {
-    let program_name = std::env::args_os()
-        .next()
-        .map(|a| a.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let mut attrs = HashMap::new();
-    attrs.insert("_client_name".into(), "rust-mysql-simple".into());
-    attrs.insert("_client_version".into(), env!("CARGO_PKG_VERSION").into());
-    attrs.insert("_os".into(), std::env::consts::OS.into());
-    attrs.insert("_pid".into(), std::process::id().to_string());
-    attrs.insert("_platform".into(), std::env::consts::ARCH.into());
-    attrs.insert("program_name".into(), program_name);
-    attrs
+/// The connect attributes the driver sends (`performance_schema.session_connect_attrs`); the
+/// program name and pid are worded once per process.
+fn connect_attr_pairs() -> [(&'static [u8], &'static [u8]); 6] {
+    static WORDED: OnceLock<(String, String)> = OnceLock::new();
+    let (program_name, pid) = WORDED.get_or_init(|| {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "boot: the program name and pid are worded once per process"
+        )]
+        let worded: (String, String) = (
+            std::env::args_os()
+                .next()
+                .map(|a| a.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            std::process::id().to_string(),
+        );
+        worded
+    });
+    [
+        ("_client_name".as_bytes(), "rust-mysql-simple".as_bytes()),
+        (
+            "_client_version".as_bytes(),
+            env!("CARGO_PKG_VERSION").as_bytes(),
+        ),
+        ("_os".as_bytes(), std::env::consts::OS.as_bytes()),
+        ("_pid".as_bytes(), pid.as_bytes()),
+        ("_platform".as_bytes(), std::env::consts::ARCH.as_bytes()),
+        ("program_name".as_bytes(), program_name.as_bytes()),
+    ]
 }
 
-fn io_err(e: std::io::Error) -> Error {
-    Error::IoError(e.to_string())
+/// [`connect_attr_pairs`] as the server reads them back (this crate's tests compare the two).
+#[cfg(test)]
+fn connect_attrs() -> std::collections::HashMap<String, String> {
+    connect_attr_pairs()
+        .iter()
+        .map(|(key, value)| {
+            (
+                String::from_utf8_lossy(key).into_owned(),
+                String::from_utf8_lossy(value).into_owned(),
+            )
+        })
+        .collect()
+}
+
+fn io_err(e: &std::io::Error) -> Error {
+    Error::IoError(failure_text(e))
+}
+
+/// A failure's words, kept by the error that reports it.
+fn failure_text(failure: &dyn fmt::Display) -> String {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: a failed read or write is reported in its own words"
+    )]
+    let text: String = failure.to_string();
+    text
 }
 
 impl State {
@@ -1066,13 +1165,13 @@ impl State {
             connection_id: 0,
             nonce: Vec::new(),
             auth_plugin: AuthPlugin::MysqlNativePassword,
-            stmts: HashMap::default(),
-            parsed: HashMap::default(),
+            stmts: QueryMap::default(),
+            parsed: QueryMap::default(),
             out: SecretBytes(BytesMut::new()),
             payload: Zeroizing::new(Vec::new()),
             spare: Zeroizing::new(Vec::new()),
-            columns: Vec::new(),
-            sets: Vec::new(),
+            columns: VecDeque::new(),
+            sets: VecDeque::new(),
             set: Vec::new(),
             rewind: BytesMut::new(),
             has_results: false,
@@ -1135,7 +1234,7 @@ impl Conn {
         let could_not = |e: busbar_contract::abi::sdk::conn::ConnFailure| {
             Error::DriverError(DriverError::CouldNotConnect(Some((
                 opts.address(),
-                opts.scrub(e.to_string()),
+                opts.scrub(failure_text(&e)),
             ))))
         };
         wire.connect_timed(need, Some(&opts.dial), timeout)
@@ -1342,7 +1441,7 @@ impl Conn {
                 Ok(()) if buffer.first() == Some(&0xff) => {
                     match ParseBuf(&buffer)
                         .parse::<ErrPacket<'_>>(self.st.caps)
-                        .map_err(|e| self.parse_err(e))?
+                        .map_err(|e| self.parse_err(&e))?
                     {
                         ErrPacket::Error(server_error) => {
                             self.handle_err();
@@ -1453,7 +1552,7 @@ impl Conn {
 
     /// A packet that fails to parse leaves the rest of its reply unread: the stream is desynced,
     /// so the connection is marked broken and `release` discards it.
-    fn parse_err(&mut self, e: std::io::Error) -> Error {
+    fn parse_err(&mut self, e: &std::io::Error) -> Error {
         self.broken = true;
         io_err(e)
     }
@@ -1461,7 +1560,7 @@ impl Conn {
     fn handle_ok<T: OkPacketKind>(&mut self, buffer: &[u8]) -> Result<()> {
         let ok = ParseBuf(buffer)
             .parse::<OkPacketDeserializer<T>>(self.st.caps)
-            .map_err(|e| self.parse_err(e))?
+            .map_err(|e| self.parse_err(&e))?
             .into_inner();
         self.st.status = ok.status_flags();
         Ok(())
@@ -1512,7 +1611,7 @@ impl Conn {
         let payload = self.read_packet().await?;
         let handshake = ParseBuf(&payload)
             .parse::<HandshakePacket<'_>>(())
-            .map_err(|e| self.parse_err(e))?;
+            .map_err(|e| self.parse_err(&e))?;
         if handshake.protocol_version() != 10 {
             return Err(DriverError::UnsupportedProtocol(handshake.protocol_version()).into());
         }
@@ -1561,11 +1660,7 @@ impl Conn {
 
     async fn write_handshake_response(&mut self) -> Result<()> {
         let seq = self.next_auth_seq()?;
-        let attrs = connect_attrs();
-        let attrs: Vec<(&[u8], &[u8])> = attrs
-            .iter()
-            .map(|(key, value)| (key.as_bytes(), value.as_bytes()))
-            .collect();
+        let attrs = connect_attr_pairs();
         let seal = self
             .st
             .opts
@@ -1609,10 +1704,14 @@ impl Conn {
             AuthPlugin::CachingSha2Password => Ok(MysqlAuth::CachingSha2),
             AuthPlugin::MysqlOldPassword => Ok(MysqlAuth::Old),
             AuthPlugin::MysqlClearPassword => Ok(MysqlAuth::Clear),
-            other => Err(DriverError::UnknownAuthPlugin(
-                String::from_utf8_lossy(other.as_bytes()).into_owned(),
-            )
-            .into()),
+            other => {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "error: the refusal names the auth plugin the server asked for"
+                )]
+                let name: String = String::from_utf8_lossy(other.as_bytes()).into_owned();
+                Err(DriverError::UnknownAuthPlugin(name).into())
+            }
         }
     }
 
@@ -1653,7 +1752,7 @@ impl Conn {
                     0xfe if !auth_switched => {
                         let req = ParseBuf(&payload)
                             .parse::<AuthSwitchRequest<'_>>(())
-                            .map_err(|e| self.parse_err(e))?
+                            .map_err(|e| self.parse_err(&e))?
                             .into_owned();
                         self.auth_switch(req).await
                     }
@@ -1674,12 +1773,12 @@ impl Conn {
                 let req = if payload.len() > 1 {
                     ParseBuf(&payload)
                         .parse::<AuthSwitchRequest<'_>>(())
-                        .map_err(|e| self.parse_err(e))?
+                        .map_err(|e| self.parse_err(&e))?
                         .into_owned()
                 } else {
                     let _ = ParseBuf(&payload)
                         .parse::<OldAuthSwitchRequest>(())
-                        .map_err(|e| self.parse_err(e))?;
+                        .map_err(|e| self.parse_err(&e))?;
                     AuthSwitchRequest::new("mysql_old_password".as_bytes(), &*self.st.nonce)
                         .into_owned()
                 };
@@ -1726,7 +1825,7 @@ impl Conn {
             0xfe if !auth_switched => {
                 let req = ParseBuf(&payload)
                     .parse::<AuthSwitchRequest<'_>>(())
-                    .map_err(|e| self.parse_err(e))?
+                    .map_err(|e| self.parse_err(&e))?
                     .into_owned();
                 self.auth_switch(req).await
             }
@@ -1746,7 +1845,8 @@ impl Conn {
         {
             return Err(DriverError::CleartextPluginDisabled.into());
         }
-        self.st.nonce = req.plugin_data().to_vec();
+        self.st.nonce.clear();
+        self.st.nonce.extend_from_slice(req.plugin_data());
         self.st.auth_plugin = req.auth_plugin().into_owned();
         if matches!(self.st.auth_plugin, AuthPlugin::MysqlOldPassword) && self.st.nonce.len() < 8 {
             return Err(DriverError::UnexpectedPacket.into());
@@ -1772,14 +1872,33 @@ impl Conn {
         if let Some((_, column)) = self.st.columns.iter().find(|(raw, _)| raw == packet) {
             return Ok(column.clone());
         }
-        let column: Column = ParseBuf(packet).parse(()).map_err(|e| self.parse_err(e))?;
+        let column: Column = ParseBuf(packet).parse(()).map_err(|e| self.parse_err(&e))?;
         if packet.len() > 512 {
             return Ok(column);
         }
-        if self.st.columns.len() == KEEP_COLUMNS {
-            self.st.columns.remove(0);
-        }
-        self.st.columns.push((packet.to_vec(), column.clone()));
+        // A full cache drops its oldest definition and hands that entry's buffer to this one.
+        let evicted = if self.st.columns.len() == KEEP_COLUMNS {
+            self.st.columns.pop_front()
+        } else {
+            None
+        };
+        let raw = evicted.map(|(mut raw, _)| {
+            raw.clear();
+            raw.extend_from_slice(packet);
+            raw
+        });
+        let raw = match raw {
+            Some(raw) => raw,
+            None => {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "boot: a kept connection's column cache fills once; a later miss reuses an evicted entry's buffer"
+                )]
+                let raw: Vec<u8> = packet.to_vec();
+                raw
+            }
+        };
+        self.st.columns.push_back((raw, column.clone()));
         Ok(column)
     }
 
@@ -1792,9 +1911,9 @@ impl Conn {
                 let set: Arc<[Column]> = Arc::from(&columns[..]);
                 if columns.len() <= 8 {
                     if self.st.sets.len() == KEEP_COLUMNS {
-                        self.st.sets.remove(0);
+                        self.st.sets.pop_front();
                     }
-                    self.st.sets.push(set.clone());
+                    self.st.sets.push_back(set.clone());
                 }
                 set
             }
@@ -1827,7 +1946,7 @@ impl Conn {
             }
             _ => {
                 let mut reader = &pld[..];
-                let column_count = reader.read_lenenc_int().map_err(|e| self.parse_err(e))?;
+                let column_count = reader.read_lenenc_int().map_err(|e| self.parse_err(&e))?;
                 self.recycle(pld);
                 // The server's count is untrusted; 4096 is MySQL's column ceiling. A count
                 // above it is refused before a definition is read, so a lying server cannot
@@ -1912,7 +2031,7 @@ impl Conn {
                     continue;
                 }
                 let row =
-                    parse_row(&pld, columns.clone(), binary).map_err(|e| self.parse_err(e))?;
+                    parse_row(&pld, columns.clone(), binary).map_err(|e| self.parse_err(&e))?;
                 self.recycle(pld);
                 out.0.push(row);
             }
@@ -1946,7 +2065,7 @@ impl Conn {
                         Some(row) => fast.0 = Some(row),
                         None => {
                             let row = parse_row(&pld, columns.clone(), true)
-                                .map_err(|e| self.parse_err(e))?;
+                                .map_err(|e| self.parse_err(&e))?;
                             slow.0.push(row);
                         }
                     }
@@ -2088,7 +2207,7 @@ impl Conn {
         let pld = self.read_packet().await?;
         let stmt = ParseBuf(&pld)
             .parse::<StmtPacket>(())
-            .map_err(|e| self.parse_err(e))?;
+            .map_err(|e| self.parse_err(&e))?;
         if usize::from(stmt.num_columns()) > MAX_COLUMNS {
             self.broken = true;
             return Err(DriverError::UnexpectedPacket.into());
@@ -2116,16 +2235,32 @@ impl Conn {
             id: stmt.statement_id(),
             num_params: stmt.num_params(),
         });
-        if self.st.opts.stmt_cache_size > 0 {
-            if self.st.stmts.len() >= self.st.opts.stmt_cache_size {
-                if let Some(key) = self.st.stmts.keys().next().cloned() {
-                    if let Some(evicted) = self.st.stmts.remove(&key) {
-                        self.write_command_raw(&ComStmtClose::new(evicted.id))
-                            .await?;
-                    }
+        let cap = self.st.opts.stmt_cache_size;
+        if cap > 0 {
+            let evicted = if self.st.stmts.len() >= cap {
+                self.st.stmts.extract_if(|_, _| true).next()
+            } else {
+                None
+            };
+            let key = match evicted {
+                // A full cache hands its evicted entry's text buffer to the new statement.
+                Some((mut key, evicted)) => {
+                    self.write_command_raw(&ComStmtClose::new(evicted.id))
+                        .await?;
+                    key.clear();
+                    key.extend_from_slice(query);
+                    key
                 }
-            }
-            self.st.stmts.insert(query.to_vec(), s.clone());
+                None => {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "boot: a kept connection's statement cache fills once; a later miss reuses an evicted entry's buffer"
+                    )]
+                    let key: Vec<u8> = query.to_vec();
+                    key
+                }
+            };
+            self.st.stmts.insert(key, s.clone());
         }
         Ok(s)
     }
@@ -2133,12 +2268,10 @@ impl Conn {
     async fn send_long_data(&mut self, stmt_id: u32, params: &[Value]) -> Result<()> {
         for (i, value) in params.iter().enumerate() {
             if let Value::Bytes(bytes) = value {
-                let chunks: Vec<&[u8]> = if bytes.is_empty() {
-                    vec![&[][..]]
-                } else {
-                    bytes.chunks(MAX_PAYLOAD_LEN - 6).collect()
-                };
-                for chunk in chunks {
+                // An empty value is still sent, as one empty chunk.
+                let mut chunks = bytes.chunks(MAX_PAYLOAD_LEN - 6);
+                let first = chunks.next().unwrap_or(&[][..]);
+                for chunk in std::iter::once(first).chain(chunks) {
                     let cmd = ComStmtSendLongData::new(stmt_id, i as u16, Cow::Borrowed(chunk));
                     self.write_command_raw(&cmd).await?;
                 }
@@ -2154,23 +2287,42 @@ impl Conn {
         }
         let p = ParsedNamedParams::parse(query.as_bytes())
             .map_err(|_| Error::DriverError(DriverError::MixedParams))?;
-        let named = if p.params().is_empty() {
-            None
-        } else {
-            Some(p.params().iter().map(|p| p.to_vec()).collect())
-        };
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "boot: a query text is parsed once per kept connection; the parse is cached"
+        )]
         let parsed = Arc::new(ParsedQuery {
             positional: p.query().to_vec(),
-            named,
+            named: if p.params().is_empty() {
+                None
+            } else {
+                Some(p.params().iter().map(|p| p.to_vec()).collect())
+            },
         });
         let cap = self.st.opts.stmt_cache_size;
         if cap > 0 {
-            if self.st.parsed.len() >= cap {
-                if let Some(key) = self.st.parsed.keys().next().cloned() {
-                    self.st.parsed.remove(&key);
+            let evicted = if self.st.parsed.len() >= cap {
+                self.st.parsed.extract_if(|_, _| true).next()
+            } else {
+                None
+            };
+            let key = match evicted {
+                // A full cache hands its evicted entry's text buffer to the new query.
+                Some((mut key, _)) => {
+                    key.clear();
+                    key.push_str(query);
+                    key
                 }
-            }
-            self.st.parsed.insert(query.to_owned(), parsed.clone());
+                None => {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "boot: a kept connection's parse cache fills once; a later miss reuses an evicted entry's buffer"
+                    )]
+                    let key: String = query.to_owned();
+                    key
+                }
+            };
+            self.st.parsed.insert(key, parsed.clone());
         }
         Ok(parsed)
     }
@@ -2237,12 +2389,7 @@ impl Conn {
             }
             false => {
                 let names = parsed.named.as_deref().unwrap_or_default();
-                let values = SecretValues(
-                    names
-                        .iter()
-                        .map(|name| Value::Bytes(arg(args, name).unwrap_or_default().to_vec()))
-                        .collect(),
-                );
+                let values = long_data_values(names, args);
                 self.execute_values(&stmt, &values.0).await
             }
         }
@@ -2320,12 +2467,7 @@ impl Conn {
                 }
                 // Long data: the generic writes, alone (nothing is pending yet).
                 let names = parsed.named.as_deref().unwrap_or_default();
-                let owned = SecretValues(
-                    names
-                        .iter()
-                        .map(|name| Value::Bytes(arg(&args, name).unwrap_or_default().to_vec()))
-                        .collect(),
-                );
+                let owned = long_data_values(names, &args);
                 self.write_execute_values(&stmt, &owned.0).await?;
                 return Ok(1);
             }
@@ -2635,7 +2777,7 @@ fn convert<T: FromRow>(row: Row) -> Result<T> {
 }
 
 fn auth_refused(error: busbar_contract::abi::sdk::chip::Refused) -> Error {
-    Error::DriverError(DriverError::AuthRefused(error.to_string()))
+    Error::DriverError(DriverError::AuthRefused(failure_text(&error)))
 }
 
 #[cfg(test)]
