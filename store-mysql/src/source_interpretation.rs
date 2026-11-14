@@ -77,9 +77,17 @@ pub(crate) fn interpret<O: OwnerSeal>(
     }
     let profile = profile(physical)?;
     let role = AccountingRole::Fragment;
-    let columns = table.columns.iter().map(String::as_str).collect::<Vec<_>>();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "boot: a source table's column names are listed once per row, while the upgrade interprets the source"
+    )]
+    let columns: Vec<&str> = table.columns.iter().map(String::as_str).collect();
     let row = Row::decode(bytes).map_err(|_| Error::Corrupt)?;
     let decoded = decode::decode(profile, &table.name, &columns, row).map_err(corrupt)?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "boot: a credential's envelope is copied once, while the upgrade interprets the source"
+    )]
     let fact = match decoded {
         HistoricalRow::Key { key, updated_at } => HistoricalFact::Key {
             value: key,
@@ -159,10 +167,15 @@ pub(crate) fn interpret<O: OwnerSeal>(
     group.update(b"mysql.interpreted-row/1\0");
     group.update(&original.table.to_le_bytes());
     group.update(original.native_key.expose_own(owner));
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "boot: a row's group digest is kept once, while the upgrade interprets the source"
+    )]
+    let group: Vec<u8> = group.finish().to_vec();
     Ok(SourceChunk {
         reader: descriptor(physical)?,
         family: fact.family(),
-        group: Secret::held(group.finish().to_vec()),
+        group: Secret::held(group),
         sequence: 0,
         complete: true,
         evidence: vec![SourceEvidence {
@@ -178,7 +191,11 @@ fn archival<O: OwnerSeal>(
     columns: &[&str],
     row: Row<'_>,
 ) -> Result<HistoricalFact<O>, Error> {
-    let values = row.cells().collect::<Vec<_>>();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "boot: an archived row's cells are read once, while the upgrade interprets the source"
+    )]
+    let values: Vec<Cell<'_>> = row.cells().collect();
     let cell = |name: &str| -> Result<Cell<'_>, Error> {
         columns
             .iter()
@@ -196,6 +213,10 @@ fn archival<O: OwnerSeal>(
     let text = |name| -> Result<&str, Error> {
         std::str::from_utf8(bytes(name)?).map_err(|_| Error::Corrupt)
     };
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "boot: an archived optional text is copied once, while the upgrade interprets the source"
+    )]
     let optional = |name| -> Result<Option<String>, Error> {
         if cell(name)? == Cell::Null {
             Ok(None)
@@ -209,7 +230,11 @@ fn archival<O: OwnerSeal>(
             _ => Err(Error::Corrupt),
         }
     };
-    Ok(match table {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "boot: an archived row's fields are copied once, while the upgrade interprets the source"
+    )]
+    let fact = match table {
         "store_records" => HistoricalFact::Record {
             schema: text("schema_id")?.to_owned(),
             key: Secret::held(bytes("rkey")?.to_vec()),
@@ -276,7 +301,8 @@ fn archival<O: OwnerSeal>(
             }
         }
         _ => return Err(Error::UnsupportedFormat),
-    })
+    };
+    Ok(fact)
 }
 
 /// Empty tables still participate in physical format admission.

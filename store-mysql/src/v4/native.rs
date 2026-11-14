@@ -2,11 +2,10 @@
 //! Native InnoDB transactions; every locking prestate read survives until COMMIT.
 use super::backend::{Own, OwnSecret};
 use super::schema;
-use crate::mysqlwire::Conn;
+use crate::mysqlwire::{Conn, Params};
 use busbar_contract::abi::sdk::store::v4::backend::Committed;
 use busbar_contract::abi::sdk::store::v4::retirement::Horizon;
 use busbar_contract::persistence::{control, *};
-use mysql_common::params;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
@@ -16,24 +15,65 @@ use zeroize::Zeroizing;
 type Result<T> = std::result::Result<T, Failure>;
 const RECEIPT_PREFIX: &[u8; 8] = b"BSMR1\0\0\0";
 const FETCH_ROWS: usize = 128;
+// The batch queries below spell FETCH_ROWS as the literal `128`.
+const _: () = assert!(FETCH_ROWS == 128);
+
+/// How a record read locks: a consistent read, a shared lock, or an exclusive lock.
+#[derive(Clone, Copy)]
+enum Lock {
+    Consistent,
+    Shared,
+    Exclusive,
+}
+
+/// The record read, one fixed text per lock (the parameters are positional: namespace, hash).
+macro_rules! record_read {
+    ($lock:literal) => {
+        concat!(
+            "SELECT raw_key,value FROM busbar_v4_records WHERE namespace=? AND address_hash=? ",
+            $lock
+        )
+    };
+}
+
+/// The locator lock, one fixed text per lock (namespace, hash).
+macro_rules! locator_lock {
+    ($lock:literal) => {
+        concat!(
+            "SELECT address_hash FROM busbar_v4_records WHERE namespace=? AND address_hash=? ",
+            $lock
+        )
+    };
+}
+
+/// A key batch's first pass (hashes and key lengths), one fixed text per cursor and lock.
+macro_rules! batch_lengths {
+    ($condition:literal, $lock:literal) => {
+        concat!(
+            "SELECT address_hash,OCTET_LENGTH(raw_key) FROM busbar_v4_records WHERE namespace=? ",
+            $condition,
+            " ORDER BY address_hash LIMIT 128 ",
+            $lock
+        )
+    };
+}
+
+/// A writer's receipt page, one fixed text per cursor (writer, then the cursor).
+macro_rules! receipt_page {
+    ($condition:literal) => {
+        concat!(
+            "SELECT operation FROM busbar_v4_receipts WHERE writer=? ",
+            $condition,
+            " ORDER BY operation LIMIT 128 FOR UPDATE"
+        )
+    };
+}
 
 fn hash_parts(namespace: [u8; 16], key: &[u8]) -> [u8; 32] {
     let mut digest = Sha256::new();
     digest.update(namespace);
     digest.update(key);
     digest.finalize().into()
-}
-fn hash(address: &Address) -> [u8; 32] {
-    hash_parts(address.namespace, &address.key)
-}
-fn address(namespace: NamespaceId, key: &[u8]) -> Address {
-    Address {
-        namespace: namespace.0,
-        key: key.to_vec(),
-    }
-}
-fn generation_address(namespace: [u8; 16]) -> Address {
-    address(control::GENERATION_NAMESPACE, &namespace)
 }
 fn bytes(value: &OwnSecret) -> &[u8] {
     value.expose_own(&Own::here())
@@ -54,13 +94,33 @@ fn generation(value: Option<&[u8]>) -> Result<u64> {
 
 /// Empty suffix is a consistent read. Callers use explicit shared/exclusive locks
 /// for admission; full stored keys are always checked even though the index is hashed.
-async fn get(conn: &mut Conn, at: &Address, lock: &str) -> Result<Option<OwnSecret>> {
-    let row: Option<(Vec<u8>, Vec<u8>)> = conn.exec_first(format!("SELECT raw_key,value FROM busbar_v4_records WHERE namespace=:ns AND address_hash=:hash {lock}"), params! {"ns"=>at.namespace.as_slice(),"hash"=>hash(at).as_slice()}).await.map_err(|_|Failure::Unavailable)?;
+async fn get(conn: &mut Conn, at: &Address, lock: Lock) -> Result<Option<OwnSecret>> {
+    get_at(conn, at.namespace, &at.key, lock).await
+}
+
+async fn get_at(
+    conn: &mut Conn,
+    namespace: [u8; 16],
+    key: &[u8],
+    lock: Lock,
+) -> Result<Option<OwnSecret>> {
+    let query = match lock {
+        Lock::Consistent => record_read!(""),
+        Lock::Shared => record_read!("LOCK IN SHARE MODE"),
+        Lock::Exclusive => record_read!("FOR UPDATE"),
+    };
+    let row: Option<(Vec<u8>, Vec<u8>)> = conn
+        .exec_first(
+            query,
+            (namespace.as_slice(), hash_parts(namespace, key).as_slice()),
+        )
+        .await
+        .map_err(|_| Failure::Unavailable)?;
     match row {
         None => Ok(None),
-        Some((key, value)) => {
+        Some((stored, value)) => {
             let value = OwnSecret::held(value);
-            if key != at.key {
+            if stored != key {
                 return Err(Failure::Corrupt);
             }
             Ok(Some(value))
@@ -69,32 +129,54 @@ async fn get(conn: &mut Conn, at: &Address, lock: &str) -> Result<Option<OwnSecr
 }
 
 pub(super) async fn admission_marker(conn: &mut Conn) -> Result<Option<OwnSecret>> {
-    get(
+    get_at(
         conn,
-        &Address {
-            namespace: lifecycle::ADMISSION_NAMESPACE,
-            key: lifecycle::ADMISSION_KEY.to_vec(),
-        },
-        "",
+        lifecycle::ADMISSION_NAMESPACE,
+        lifecycle::ADMISSION_KEY,
+        Lock::Consistent,
     )
     .await
 }
-async fn lock_locator(conn: &mut Conn, at: &Address, exclusive: bool) -> Result<()> {
-    let lock = if exclusive {
-        "FOR UPDATE"
+async fn lock_locator(
+    conn: &mut Conn,
+    namespace: [u8; 16],
+    key: &[u8],
+    exclusive: bool,
+) -> Result<()> {
+    let query = if exclusive {
+        locator_lock!("FOR UPDATE")
     } else {
-        "LOCK IN SHARE MODE"
+        locator_lock!("LOCK IN SHARE MODE")
     };
-    let _:Option<Vec<u8>>=conn.exec_first(format!("SELECT address_hash FROM busbar_v4_records WHERE namespace=:ns AND address_hash=:hash {lock}"),params!{"ns"=>at.namespace.as_slice(),"hash"=>hash(at).as_slice()}).await.map_err(|_|Failure::Unknown)?;
+    let _: Option<Vec<u8>> = conn
+        .exec_first(
+            query,
+            (namespace.as_slice(), hash_parts(namespace, key).as_slice()),
+        )
+        .await
+        .map_err(|_| Failure::Unknown)?;
     Ok(())
 }
-async fn put(conn: &mut Conn, at: &Address, value: &[u8]) -> Result<()> {
-    conn.exec_drop("INSERT INTO busbar_v4_records(namespace,address_hash,raw_key,value) VALUES(:ns,:hash,:key,:value) ON DUPLICATE KEY UPDATE value=VALUES(value)",params!{"ns"=>at.namespace.as_slice(),"hash"=>hash(at).as_slice(),"key"=>&at.key,"value"=>value}).await.map_err(|_|Failure::Unknown)
+async fn put(conn: &mut Conn, namespace: [u8; 16], key: &[u8], value: &[u8]) -> Result<()> {
+    conn.exec_drop(
+        "INSERT INTO busbar_v4_records(namespace,address_hash,raw_key,value) VALUES(?,?,?,?) ON DUPLICATE KEY UPDATE value=VALUES(value)",
+        (
+            namespace.as_slice(),
+            hash_parts(namespace, key).as_slice(),
+            key,
+            value,
+        ),
+    )
+    .await
+    .map_err(|_| Failure::Unknown)
 }
 async fn delete(conn: &mut Conn, at: &Address) -> Result<()> {
     conn.exec_drop(
-        "DELETE FROM busbar_v4_records WHERE namespace=:ns AND address_hash=:hash",
-        params! {"ns"=>at.namespace.as_slice(),"hash"=>hash(at).as_slice()},
+        "DELETE FROM busbar_v4_records WHERE namespace=? AND address_hash=?",
+        (
+            at.namespace.as_slice(),
+            hash_parts(at.namespace, &at.key).as_slice(),
+        ),
     )
     .await
     .map_err(|_| Failure::Unknown)
@@ -131,7 +213,7 @@ pub(super) async fn read(
     // Shared row and absence/gap locks make every observed value current at the
     // later clock sample; a preceding MVCC snapshot cannot prove that relationship.
     for at in &request.addresses {
-        values.push(get(&mut tx, at, "LOCK IN SHARE MODE").await?);
+        values.push(get(&mut tx, at, Lock::Shared).await?);
     }
     let observed_at = clock(&mut tx, info).await?;
     if request
@@ -155,17 +237,35 @@ async fn key_batch(
     conn: &mut Conn,
     namespace: [u8; 16],
     after: Option<&[u8]>,
-    lock: &str,
+    for_update: bool,
 ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-    let (condition, cursor) = match after {
-        Some(hash) => ("AND address_hash>:after", hash),
-        None => ("", &[][..]),
+    // Positional parameters: the namespace, then the cursor when there is one.
+    let params = || match after {
+        Some(cursor) => Params::from((namespace.as_slice(), cursor)),
+        None => Params::from((namespace.as_slice(),)),
+    };
+    let (lengths_query, condition, lock) = match (after.is_some(), for_update) {
+        (true, false) => (
+            batch_lengths!("AND address_hash>?", ""),
+            "AND address_hash>?",
+            "",
+        ),
+        (true, true) => (
+            batch_lengths!("AND address_hash>?", "FOR UPDATE"),
+            "AND address_hash>?",
+            "FOR UPDATE",
+        ),
+        (false, false) => (batch_lengths!("", ""), "", ""),
+        (false, true) => (batch_lengths!("", "FOR UPDATE"), "", "FOR UPDATE"),
     };
     // Inspect only fixed-size hashes/lengths first. This prevents an internal
     // batch of individually legal large keys from overflowing the wire's existing
     // response budget. The byte target only changes batching: even a larger first
     // key is fetched, so this adds no key-size or range-size admission cap.
-    let lengths:Vec<(Vec<u8>,u64)>=conn.exec(format!("SELECT address_hash,OCTET_LENGTH(raw_key) FROM busbar_v4_records WHERE namespace=:ns {condition} ORDER BY address_hash LIMIT {FETCH_ROWS} {lock}"),params!{"ns"=>namespace.as_slice(),"after"=>cursor}).await.map_err(|_|Failure::Unavailable)?;
+    let lengths: Vec<(Vec<u8>, u64)> = conn
+        .exec(lengths_query, params())
+        .await
+        .map_err(|_| Failure::Unavailable)?;
     if lengths.is_empty() {
         return Ok(Vec::new());
     }
@@ -179,7 +279,14 @@ async fn key_batch(
         fetch += 1;
         size = next;
     }
-    conn.exec(format!("SELECT address_hash,raw_key FROM busbar_v4_records WHERE namespace=:ns {condition} ORDER BY address_hash LIMIT {fetch} {lock}"),params!{"ns"=>namespace.as_slice(),"after"=>cursor}).await.map_err(|_|Failure::Unavailable)
+    // The LIMIT varies per batch: the text is written into the connection's reused buffer.
+    let keys = conn.exec_fmt(
+        format_args!(
+            "SELECT address_hash,raw_key FROM busbar_v4_records WHERE namespace=? {condition} ORDER BY address_hash LIMIT {fetch} {lock}"
+        ),
+        params(),
+    );
+    keys.await.map_err(|_| Failure::Unavailable)
 }
 fn check_key(namespace: [u8; 16], digest: &[u8], key: &[u8]) -> Result<()> {
     if hash_parts(namespace, key).as_slice() != digest {
@@ -219,7 +326,13 @@ pub(super) async fn scan(conn: &mut Conn, info: BackendInfo, request: &Scan) -> 
         .start_snapshot()
         .await
         .map_err(|_| Failure::Unavailable)?;
-    let gen_value = get(&mut tx, &generation_address(request.namespace.0), "").await?;
+    let gen_value = get_at(
+        &mut tx,
+        control::GENERATION_NAMESPACE.0,
+        &request.namespace.0,
+        Lock::Consistent,
+    )
+    .await?;
     let current = generation(gen_value.as_ref().map(bytes))?;
     if !request.allow_change
         && request
@@ -231,7 +344,7 @@ pub(super) async fn scan(conn: &mut Conn, info: BackendInfo, request: &Scan) -> 
     let mut selected = BTreeSet::new();
     let mut cursor = None;
     loop {
-        let batch = key_batch(&mut tx, request.namespace.0, cursor.as_deref(), "").await?;
+        let batch = key_batch(&mut tx, request.namespace.0, cursor.as_deref(), false).await?;
         if batch.is_empty() {
             break;
         }
@@ -259,7 +372,9 @@ pub(super) async fn scan(conn: &mut Conn, info: BackendInfo, request: &Scan) -> 
             namespace: request.namespace.0,
             key,
         };
-        let value = get(&mut tx, &at, "").await?.ok_or(Failure::Corrupt)?;
+        let value = get(&mut tx, &at, Lock::Consistent)
+            .await?
+            .ok_or(Failure::Corrupt)?;
         let size = at
             .key
             .len()
@@ -388,9 +503,9 @@ pub(super) async fn finish_upgrade(
         .await
         .map_err(|_| Failure::Unavailable)?;
     let checked = async {
-    let payload:Option<Vec<u8>>=tx.exec_first("SELECT payload FROM busbar_v4_receipts WHERE writer=:writer AND operation=:operation LOCK IN SHARE MODE",params!{"writer"=>proof.attempt.writer.as_slice(),"operation"=>proof.attempt.operation.as_slice()}).await.map_err(|_|Failure::Unavailable)?;
-    let payload = Zeroizing::new(payload.ok_or(Failure::Refused)?);
-    let receipt = decode_receipt(payload.to_vec())?;
+    let payload:Option<Vec<u8>>=tx.exec_first("SELECT payload FROM busbar_v4_receipts WHERE writer=? AND operation=? LOCK IN SHARE MODE",(proof.attempt.writer.as_slice(),proof.attempt.operation.as_slice())).await.map_err(|_|Failure::Unavailable)?;
+    let mut payload = Zeroizing::new(payload.ok_or(Failure::Refused)?);
+    let receipt = decode_receipt(std::mem::take(&mut *payload))?;
     if receipt.fingerprint != proof.candidate_fingerprint
         || receipt.writer_epoch != proof.attempt.writer_epoch
         || receipt.execution_epoch != proof.attempt.execution_epoch
@@ -398,7 +513,7 @@ pub(super) async fn finish_upgrade(
     {
         return Err(Failure::Refused);
     }
-    let checkpoint = get(&mut tx, &proof.checkpoint_address, "LOCK IN SHARE MODE")
+    let checkpoint = get(&mut tx, &proof.checkpoint_address, Lock::Shared)
         .await?
         .ok_or(Failure::Refused)?;
     let checkpoint_digest: [u8; 32] = Sha256::digest(bytes(&checkpoint)).into();
@@ -408,7 +523,7 @@ pub(super) async fn finish_upgrade(
     let marker = get(
         &mut tx,
         &lifecycle::completion_marker_address(row.target),
-        "LOCK IN SHARE MODE",
+        Lock::Shared,
     )
     .await?
     .ok_or(Failure::Refused)?;
@@ -496,6 +611,32 @@ async fn apply(
     info: BackendInfo,
     request: &PreparedCandidate<Own>,
 ) -> Result<Committed<Own>> {
+    // The connection's working list serves the writer locks, then the namespace generations.
+    let mut scratch = conn.take_scratch();
+    let result = apply_with(conn, info, request, &mut scratch).await;
+    conn.keep_scratch(scratch);
+    result
+}
+
+/// Sort `(id, value)` pairs by id and merge each id's run into one pair; `merge` folds a later
+/// pair's value into the kept one.
+fn sort_merge(pairs: &mut Vec<([u8; 16], u64)>, merge: fn(u64, u64) -> u64) {
+    pairs.sort_unstable_by_key(|(id, _)| *id);
+    pairs.dedup_by(|later, kept| {
+        let same = later.0 == kept.0;
+        if same {
+            kept.1 = merge(kept.1, later.1);
+        }
+        same
+    });
+}
+
+async fn apply_with(
+    conn: &mut Conn,
+    info: BackendInfo,
+    request: &PreparedCandidate<Own>,
+    scratch: &mut Vec<([u8; 16], u64)>,
+) -> Result<Committed<Own>> {
     let candidate = request.candidate();
     let id = candidate.id;
     // Admission locks precede receipt lookup, but carry no authority verdict.
@@ -504,29 +645,44 @@ async fn apply(
     // to insert its receipt. Only locator hashes are read here; full-key/content
     // checks and all authority validation remain after matching receipt replay.
     let bootstrap = control::initialization(candidate, info.dataset);
-    let root_at = address(control::NAMESPACE, control::DATASET_KEY);
     let root_exclusive = bootstrap || changes_control(candidate, control::DATASET_KEY);
-    lock_locator(conn, &root_at, root_exclusive).await?;
-    let mut writer_locks = BTreeMap::from([(id.writer, bootstrap)]);
+    lock_locator(
+        conn,
+        control::NAMESPACE.0,
+        control::DATASET_KEY,
+        root_exclusive,
+    )
+    .await?;
+    // Writer locks in writer order, one per writer: exclusive (1) when any source asks for it.
+    scratch.clear();
+    scratch.push((id.writer, u64::from(bootstrap)));
     for mutation in &candidate.mutations {
         if let Mutation::Put { address, .. } = mutation {
             if address.namespace == control::NAMESPACE.0 {
                 if let Some(control::Key::Writer(writer)) = control::Key::decode(&address.key) {
-                    writer_locks.insert(writer, true);
+                    scratch.push((writer, 1));
                 }
             }
         }
     }
-    for (writer, exclusive) in writer_locks {
+    sort_merge(scratch, |kept, later| kept | later);
+    for &(writer, exclusive) in scratch.iter() {
         lock_locator(
             conn,
-            &address(control::NAMESPACE, &control::writer_key(writer)),
-            exclusive,
+            control::NAMESPACE.0,
+            &control::writer_key(writer),
+            exclusive != 0,
         )
         .await?;
     }
     // Receipt comes before fences, time, predicates and any business-state reads.
-    let receipt:Option<Vec<u8>>=conn.exec_first("SELECT payload FROM busbar_v4_receipts WHERE writer=:writer AND operation=:operation FOR UPDATE",params!{"writer"=>id.writer.as_slice(),"operation"=>id.operation.as_slice()}).await.map_err(|_|Failure::Unknown)?;
+    let receipt: Option<Vec<u8>> = conn
+        .exec_first(
+            "SELECT payload FROM busbar_v4_receipts WHERE writer=? AND operation=? FOR UPDATE",
+            (id.writer.as_slice(), id.operation.as_slice()),
+        )
+        .await
+        .map_err(|_| Failure::Unknown)?;
     if let Some(payload) = receipt {
         let receipt = decode_receipt(payload)?;
         let decision = if receipt.fingerprint == request.fingerprint() {
@@ -547,19 +703,19 @@ async fn apply(
             decision,
         });
     }
-    let writer_at = address(control::NAMESPACE, &control::writer_key(id.writer));
+    let writer_key = control::writer_key(id.writer);
     let root_lock = if bootstrap || changes_control(candidate, control::DATASET_KEY) {
-        "FOR UPDATE"
+        Lock::Exclusive
     } else {
-        "LOCK IN SHARE MODE"
+        Lock::Shared
     };
-    let root = get(conn, &root_at, root_lock).await?;
-    let writer_lock = if bootstrap || changes_control(candidate, &writer_at.key) {
-        "FOR UPDATE"
+    let root = get_at(conn, control::NAMESPACE.0, control::DATASET_KEY, root_lock).await?;
+    let writer_lock = if bootstrap || changes_control(candidate, &writer_key) {
+        Lock::Exclusive
     } else {
-        "LOCK IN SHARE MODE"
+        Lock::Shared
     };
-    let writer = get(conn, &writer_at, writer_lock).await?;
+    let writer = get_at(conn, control::NAMESPACE.0, &writer_key, writer_lock).await?;
     if bootstrap {
         let any_record: Option<Vec<u8>> = conn
             .query_first("SELECT address_hash FROM busbar_v4_records LIMIT 1 FOR UPDATE")
@@ -589,30 +745,43 @@ async fn apply(
     }
     // Namespace locks serialize affected partitions, including range phantoms.
     // There is no exclusive dataset lock on an ordinary write.
-    let namespaces: BTreeSet<_> = candidate
-        .mutations
-        .iter()
-        .map(|mutation| match mutation {
+    // The working list now holds each affected namespace once, in namespace order, with the
+    // generation it moves to.
+    scratch.clear();
+    for mutation in &candidate.mutations {
+        let namespace = match mutation {
             Mutation::Put { address, .. } | Mutation::Delete(address) => address.namespace,
             Mutation::DeleteRange { namespace, .. } => namespace.0,
-        })
-        .collect();
+        };
+        scratch.push((namespace, 0));
+    }
+    sort_merge(scratch, |kept, _| kept);
     let mut invalid = None;
-    if namespaces.contains(&control::GENERATION_NAMESPACE.0) {
+    if scratch
+        .binary_search_by_key(&control::GENERATION_NAMESPACE.0, |(namespace, _)| {
+            *namespace
+        })
+        .is_ok()
+    {
         invalid = Some(Failure::Refused);
     }
-    let mut generations = Vec::new();
-    for namespace in namespaces {
-        let at = generation_address(namespace);
-        let previous = get(conn, &at, "FOR UPDATE").await?;
+    for (namespace, next) in scratch.iter_mut() {
+        let previous = get_at(
+            conn,
+            control::GENERATION_NAMESPACE.0,
+            namespace.as_slice(),
+            Lock::Exclusive,
+        )
+        .await?;
         match generation(previous.as_ref().map(bytes))?.checked_add(1) {
-            Some(next) => generations.push((at, next)),
+            Some(value) => *next = value,
+            // Never written: a refusal returns before any effect.
             None => invalid = Some(Failure::Refused),
         }
     }
     let mut conditions = true;
     for predicate in &candidate.predicates {
-        let previous = get(conn, &predicate.address, "LOCK IN SHARE MODE").await?;
+        let previous = get(conn, &predicate.address, Lock::Shared).await?;
         conditions &= match (&predicate.expected, previous.as_ref()) {
             (ExpectedValue::Absent, None) => true,
             (ExpectedValue::Exact(expected), Some(previous)) => bytes(expected) == bytes(previous),
@@ -623,7 +792,7 @@ async fn apply(
     for mutation in &candidate.mutations {
         match mutation {
             Mutation::Put { address: at, value } => {
-                let previous = get(conn, at, "FOR UPDATE").await?;
+                let previous = get(conn, at, Lock::Exclusive).await?;
                 if at.namespace == control::NAMESPACE.0 && !bootstrap {
                     if let Some(key) = control::Key::decode(&at.key) {
                         if !candidate.predicates.iter().any(|p| p.address == *at) {
@@ -646,7 +815,7 @@ async fn apply(
                 if at.namespace == control::NAMESPACE.0 {
                     invalid = Some(Failure::Refused);
                 }
-                get(conn, at, "FOR UPDATE").await?;
+                get(conn, at, Lock::Exclusive).await?;
             }
             Mutation::DeleteRange { namespace, .. } => {
                 if *namespace == control::NAMESPACE {
@@ -680,15 +849,32 @@ async fn apply(
     let payload = receipt_bytes(request, observed_at.unix_seconds)?;
     for mutation in &candidate.mutations {
         match mutation {
-            Mutation::Put { address, value } => put(conn, address, bytes(value)).await?,
+            Mutation::Put { address, value } => {
+                put(conn, address.namespace, &address.key, bytes(value)).await?
+            }
             Mutation::Delete(at) => delete(conn, at).await?,
             Mutation::DeleteRange { .. } => walk_range(conn, mutation, true).await?,
         }
     }
-    for (at, next) in generations {
-        put(conn, &at, &next.to_le_bytes()).await?;
+    for &(namespace, next) in scratch.iter() {
+        put(
+            conn,
+            control::GENERATION_NAMESPACE.0,
+            &namespace,
+            &next.to_le_bytes(),
+        )
+        .await?;
     }
-    conn.exec_drop("INSERT INTO busbar_v4_receipts(writer,operation,payload) VALUES(:writer,:operation,:payload)",params!{"writer"=>id.writer.as_slice(),"operation"=>id.operation.as_slice(),"payload"=>payload.as_slice()}).await.map_err(|_|Failure::Unknown)?;
+    conn.exec_drop(
+        "INSERT INTO busbar_v4_receipts(writer,operation,payload) VALUES(?,?,?)",
+        (
+            id.writer.as_slice(),
+            id.operation.as_slice(),
+            payload.as_slice(),
+        ),
+    )
+    .await
+    .map_err(|_| Failure::Unknown)?;
     Ok(Committed {
         observed_at,
         decision: Decision::Applied(candidate.result.clone()),
@@ -706,7 +892,7 @@ async fn walk_range(conn: &mut Conn, mutation: &Mutation<Own>, remove: bool) -> 
     };
     let mut cursor = None;
     loop {
-        let batch = key_batch(conn, namespace.0, cursor.as_deref(), "FOR UPDATE").await?;
+        let batch = key_batch(conn, namespace.0, cursor.as_deref(), true).await?;
         if batch.is_empty() {
             return Ok(());
         }
@@ -748,53 +934,80 @@ pub(super) async fn maintain(
         return Ok(());
     }
     for writer in writers {
-        let mut tx = conn
-            .start_transaction()
-            .await
-            .map_err(|_| Failure::Unavailable)?;
-        let stored = get(
-            &mut tx,
-            &address(control::NAMESPACE, &control::writer_key(*writer)),
-            "FOR UPDATE",
-        )
-        .await?
-        .ok_or(Failure::Corrupt)?;
-        let floor = control::Writer::decode(bytes(&stored))
-            .ok_or(Failure::Corrupt)?
-            .retired_through;
-        // Sample monotonic time after native lock admission, never while waiting.
-        let now = Instant::now();
-        let collectible = {
-            let mut guards = horizons.lock().map_err(|_| Failure::Unavailable)?;
-            guards
-                .entry(*writer)
-                .or_insert_with(|| Horizon::new(floor, now))
-                .observe(floor, now)?
-        };
-        if collectible != 0 {
-            let mut receipt_cursor = None;
-            loop {
-                let (condition, after) = match receipt_cursor.as_deref() {
-                    Some(after) => ("AND operation>:after", after),
-                    None => ("", &[][..]),
-                };
-                let rows:Vec<Vec<u8>>=tx.exec(format!("SELECT operation FROM busbar_v4_receipts WHERE writer=:writer {condition} ORDER BY operation LIMIT {FETCH_ROWS} FOR UPDATE"),params!{"writer"=>writer.as_slice(),"after"=>after}).await.map_err(|_|Failure::Unavailable)?;
-                let length = rows.len();
-                for operation in rows {
-                    let payload:Option<Vec<u8>>=tx.exec_first("SELECT payload FROM busbar_v4_receipts WHERE writer=:writer AND operation=:operation FOR UPDATE",params!{"writer"=>writer.as_slice(),"operation"=>operation.as_slice()}).await.map_err(|_|Failure::Unavailable)?;
-                    let receipt = decode_receipt(payload.ok_or(Failure::Corrupt)?)?;
-                    if receipt.execution_epoch <= collectible {
-                        tx.exec_drop("DELETE FROM busbar_v4_receipts WHERE writer=:writer AND operation=:operation",params!{"writer"=>writer.as_slice(),"operation"=>operation.as_slice()}).await.map_err(|_|Failure::Unknown)?;
-                    }
-                    receipt_cursor = Some(operation);
+        maintain_writer(conn, horizons, *writer).await?;
+    }
+    Ok(())
+}
+
+/// One writer's receipt collection, in its own transaction.
+async fn maintain_writer(
+    conn: &mut Conn,
+    horizons: &Mutex<BTreeMap<[u8; 16], Horizon>>,
+    writer: [u8; 16],
+) -> Result<()> {
+    let mut tx = conn
+        .start_transaction()
+        .await
+        .map_err(|_| Failure::Unavailable)?;
+    let stored = get_at(
+        &mut tx,
+        control::NAMESPACE.0,
+        &control::writer_key(writer),
+        Lock::Exclusive,
+    )
+    .await?
+    .ok_or(Failure::Corrupt)?;
+    let floor = control::Writer::decode(bytes(&stored))
+        .ok_or(Failure::Corrupt)?
+        .retired_through;
+    // Sample monotonic time after native lock admission, never while waiting.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "receipt age proof: the Horizon must be sampled after this writer's exclusive lock is admitted, so no earlier shared reading can stand in for it"
+    )]
+    let now = Instant::now();
+    let collectible = {
+        let mut guards = horizons.lock().map_err(|_| Failure::Unavailable)?;
+        guards
+            .entry(writer)
+            .or_insert_with(|| Horizon::new(floor, now))
+            .observe(floor, now)?
+    };
+    if collectible != 0 {
+        let mut receipt_cursor: Option<Vec<u8>> = None;
+        loop {
+            let query = match receipt_cursor {
+                Some(_) => receipt_page!("AND operation>?"),
+                None => receipt_page!(""),
+            };
+            let params = match receipt_cursor.as_deref() {
+                Some(after) => Params::from((writer.as_slice(), after)),
+                None => Params::from((writer.as_slice(),)),
+            };
+            let rows: Vec<Vec<u8>> = tx
+                .exec(query, params)
+                .await
+                .map_err(|_| Failure::Unavailable)?;
+            let length = rows.len();
+            for operation in rows {
+                let payload:Option<Vec<u8>>=tx.exec_first("SELECT payload FROM busbar_v4_receipts WHERE writer=? AND operation=? FOR UPDATE",(writer.as_slice(),operation.as_slice())).await.map_err(|_|Failure::Unavailable)?;
+                let receipt = decode_receipt(payload.ok_or(Failure::Corrupt)?)?;
+                if receipt.execution_epoch <= collectible {
+                    tx.exec_drop(
+                        "DELETE FROM busbar_v4_receipts WHERE writer=? AND operation=?",
+                        (writer.as_slice(), operation.as_slice()),
+                    )
+                    .await
+                    .map_err(|_| Failure::Unknown)?;
                 }
-                if length < FETCH_ROWS {
-                    break;
-                }
+                receipt_cursor = Some(operation);
+            }
+            if length < FETCH_ROWS {
+                break;
             }
         }
-        tx.commit().await.map_err(|_| Failure::Unknown)?;
     }
+    tx.commit().await.map_err(|_| Failure::Unknown)?;
     Ok(())
 }
 
@@ -854,9 +1067,9 @@ mod tests {
             namespace: [255; 16],
             key: vec![0; 2048],
         };
-        let first = hash(&at);
+        let first = hash_parts(at.namespace, &at.key);
         at.key[2047] = 255;
-        assert_ne!(first, hash(&at));
+        assert_ne!(first, hash_parts(at.namespace, &at.key));
         assert_eq!(generation(Some(&u64::MAX.to_le_bytes())), Ok(u64::MAX));
         assert_eq!(generation(Some(&[0; 8])), Err(Failure::Corrupt));
         assert_eq!(generation(None), Ok(0));

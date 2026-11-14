@@ -6,13 +6,45 @@
 //! before any of its other business-table DDL, independently of numeric versions.
 use crate::mysqlwire::Conn;
 use busbar_contract::persistence::Failure;
-use mysql_common::params;
 
 const TAG: &[u8] = b"busbar.native.current.v1";
 const DDL:&str="CREATE TABLE store_meta (k VARCHAR(191) PRIMARY KEY,v TEXT NOT NULL) ENGINE=InnoDB AS SELECT 'schema_version' AS k,'busbar.native.current.v1' AS v";
-const BODY: &str =
-    "SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'busbar current dataset rejects legacy writes'";
-const EVENTS: [&str; 3] = ["INSERT", "UPDATE", "DELETE"];
+/// The guard triggers' action, spelled once for their CREATE text and their recognition.
+macro_rules! body {
+    () => {
+        "SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'busbar current dataset rejects legacy writes'"
+    };
+}
+const BODY: &str = body!();
+/// One guard trigger per legacy write event.
+struct Guard {
+    event: &'static str,
+    name: &'static str,
+    create: &'static str,
+}
+macro_rules! guard_trigger {
+    ($event:literal, $initial:literal) => {
+        Guard {
+            event: $event,
+            name: concat!("busbar_empty_origin_", $initial),
+            create: concat!(
+                "CREATE TRIGGER `busbar_empty_origin_",
+                $initial,
+                "` BEFORE ",
+                $event,
+                " ON store_meta FOR EACH ROW ",
+                body!()
+            ),
+        }
+    };
+}
+const EVENTS: [Guard; 3] = [
+    guard_trigger!("INSERT", "I"),
+    guard_trigger!("UPDATE", "U"),
+    guard_trigger!("DELETE", "D"),
+];
+/// The guards' indexes in trigger-name order (`_D`, `_I`, `_U`).
+const BY_NAME: [usize; 3] = [2, 0, 1];
 const TABLES: [&str; 4] = [
     "store_meta",
     "busbar_v4_meta",
@@ -20,9 +52,6 @@ const TABLES: [&str; 4] = [
     "busbar_v4_receipts",
 ];
 type Result<T> = std::result::Result<T, Failure>;
-fn name(event: &str) -> String {
-    format!("busbar_empty_origin_{}", event.as_bytes()[0] as char)
-}
 
 /// Read-only recognition of only the exact native origin barrier and its owned
 /// DDL subset. An arbitrary preexisting store_meta can never be claimed.
@@ -74,25 +103,29 @@ pub(super) async fn owned(conn: &mut Conn) -> Result<bool> {
         return Err(Failure::Refused);
     }
     let names:Vec<String>=conn.query("SELECT TRIGGER_NAME FROM information_schema.triggers WHERE TRIGGER_SCHEMA=DATABASE() ORDER BY TRIGGER_NAME LIMIT 4").await.map_err(|_|Failure::Unavailable)?;
-    let mut expected = Vec::new();
-    for event in EVENTS {
-        if guard(conn, event).await? {
-            expected.push(name(event));
+    let mut present = [false; 3];
+    for (installed, trigger) in present.iter_mut().zip(&EVENTS) {
+        *installed = guard(conn, trigger).await?;
+    }
+    // The installed guards, in name order, must be exactly the triggers listed.
+    let mut listed = names.iter();
+    for index in BY_NAME {
+        if present[index] && listed.next().map(String::as_str) != Some(EVENTS[index].name) {
+            return Err(Failure::Refused);
         }
     }
-    expected.sort();
-    if names != expected {
+    if listed.next().is_some() {
         return Err(Failure::Refused);
     }
     Ok(true)
 }
-async fn guard(conn: &mut Conn, event: &str) -> Result<bool> {
-    let rows:Vec<(String,String,String,String,String)>=conn.exec("SELECT EVENT_OBJECT_TABLE,EVENT_MANIPULATION,ACTION_TIMING,ACTION_ORIENTATION,ACTION_STATEMENT FROM information_schema.triggers WHERE TRIGGER_SCHEMA=DATABASE() AND TRIGGER_NAME=:name",params!{"name"=>name(event)}).await.map_err(|_|Failure::Unavailable)?;
+async fn guard(conn: &mut Conn, trigger: &Guard) -> Result<bool> {
+    let rows:Vec<(String,String,String,String,String)>=conn.exec("SELECT EVENT_OBJECT_TABLE,EVENT_MANIPULATION,ACTION_TIMING,ACTION_ORIENTATION,ACTION_STATEMENT FROM information_schema.triggers WHERE TRIGGER_SCHEMA=DATABASE() AND TRIGGER_NAME=?",(trigger.name,)).await.map_err(|_|Failure::Unavailable)?;
     match rows.as_slice() {
         [] => Ok(false),
         [(table, e, timing, orientation, body)]
             if table == "store_meta"
-                && e == event
+                && e == trigger.event
                 && timing == "BEFORE"
                 && orientation == "ROW"
                 && body == BODY =>
@@ -115,14 +148,11 @@ pub(super) async fn install(conn: &mut Conn) -> Result<()> {
     if !owned(conn).await? {
         return Err(Failure::Refused);
     }
-    for event in EVENTS {
-        if !guard(conn, event).await? {
-            conn.query_drop(format!(
-                "CREATE TRIGGER `{}` BEFORE {event} ON store_meta FOR EACH ROW {BODY}",
-                name(event)
-            ))
-            .await
-            .map_err(|_| Failure::Unknown)?;
+    for trigger in &EVENTS {
+        if !guard(conn, trigger).await? {
+            conn.query_drop(trigger.create)
+                .await
+                .map_err(|_| Failure::Unknown)?;
         }
     }
     check(conn).await
@@ -131,8 +161,8 @@ pub(super) async fn check(conn: &mut Conn) -> Result<()> {
     if !owned(conn).await? {
         return Err(Failure::Refused);
     }
-    for event in EVENTS {
-        if !guard(conn, event).await? {
+    for trigger in &EVENTS {
+        if !guard(conn, trigger).await? {
             return Err(Failure::Refused);
         }
     }
@@ -157,11 +187,20 @@ pub(super) async fn empty(conn: &mut Conn) -> Result<bool> {
     } else {
         false
     };
-    for table in ["busbar_v4_records", "busbar_v4_receipts"] {
+    for (table, count_query) in [
+        (
+            "busbar_v4_records",
+            "SELECT COUNT(*) FROM busbar_v4_records",
+        ),
+        (
+            "busbar_v4_receipts",
+            "SELECT COUNT(*) FROM busbar_v4_receipts",
+        ),
+    ] {
         if tables.iter().any(|name| name == table) {
             super::schema::verify(conn, table).await?;
             let count: Option<u64> = conn
-                .query_first(format!("SELECT COUNT(*) FROM {table}"))
+                .query_first(count_query)
                 .await
                 .map_err(|_| Failure::Unavailable)?;
             if count != Some(0) {

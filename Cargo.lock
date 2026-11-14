@@ -473,6 +473,7 @@ dependencies = [
  "busbar-transport-tcp",
  "bytes",
  "flate2",
+ "foldhash",
  "getrandom 0.3.4",
  "hex",
  "jsonschema",

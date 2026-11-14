@@ -154,6 +154,56 @@ const AUDIT: &[&str] = &[
     "hash",
 ];
 
+/// The dev profiles' api_keys columns: KEYS and the identity-provider columns.
+const KEYS_DEV: &[&str] = &[
+    "id",
+    "name",
+    "key_group",
+    "allowed_pools",
+    "labels",
+    "enabled",
+    "generation_hash",
+    "created_at",
+    "updated_at",
+    "expires_at",
+    "deleted_at",
+    "revision",
+    "allowed_scopes_ext",
+    "idp_subject",
+    "binding_mode",
+    "minted_by",
+    "idp_provider",
+];
+/// The dev profiles' usage_metering columns: METERING and its pricing start.
+const METERING_DEV: &[&str] = &[
+    "bucket",
+    "key_id",
+    "provider",
+    "model",
+    "key_group_at_use",
+    "pricing_version",
+    "requests",
+    "billable_requests",
+    "tokens_input",
+    "tokens_output",
+    "tokens_cache_read",
+    "tokens_cache_write",
+    "priced_from_ms",
+];
+/// The usage_windows columns with the bucket scope: USAGE and `bucket_scope`.
+const USAGE_SCOPED: &[&str] = &[
+    "window_start",
+    "bucket_id",
+    "model",
+    "requests",
+    "billable_requests",
+    "tokens_input",
+    "tokens_output",
+    "tokens_cache_read",
+    "tokens_cache_write",
+    "bucket_scope",
+];
+
 struct Columns<'a, 'b> {
     unsigned: bool,
     decimal: bool,
@@ -176,19 +226,26 @@ impl<'a, 'b> Columns<'a, 'b> {
         {
             return Err(Error::Columns);
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "boot: a historical row's cells are read once, while the upgrade interprets the source"
+        )]
+        let values: Vec<Cell<'a>> = row.cells().collect();
         Ok(Self {
             unsigned,
             decimal: false,
             names,
-            values: row.cells().collect(),
+            values,
         })
     }
     fn cell(&self, name: &str) -> Cell<'a> {
-        self.values[self
+        // busbar:expect(bp::state_scan, reason = "boot: a historical row's columns are looked up while the upgrade interprets the source")
+        let at = self
             .names
             .iter()
             .position(|n| *n == name)
-            .expect("validated columns")]
+            .expect("validated columns");
+        self.values[at]
     }
     fn bytes(&self, name: &str) -> Result<&'a [u8], Error> {
         match self.cell(name) {
@@ -197,9 +254,14 @@ impl<'a, 'b> Columns<'a, 'b> {
         }
     }
     fn text(&self, name: &str) -> Result<String, Error> {
-        std::str::from_utf8(self.bytes(name)?)
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "boot: a historical text column is copied once, while the upgrade interprets the source"
+        )]
+        let text: Result<String, Error> = std::str::from_utf8(self.bytes(name)?)
             .map(str::to_owned)
-            .map_err(|_| Error::Type)
+            .map_err(|_| Error::Type);
+        text
     }
     fn optional_text(&self, name: &str) -> Result<Option<String>, Error> {
         if self.cell(name) == Cell::Null {
@@ -273,7 +335,12 @@ impl<'a, 'b> Columns<'a, 'b> {
         .into_iter()
         .zip(RESERVED_UNITS)
         {
-            values.insert(unit.to_owned(), self.quantity(column)?);
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "boot: a historical usage unit is named once, while the upgrade interprets the source"
+            )]
+            let unit: String = unit.to_owned();
+            values.insert(unit, self.quantity(column)?);
         }
         Ok(values)
     }
@@ -308,8 +375,13 @@ pub fn decode<'a>(
             ],
         };
         Columns::new(true, columns, row, expected)?;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "boot: an archived table is named once, while the upgrade interprets the source"
+        )]
+        let table: String = table.to_owned();
         return Ok(HistoricalRow::Opaque {
-            table: table.to_owned(),
+            table,
             original: row,
         });
     }
@@ -330,34 +402,12 @@ pub fn decode<'a>(
             _ => return Err(Error::Unsupported),
         }
     };
-    let adjusted;
     if dev && table == key_table {
-        adjusted = KEYS
-            .iter()
-            .copied()
-            .chain([
-                "allowed_scopes_ext",
-                "idp_subject",
-                "binding_mode",
-                "minted_by",
-                "idp_provider",
-            ])
-            .collect::<Vec<_>>();
-        expected = &adjusted;
+        expected = KEYS_DEV;
     } else if dev && table == "usage_metering" {
-        adjusted = METERING
-            .iter()
-            .copied()
-            .chain(["priced_from_ms"])
-            .collect::<Vec<_>>();
-        expected = &adjusted;
+        expected = METERING_DEV;
     } else if table == "usage_windows" {
-        adjusted = USAGE
-            .iter()
-            .copied()
-            .chain(["bucket_scope"])
-            .collect::<Vec<_>>();
-        expected = &adjusted;
+        expected = USAGE_SCOPED;
     }
     let mut c = Columns::new(true, columns, row, expected)?;
     c.decimal = dev;
@@ -369,6 +419,10 @@ pub fn decode<'a>(
         } else {
             Some(c.json("allowed_pools")?)
         };
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "boot: a historical key's pools are read once, while the upgrade interprets the source"
+        )]
         let mut key = VirtualKey {
             id: c.text("id")?,
             generation_hash: c.text("generation_hash")?,
