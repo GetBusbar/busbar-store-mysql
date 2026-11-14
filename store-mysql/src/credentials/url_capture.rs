@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::{Bytes, PasswordAt};
-use zeroize::Zeroizing;
+use busbar_contract::secure::SecureVec;
 type Found = (Bytes, PasswordAt);
 const TWO: &str = "a URL with one password (userinfo or `password=`, not both)";
+const NO_ROOM: &str = "no memory for the credential URL's password";
 
 pub(super) fn split_url(
     text: &str,
     scheme_end: usize,
     query: bool,
-) -> Result<(String, Option<Found>), &'static str> {
+    public: &mut String,
+) -> Result<Option<Found>, &'static str> {
     let head = &text[..scheme_end + 3];
     let rest = &text[scheme_end + 3..];
     let pre_query = rest.find('?').unwrap_or(rest.len());
@@ -21,7 +23,7 @@ pub(super) fn split_url(
         Some(a) if strict.is_some() && !rest[..a].contains(['/', '#']) => PasswordAt::Userinfo,
         _ => PasswordAt::UserinfoUnencoded,
     };
-    let mut public = String::with_capacity(text.len());
+    public.reserve(text.len());
     public.push_str(head);
     let mut password = None;
     let after = match at {
@@ -29,7 +31,7 @@ pub(super) fn split_url(
             let userinfo = &rest[..a];
             match userinfo.split_once(':') {
                 Some((user, pass)) => {
-                    password = Some((decode(pass), userinfo_at));
+                    password = Some((decode(pass)?, userinfo_at));
                     public.push_str(user);
                     public.push('@');
                 }
@@ -53,18 +55,19 @@ pub(super) fn split_url(
             // The kept pairs are written straight into `public`, joined by `&` after a `?`.
             let mut first = true;
             for pair in fragment_free.split('&') {
-                let named = pair.split_once('=').and_then(|(key, value)| {
-                    match decode_form(key).as_slice() {
+                let named = match pair.split_once('=') {
+                    Some((key, value)) => match decode_form(key)?.as_slice() {
                         b"password" => Some(("password", value)),
                         b"pass" => Some(("pass", value)),
                         _ => None,
-                    }
-                });
+                    },
+                    None => None,
+                };
                 if let Some((name, v)) = named {
                     if password.is_some() {
                         return Err(TWO);
                     }
-                    password = Some((decode_form(v), PasswordAt::Query(name)));
+                    password = Some((decode_form(v)?, PasswordAt::Query(name)));
                 } else {
                     public.push(if first { '?' } else { '&' });
                     public.push_str(pair);
@@ -77,7 +80,7 @@ pub(super) fn split_url(
             }
         }
     }
-    Ok((public, password))
+    Ok(password)
 }
 
 fn hex(c: u8) -> Option<u8> {
@@ -90,22 +93,23 @@ fn hex(c: u8) -> Option<u8> {
 }
 
 /// Form decoding: each `+` reads as a space, then `%XX` escapes decode.
-fn decode_form(s: &str) -> Bytes {
+fn decode_form(s: &str) -> Result<Bytes, &'static str> {
     decode_with(s, true)
 }
 
-fn decode(s: &str) -> Bytes {
+fn decode(s: &str) -> Result<Bytes, &'static str> {
     decode_with(s, false)
 }
 
-fn decode_with(s: &str, plus_is_space: bool) -> Bytes {
+fn decode_with(s: &str, plus_is_space: bool) -> Result<Bytes, &'static str> {
     let b = s.as_bytes();
-    let mut out = Zeroizing::new(Vec::with_capacity(b.len()));
+    // Decoding never lengthens the text: the exact room up front, so the buffer never grows.
+    let mut out = SecureVec::with_capacity(b.len()).map_err(|_| NO_ROOM)?;
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'%' && i + 2 < b.len() {
             if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
-                busbar_contract::secure::append(&mut out, &[h << 4 | l]);
+                out.push(h << 4 | l).map_err(|_| NO_ROOM)?;
                 i += 3;
                 continue;
             }
@@ -115,8 +119,8 @@ fn decode_with(s: &str, plus_is_space: bool) -> Bytes {
         } else {
             b[i]
         };
-        busbar_contract::secure::append(&mut out, &[byte]);
+        out.push(byte).map_err(|_| NO_ROOM)?;
         i += 1;
     }
-    out
+    Ok(out)
 }

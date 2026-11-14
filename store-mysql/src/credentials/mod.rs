@@ -5,7 +5,7 @@
 //! URL parsing sees plaintext only during ingestion; every retained password is an SDK Cred.
 
 use busbar_contract::abi::sdk::cred::{redact_encoded_echoes, Cred};
-use zeroize::Zeroizing;
+use busbar_contract::secure::{SecureString, SecureVec};
 
 mod legacy_auth;
 // busbar:request-path
@@ -44,7 +44,7 @@ mod url_capture;
 mod wire;
 pub(crate) use wire::{MysqlAuth, MysqlHandshake};
 
-type Bytes = Zeroizing<Vec<u8>>;
+type Bytes = SecureVec;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PasswordAt {
@@ -143,9 +143,13 @@ impl Eq for CredUrl {}
 
 impl CredUrl {
     pub(crate) fn parse(text: &str) -> Result<Self, &'static str> {
-        let (public, found) = match text.find("://") {
-            Some(i) => url_capture::split_url(text, i, true)?,
-            None => (text.to_owned(), None),
+        let mut public = String::new();
+        let found = match text.find("://") {
+            Some(i) => url_capture::split_url(text, i, true, &mut public)?,
+            None => {
+                public.push_str(text);
+                None
+            }
         };
         let policy = AuthPolicy::parse(&public);
         let legacy = if policy.old {
@@ -205,7 +209,7 @@ impl<'de> serde::Deserialize<'de> for MysqlUrl {
                     .map_err(|_| E::custom("invalid credential URL"))
             }
             fn visit_string<E: serde::de::Error>(self, value: String) -> Result<MysqlUrl, E> {
-                self.visit_str(&Zeroizing::new(value))
+                self.visit_str(SecureString::from(value).as_str())
             }
         }
         deserializer.deserialize_string(Capture)

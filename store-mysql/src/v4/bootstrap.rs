@@ -89,7 +89,7 @@ impl Bootstrap {
         })
     }
     pub(super) fn new() -> Result<Self, String> {
-        let mut authority = zeroize::Zeroizing::new(vec![0; 32]);
+        let mut authority = busbar_contract::secure::SecureVec::zeroed(32);
         getrandom::fill(&mut authority).map_err(|_| "native session identity unavailable")?;
         Ok(Self {
             channels: Arc::new(Channels::new(3)),
@@ -100,7 +100,7 @@ impl Bootstrap {
                 snapshot: None,
                 inspected: None,
                 upgrade: None,
-                authority: Secret::held(authority.to_vec()),
+                authority: Secret::held(authority.into_vec()),
                 reset: false,
                 inspected_current: None,
                 inspected_empty: false,
@@ -1103,20 +1103,21 @@ impl State {
                 if capacity > bounds.bytes as usize {
                     return Err(Error::Bounds);
                 }
-                let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(capacity));
-                busbar_contract::secure::append(&mut bytes, &[1]);
-                busbar_contract::secure::append(&mut bytes, &reader.decoder_digest());
-                busbar_contract::secure::append(&mut bytes, &table.to_le_bytes());
-                busbar_contract::secure::append(
-                    &mut bytes,
+                // Exact room up front: the wiping buffer never grows.
+                let mut bytes = busbar_contract::secure::SecureVec::with_capacity(capacity)
+                    .map_err(|_| Error::Bounds)?;
+                bytes.extend_from_slice(&[1]);
+                bytes.extend_from_slice(&reader.decoder_digest());
+                bytes.extend_from_slice(&table.to_le_bytes());
+                bytes.extend_from_slice(
                     &u32::try_from(length)
                         .map_err(|_| Error::Bounds)?
                         .to_le_bytes(),
                 );
                 if let Some(position) = &position {
-                    busbar_contract::secure::append(&mut bytes, position.expose_own(owner));
+                    bytes.extend_from_slice(position.expose_own(owner));
                 }
-                Some(Secret::held(std::mem::take(&mut *bytes)))
+                Some(Secret::held(bytes.into_vec()))
             };
             let mut coverage = busbar_contract::persistence::archive::Hasher::new();
             coverage.update(&source_digest);

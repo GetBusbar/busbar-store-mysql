@@ -11,6 +11,8 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
+use busbar_contract::abi::sdk::wipe::wipe_bytes;
+use busbar_contract::secure::SecureString;
 use bytes::BytesMut;
 use mysql_common::constants::{
     CapabilityFlags, ColumnType, Command, StatusFlags, DEFAULT_MAX_ALLOWED_PACKET, MAX_PAYLOAD_LEN,
@@ -27,7 +29,7 @@ use mysql_common::proto::codec::{Compression, PacketCodec};
 use mysql_common::proto::MySerialize;
 use mysql_common::row::convert::{from_row_opt, FromRow};
 use mysql_common::value::{BinValue, ServerSide, TextValue, ValueDeserializer};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroize;
 
 pub use mysql_common::params::Params;
 pub use mysql_common::row::Row;
@@ -74,6 +76,27 @@ impl Drop for SecretRows {
                 }
             }
         }
+    }
+}
+
+/// A kept packet buffer (a codec target, so a plain `Vec`): its whole allocation is wiped when it
+/// is recycled ([`wipe_kept`]) and when it drops.
+#[derive(Default)]
+struct SecretBuf(Vec<u8>);
+impl std::ops::Deref for SecretBuf {
+    type Target = Vec<u8>;
+    fn deref(&self) -> &Vec<u8> {
+        &self.0
+    }
+}
+impl std::ops::DerefMut for SecretBuf {
+    fn deref_mut(&mut self) -> &mut Vec<u8> {
+        &mut self.0
+    }
+}
+impl Drop for SecretBuf {
+    fn drop(&mut self) {
+        wipe_bytes(&mut self.0);
     }
 }
 
@@ -260,12 +283,11 @@ fn put_execute(buf: &mut Vec<u8>, id: u32, names: &[Vec<u8>], args: Args<'_>) {
 }
 
 /// Wipe a kept buffer's bytes and keep its allocation, unless it outgrew [`KEEP_BUFFER`].
-fn wipe_kept(buf: &mut Zeroizing<Vec<u8>>) {
+fn wipe_kept(buf: &mut SecretBuf) {
     if buf.capacity() > KEEP_BUFFER {
-        *buf = Zeroizing::new(Vec::new());
+        *buf = SecretBuf::default();
     } else {
-        buf.as_mut_slice().zeroize();
-        buf.clear();
+        wipe_bytes(&mut buf.0);
     }
 }
 
@@ -751,7 +773,7 @@ impl Opts {
     #[must_use]
     pub fn scrub(&self, text: String) -> String {
         self.credential_url
-            .redact_echo(&zeroize::Zeroizing::new(text))
+            .redact_echo(SecureString::from(text).as_str())
     }
 
     pub(crate) fn from_captured(credential_url: CredUrl) -> Result<Opts, UrlError> {
@@ -981,11 +1003,15 @@ impl Io {
             }
             #[cfg(test)]
             Io::Tcp(s) => {
-                let mut buf = Zeroizing::new([0_u8; 16 * 1024]);
-                let n = std::io::Read::read(s, &mut *buf).map_err(|e| e.to_string())?;
-                reserve_wiping(into, n);
-                into.extend_from_slice(&buf[..n]);
-                Ok(n)
+                // Read straight into the wiping input buffer: room first (through the wiping
+                // reserve), then the unread tail cut off again.
+                let start = into.len();
+                reserve_wiping(into, 16 * 1024);
+                into.resize(start + 16 * 1024, 0);
+                let read = std::io::Read::read(s, &mut into[start..]);
+                let n = *read.as_ref().unwrap_or(&0);
+                into.truncate(start + n);
+                read.map_err(|e| e.to_string())
             }
         }
     }
@@ -1030,9 +1056,9 @@ struct State {
     /// The encoded outbound packets of one write, wiped and kept for the next (never above [`KEEP_BUFFER`]).
     out: SecretBytes,
     /// One outbound command payload, wiped and kept for the next.
-    payload: Zeroizing<Vec<u8>>,
+    payload: SecretBuf,
     /// A read packet's buffer handed back by [`Conn::recycle`], wiped, for the next read.
-    spare: Zeroizing<Vec<u8>>,
+    spare: SecretBuf,
     /// Column definitions this connection already parsed, by their exact packet bytes: the
     /// server repeats the same definitions for every execute of a statement, and the parse of
     /// identical bytes is identical, so a repeat reuses the parse (and its shared metadata).
@@ -1171,8 +1197,8 @@ impl State {
             stmts: QueryMap::default(),
             parsed: QueryMap::default(),
             out: SecretBytes(BytesMut::new()),
-            payload: Zeroizing::new(Vec::new()),
-            spare: Zeroizing::new(Vec::new()),
+            payload: SecretBuf::default(),
+            spare: SecretBuf::default(),
             columns: VecDeque::new(),
             sets: VecDeque::new(),
             set: Vec::new(),
@@ -1442,7 +1468,7 @@ impl Conn {
         }
     }
 
-    async fn read_packet(&mut self) -> Result<Zeroizing<Vec<u8>>> {
+    async fn read_packet(&mut self) -> Result<SecretBuf> {
         for _ in 0..MAX_PROGRESS_PACKETS {
             // The kept buffer is empty and wiped ([`Conn::recycle`]); a fresh one otherwise.
             let mut buffer = std::mem::take(&mut self.st.spare);
@@ -1479,7 +1505,7 @@ impl Conn {
     }
 
     /// Hand a read packet's buffer back for the next read: wiped, and kept unless oversized.
-    fn recycle(&mut self, mut packet: Zeroizing<Vec<u8>>) {
+    fn recycle(&mut self, mut packet: SecretBuf) {
         wipe_kept(&mut packet);
         if packet.capacity() > self.st.spare.capacity() {
             self.st.spare = packet;
@@ -1533,7 +1559,7 @@ impl Conn {
     /// Stage a command payload of `len` bytes: the kept buffer, cleared and big enough.
     fn stage_payload(&mut self, len: usize) -> &mut Vec<u8> {
         if self.st.payload.capacity() < len {
-            self.st.payload = Zeroizing::new(Vec::with_capacity(len));
+            self.st.payload = SecretBuf(Vec::with_capacity(len));
         }
         &mut self.st.payload
     }
@@ -1978,7 +2004,7 @@ impl Conn {
         }
     }
 
-    async fn next_row_packet(&mut self) -> Result<Option<Zeroizing<Vec<u8>>>> {
+    async fn next_row_packet(&mut self) -> Result<Option<SecretBuf>> {
         if !self.st.has_results {
             return Ok(None);
         }
@@ -2340,13 +2366,12 @@ impl Conn {
             return Err(DriverError::MismatchedStmtParams(stmt.num_params, values.len()).into());
         }
         let (body, as_long_data) = ComStmtExecuteRequestBuilder::new(stmt.id).build(values);
-        let mut buf = Zeroizing::new(Vec::new());
-        body.serialize(&mut buf);
         if as_long_data {
             self.send_long_data(stmt.id, values).await?;
         }
-        self.st.codec.reset_seq_id();
-        self.encode_packet(&buf)?;
+        // Staged in the kept payload buffer once the long data is out (it stages there too).
+        body.serialize(self.stage_payload(0));
+        self.encode_staged()?;
         self.attach_prepare()?;
         self.flush_out().await
     }

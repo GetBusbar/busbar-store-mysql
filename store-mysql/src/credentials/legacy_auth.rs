@@ -8,15 +8,32 @@ use busbar_contract::abi::sdk::{
     chip::Refused,
     cred::{Cred, Seal},
 };
+use busbar_contract::secure::{SecureArray, SecureVec};
 use mysql_common::scramble::{hash_323, scramble_323_from_verifier};
-use zeroize::Zeroizing;
 
 /// Private custody of the derived verifier. No readable access, Debug or serialization.
-#[derive(Clone)]
 pub(super) struct OldVerifier {
-    words: Zeroizing<[u32; 2]>,
+    words: SecureArray<8>,
     empty: bool,
     secure: bool,
+}
+
+impl Clone for OldVerifier {
+    fn clone(&self) -> Self {
+        Self {
+            words: SecureArray::from(*self.words),
+            empty: self.empty,
+            secure: self.secure,
+        }
+    }
+}
+
+/// The verifier words in custody, little-endian.
+fn verifier_bytes(words: [u32; 2]) -> SecureArray<8> {
+    let mut out = SecureArray::<8>::zeroed();
+    out[..4].copy_from_slice(&words[0].to_le_bytes());
+    out[4..].copy_from_slice(&words[1].to_le_bytes());
+    out
 }
 
 impl OldVerifier {
@@ -31,7 +48,7 @@ impl OldVerifier {
             return Err(Refused("mysql_old_password requires secure_auth=false"));
         }
         Ok(Self {
-            words: Zeroizing::new(hash_323(password)),
+            words: verifier_bytes(hash_323(password)),
             empty: password.is_empty(),
             secure: secure_required,
         })
@@ -45,9 +62,13 @@ impl OldVerifier {
         }
         // Its exact size up front (eight scramble bytes and the NUL), so the wiping buffer never
         // grows (LINT-RULES LR-117) and no unwiped copy is left behind.
-        let mut out = Zeroizing::new(vec![0_u8; if self.empty { 0 } else { 9 }]);
+        let mut out = SecureVec::zeroed(if self.empty { 0 } else { 9 });
         if !self.empty {
-            let scramble = Zeroizing::new(scramble_323_from_verifier(&nonce[..8], *self.words));
+            let words = [
+                u32::from_le_bytes([self.words[0], self.words[1], self.words[2], self.words[3]]),
+                u32::from_le_bytes([self.words[4], self.words[5], self.words[6], self.words[7]]),
+            ];
+            let scramble = SecureArray::from(scramble_323_from_verifier(&nonce[..8], words));
             out[..8].copy_from_slice(&scramble[..]);
         }
         Ok(Cred::captured(out)
