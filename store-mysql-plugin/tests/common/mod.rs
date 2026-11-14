@@ -274,20 +274,30 @@ pub fn open_native(
     dispatcher: std::sync::Arc<busbar_plugin_loader::dispatch::Dispatcher>,
     url: &str,
 ) -> Result<busbar_plugin_loader::store_v4::LoadedPersistence, String> {
-    use busbar_plugin_loader::store_v4::{Limits, LoadedPersistence};
-    let settings = serde_json::json!({"url":url,"input_budget":67108864}).to_string();
-    block(LoadedPersistence::open(
+    block(busbar_plugin_loader::store_v4::LoadedPersistence::open(
         plugin,
         dispatcher,
-        settings.as_bytes(),
-        Limits {
-            descriptor_bytes: 67108864,
-            output_items: 1024,
-            output_bytes: 67108864,
-            decode_bytes: 67108864,
-        },
+        &native_settings(url),
+        native_limits(),
     ))
     .map_err(|e| e.to_string())
+}
+
+/// The settings every native open in these tests names for the database at `url`.
+pub fn native_settings(url: &str) -> Vec<u8> {
+    serde_json::json!({"url":url,"input_budget":67108864})
+        .to_string()
+        .into_bytes()
+}
+
+/// The limits every native open in these tests uses.
+pub fn native_limits() -> busbar_plugin_loader::store_v4::Limits {
+    busbar_plugin_loader::store_v4::Limits {
+        descriptor_bytes: 67108864,
+        output_items: 1024,
+        output_bytes: 67108864,
+        decode_bytes: 67108864,
+    }
 }
 
 /// A private database for real child-boot proofs; no production constructor creates its schema.
