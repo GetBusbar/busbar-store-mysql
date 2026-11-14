@@ -720,7 +720,7 @@ impl State {
                         .enumerate()
                         .filter_map(|(i, c)| c.primary_ordinal.map(|ordinal| (ordinal, i)))
                         .collect::<Vec<_>>();
-                    primary.sort_unstable();
+                    primary.sort();
                     let key = p::legacy_row::encode::<Own>(
                         &primary.iter().map(|(_, i)| cells[*i]).collect::<Vec<_>>(),
                         bounds.bytes as usize,
