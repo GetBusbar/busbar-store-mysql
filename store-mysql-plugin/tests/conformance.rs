@@ -3,6 +3,7 @@
 
 //! Actual linked and loadable native primitive images, including replay after unload.
 mod common;
+use busbar_contract::abi::sdk::store::v4::conformance::slot;
 use busbar_contract::{
     persistence::{self as p, control, PersistenceBackend},
     Secret,
@@ -82,8 +83,9 @@ fn actual_linked_and_dropped_mysql_images_open_ready_read_and_close() {
         result: Secret::new(vec![]),
     })
     .unwrap();
+    let key = p::CommitKey::self_fenced(&p::SelfFenced::check(&bootstrap).unwrap());
     assert!(matches!(
-        common::block(linked.commit(bootstrap)),
+        common::block(linked.commit(bootstrap, key)),
         Ok(p::Decision::Applied(_))
     ));
     let candidate = p::PreparedCandidate::new(p::Candidate {
@@ -105,16 +107,18 @@ fn actual_linked_and_dropped_mysql_images_open_ready_read_and_close() {
     })
     .unwrap();
     assert!(matches!(
-        common::block(linked.commit(candidate.clone())),
+        common::block(linked.commit(candidate.clone(), slot(0, 1))),
         Ok(p::Decision::Applied(_))
     ));
     drop(linked);
     let (plugin, dispatcher) = common::native_plugin(Some(&library)).unwrap();
     let dropped = common::open_native(plugin, dispatcher, &database.url).unwrap();
     assert_eq!(dropped.info(), info);
-    assert!(
-        matches!(common::block(dropped.commit(candidate)),Ok(p::Decision::Applied(value)) if value==Secret::new(vec![7,0,255]))
-    );
+    // The same (slot, seq) through the reloaded image replays the recorded verdict.
+    assert!(matches!(
+        common::block(dropped.commit(candidate, slot(0, 1))),
+        Ok(p::Decision::Applied(_))
+    ));
     let read = common::block(dropped.read(Arc::new(p::Read {
         dataset: info.dataset,
         addresses: vec![address],

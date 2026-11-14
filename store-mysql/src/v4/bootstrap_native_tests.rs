@@ -50,10 +50,18 @@ fn candidate(
     })
     .unwrap()
 }
+/// Single-shot candidates travel self-fenced; every other op keys its own slot, so a
+/// resend of the same op replays its slot row.
 async fn applied(store: &dyn PersistenceBackend, candidate: p::PreparedCandidate) {
-    let expected = candidate.candidate().result.clone();
+    let key = match p::SelfFenced::check(&candidate) {
+        Ok(proof) => p::CommitKey::self_fenced(&proof),
+        Err(_) => busbar_contract::abi::sdk::store::v4::conformance::slot(
+            u32::from(candidate.candidate().id.operation[0]),
+            1,
+        ),
+    };
     assert!(
-        matches!(store.commit(candidate).await.unwrap(),p::Decision::Applied(result) if result==expected)
+        matches!(store.commit(candidate, key).await.unwrap(),p::Decision::Applied(result) if result==Secret::new(Vec::new()))
     );
 }
 fn prepared(url: &str) -> LoadedPrepared {
@@ -271,103 +279,217 @@ fn native_preopen_channels_snapshot_target_and_phase_proofs() {
                 ),
             )
             .await;
+            // Decision 185: the host verified the proof and decided the phase digest;
+            // the store only compares stored bytes with the supplied digests and writes
+            // the digest once into that phase's slot.
             let checkpoint = at([31; 16], b"checkpoint");
-            let mut activation = None;
-            let mut original_activation = None;
-            for (op, phase, value) in [
-                (
+            let sha = |bytes: &[u8]| -> [u8; 32] { Sha256::digest(bytes).into() };
+            let decision =
+                |phase, phase_digest, checkpoint_value: &[u8], marker: &[u8]| l::FinishDecision {
+                    phase,
+                    phase_digest,
+                    checkpoint_address: checkpoint.clone(),
+                    checkpoint_value_digest: sha(checkpoint_value),
+                    marker_value_digest: sha(marker),
+                };
+            let finish = |decision: l::FinishDecision| {
+                prepared.bootstrap(Arc::new(l::Request::Finish {
+                    upgrade: upgrade.clone(),
+                    decision,
+                }))
+            };
+            let mut observer = mysql::Conn::new(mysql::Opts::from_url(&url).unwrap()).unwrap();
+            let mut control = || -> serde_json::Value {
+                use mysql::prelude::Queryable;
+                let payload: Option<Vec<u8>> = observer
+                    .query_first("SELECT payload FROM busbar_upgrade_control WHERE k=X'01'")
+                    .unwrap();
+                serde_json::from_slice(&payload.unwrap()).unwrap()
+            };
+            let digest_json = |digest: [u8; 32]| serde_json::to_value(digest).unwrap();
+            // Activation: the marker bytes do not decode; a store that judged the
+            // marker would refuse, a store that only compares digests publishes.
+            let activation_value = b"activation-checkpoint".as_slice();
+            let activation_marker = b"undecodable activation marker".as_slice();
+            applied(
+                target.as_ref(),
+                candidate(
+                    info,
                     2,
-                    l::CompletionPhase::Activation,
-                    b"activation-checkpoint".as_slice(),
+                    Vec::new(),
+                    vec![
+                        put(checkpoint.clone(), activation_value),
+                        put(l::completion_marker_address(upgrade.id), activation_marker),
+                    ],
                 ),
-                (
-                    3,
-                    l::CompletionPhase::Complete,
-                    b"complete-checkpoint".as_slice(),
+            )
+            .await;
+            let activation_digest = [0xA1; 32];
+            let before = control();
+            for wrong in [
+                decision(
+                    l::CompletionPhase::Activation,
+                    activation_digest,
+                    b"other",
+                    activation_marker,
+                ),
+                decision(
+                    l::CompletionPhase::Activation,
+                    activation_digest,
+                    activation_value,
+                    b"other",
                 ),
             ] {
-                let digest = Sha256::digest(value).into();
-                let marker = l::CompletionMarker {
+                assert_eq!(finish(wrong).await.unwrap_err(), l::Error::Refused);
+                assert_eq!(
+                    control(),
+                    before,
+                    "a refused finish leaves the control record unchanged"
+                );
+            }
+            // A Complete before the Activation slot is filled is refused.
+            assert_eq!(
+                finish(decision(
+                    l::CompletionPhase::Complete,
+                    [0xC1; 32],
+                    activation_value,
+                    activation_marker
+                ))
+                .await
+                .unwrap_err(),
+                l::Error::Refused
+            );
+            assert_eq!(control(), before);
+            let published = finish(decision(
+                l::CompletionPhase::Activation,
+                activation_digest,
+                activation_value,
+                activation_marker,
+            ))
+            .await
+            .unwrap();
+            let l::Response::RecoveryReady(ready) = published.as_ref() else {
+                panic!("recovery proof");
+            };
+            let ready = ready.clone();
+            assert_eq!(ready.target, info.dataset);
+            assert_eq!(ready.activation_receipt_digest, activation_digest);
+            let after = control();
+            assert_eq!(
+                after["activation"]["phase_digest"],
+                digest_json(activation_digest)
+            );
+            assert!(after["completed"].is_null());
+            assert!(prepared.serving().is_err());
+            // Same-digest replay: success, nothing written. Another digest: refused.
+            let replay = finish(decision(
+                l::CompletionPhase::Activation,
+                activation_digest,
+                activation_value,
+                activation_marker,
+            ))
+            .await
+            .unwrap();
+            assert!(matches!(replay.as_ref(), l::Response::RecoveryReady(r) if *r == ready));
+            assert_eq!(control(), after, "an equal-digest replay writes nothing");
+            assert_eq!(
+                finish(decision(
+                    l::CompletionPhase::Activation,
+                    [0xA2; 32],
+                    activation_value,
+                    activation_marker
+                ))
+                .await
+                .unwrap_err(),
+                l::Error::Refused
+            );
+            assert_eq!(control(), after);
+            let opened = prepared
+                .open(l::OpenBinding::Recovery(ready.clone()))
+                .await
+                .unwrap();
+            assert_eq!(opened.info(), info);
+            assert!(prepared.serving().is_err());
+            // Complete: a real marker this time; the Activation slot and RecoveryReady
+            // are unchanged by it.
+            let complete_value = b"complete-checkpoint".as_slice();
+            let marker = l::codec::encode_completion_marker(
+                &l::CompletionMarker {
                     version: l::VERSION,
-                    phase,
+                    phase: l::CompletionPhase::Complete,
                     upgrade: upgrade.id,
                     source: source.dataset,
                     target: info.dataset,
                     checkpoint_address: checkpoint.clone(),
-                    checkpoint_value_digest: digest,
-                };
-                let marker = l::codec::encode_completion_marker(
-                    &marker,
-                    l::Bounds {
-                        items: 1,
-                        bytes: 4096,
-                    },
-                )
-                .unwrap();
-                let commit = candidate(
+                    checkpoint_value_digest: sha(complete_value),
+                },
+                l::Bounds {
+                    items: 1,
+                    bytes: 4096,
+                },
+            )
+            .unwrap();
+            let complete_marker = sha(marker.expose(&busbar_contract::plugin::TestKernelSeal));
+            applied(
+                target.as_ref(),
+                candidate(
                     info,
-                    op,
+                    3,
                     Vec::new(),
                     vec![
-                        put(checkpoint.clone(), value),
+                        put(checkpoint.clone(), complete_value),
                         p::Mutation::Put {
                             address: l::completion_marker_address(upgrade.id),
                             value: marker,
                         },
                     ],
-                );
-                let proof = l::ActivationReceipt {
-                    attempt: commit.candidate().id,
-                    candidate_fingerprint: commit.fingerprint(),
-                    original_result: commit.candidate().result.clone(),
-                    checkpoint_address: checkpoint.clone(),
-                    checkpoint_value_digest: digest,
-                    phase,
-                };
-                if phase==l::CompletionPhase::Activation{original_activation=Some(proof.clone());}
-                applied(target.as_ref(), commit).await;
-                if phase==l::CompletionPhase::Complete {
-                    let replay=prepared.bootstrap(Arc::new(l::Request::Finish{upgrade:upgrade.clone(),activation_receipt:original_activation.clone().unwrap()})).await.unwrap();
-                    assert!(matches!(replay.as_ref(),l::Response::RecoveryReady(ready)if ready.target==info.dataset));
-                    assert!(prepared.serving().is_err());
-                }
-                let finished = prepared
-                    .bootstrap(Arc::new(l::Request::Finish {
-                        upgrade: upgrade.clone(),
-                        activation_receipt: proof.clone(),
-                    }))
-                    .await
-                    .unwrap();
-                if phase == l::CompletionPhase::Activation {
-                    let l::Response::RecoveryReady(ready) = finished.as_ref() else {
-                        panic!("recovery proof");
-                    };
-                    assert!(prepared.serving().is_err());
-                    let opened = prepared
-                        .open(l::OpenBinding::Recovery(ready.clone()))
-                        .await
-                        .unwrap();
-                    assert_eq!(opened.info(), info);
-                    assert!(prepared.serving().is_err());
-                    let mut forged = proof.clone();
-                    forged.phase = l::CompletionPhase::Complete;
-                    assert_eq!(
-                        prepared
-                            .bootstrap(Arc::new(l::Request::Finish {
-                                upgrade: upgrade.clone(),
-                                activation_receipt: forged
-                            }))
-                            .await
-                            .unwrap_err(),
-                        l::Error::Refused
-                    );
-                    activation = Some(opened);
-                } else {
-                    assert!(matches!(finished.as_ref(), l::Response::ServingReady(_)));
-                    let serving = prepared.serving().unwrap();
-                    assert!(Arc::ptr_eq(&serving, activation.as_ref().unwrap()));
-                }
-            }
+                ),
+            )
+            .await;
+            let complete_digest = [0xC1; 32];
+            let complete = l::FinishDecision {
+                phase: l::CompletionPhase::Complete,
+                phase_digest: complete_digest,
+                checkpoint_address: checkpoint.clone(),
+                checkpoint_value_digest: sha(complete_value),
+                marker_value_digest: complete_marker,
+            };
+            let served = finish(complete.clone()).await.unwrap();
+            let l::Response::ServingReady(served) = served.as_ref() else {
+                panic!("serving proof");
+            };
+            assert_eq!(
+                served.recovery, ready,
+                "Complete leaves RecoveryReady unchanged"
+            );
+            assert_eq!(served.completed_checkpoint_digest, sha(complete_value));
+            let completed = control();
+            assert_eq!(
+                completed["activation"], after["activation"],
+                "the Activation slot is never overwritten"
+            );
+            assert_eq!(
+                completed["completed"]["phase_digest"],
+                digest_json(complete_digest)
+            );
+            let serving = prepared.serving().unwrap();
+            assert!(Arc::ptr_eq(&serving, &opened));
+            // Replays after Complete: both are equal-digest no-ops, even though the
+            // current checkpoint no longer hashes to the Activation digest.
+            assert!(matches!(
+                finish(complete).await.unwrap().as_ref(),
+                l::Response::ServingReady(_)
+            ));
+            let replay = finish(decision(
+                l::CompletionPhase::Activation,
+                activation_digest,
+                activation_value,
+                activation_marker,
+            ))
+            .await
+            .unwrap();
+            assert!(matches!(replay.as_ref(), l::Response::RecoveryReady(r) if *r == ready));
+            assert_eq!(control(), completed);
         });
 }
 
@@ -380,7 +502,7 @@ fn native_empty_origin_refuses_old_startup_and_opaque_orphans() {
         let first=prepared(&url);
         let inspected=first.bootstrap(Arc::new(l::Request::Inspect{bounds:l::Bounds{items:256,bytes:1048576}})).await.unwrap();
         assert!(matches!(inspected.as_ref(),l::Response::Inspected(i)if i.state==l::InspectionState::Empty));
-        let opened=first.open(l::OpenBinding::Empty).await.unwrap();assert_eq!(opened.info().physical_version,1);
+        let opened=first.open(l::OpenBinding::Empty).await.unwrap();assert_eq!(opened.info().physical_version,2);
         let second=prepared(&url);
         let inspected=second.bootstrap(Arc::new(l::Request::Inspect{bounds:l::Bounds{items:256,bytes:1048576}})).await.unwrap();
         assert!(matches!(inspected.as_ref(),l::Response::Inspected(i)if i.state==l::InspectionState::Empty));
@@ -393,7 +515,7 @@ fn native_empty_origin_refuses_old_startup_and_opaque_orphans() {
         let source_tables:Option<u64>=old.query_first("SELECT COUNT(*) FROM information_schema.tables WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN ('api_keys','credentials','denylist','store_sequence','usage_windows','usage_metering','audit_log')").unwrap();assert_eq!(source_tables,Some(0));
         let error=old.query_drop("INSERT INTO store_meta(k,v) VALUES('schema_version','3') ON DUPLICATE KEY UPDATE v='3'").unwrap_err();assert!(matches!(error,mysql::Error::MySqlError(ref e)if e.code==1644));
         // A current physical shell may be called Empty only while *all* opaque
-        // rows, receipts and authority are absent. No missing marker heuristic.
+        // rows, slot rows and authority are absent. No missing marker heuristic.
         let address=at([55;16],b"orphan");let mut hash=Sha256::new();hash.update(address.namespace);hash.update(&address.key);let hash=hash.finalize().to_vec();
         old.exec_drop("INSERT INTO busbar_v4_records(namespace,address_hash,raw_key,value) VALUES(?,?,?,?)",(address.namespace.as_slice(),hash,address.key,b"opaque-without-admission".as_slice())).unwrap();
         let broken=prepared(&url);
