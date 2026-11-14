@@ -53,13 +53,11 @@ large_stack_arrays = "deny"
 large_futures = "deny"
 
 [workspace.dependencies]
-# The sanctioned fast map hasher (ruling 311).
-foldhash = "0.2"
-busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "e44cb316aeeda55030a6f36cf8d1396eac6eaee9" }
-busbar-plugin-loader = { git = "https://github.com/GetBusbar/busbar", rev = "e44cb316aeeda55030a6f36cf8d1396eac6eaee9" }
-busbar-kernel = { git = "https://github.com/GetBusbar/busbar", rev = "e44cb316aeeda55030a6f36cf8d1396eac6eaee9" }
-"busbar-core-connector" = { "git" = "https://github.com/GetBusbar/busbar", "rev" = "92601152796081efe686ee2b211d3eed20eff7a1" }
-"busbar-transport-tcp" = { "git" = "https://github.com/GetBusbar/busbar-transport-tcp", "rev" = "df4852895f92f0282b895fdcaf889943dcfd9785" }
+busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "77f119aaa3a05ff40270661d7f3bada91c3bfbd2" }
+busbar-plugin-loader = { git = "https://github.com/GetBusbar/busbar", rev = "77f119aaa3a05ff40270661d7f3bada91c3bfbd2" }
+busbar-kernel = { git = "https://github.com/GetBusbar/busbar", rev = "77f119aaa3a05ff40270661d7f3bada91c3bfbd2" }
+"busbar-core-connector" = { "git" = "https://github.com/GetBusbar/busbar", "rev" = "de53a7b85b706ff189c5ced07ee224d7924d12fa" }
+"busbar-transport-tcp" = { "git" = "https://github.com/GetBusbar/busbar-transport-tcp", "rev" = "30557c9685ee8e8ed61611d2891a265c2c3f74e0" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"
