@@ -42,13 +42,13 @@ impl OldVerifier {
         if nonce.len() < 8 {
             return Err(Refused("mysql_old_password requires an eight-byte nonce"));
         }
-        let mut out = Zeroizing::new(Vec::new());
+        // Its exact size up front, so the wiping buffer never grows (LINT-RULES LR-117).
+        let mut out = Zeroizing::new(vec![0_u8; if self.empty { 0 } else { 9 }]);
         if !self.empty {
             const MAX: u32 = 0x3fff_ffff;
             let hm = hash_323(&nonce[..8]);
             let mut seeds =
                 Zeroizing::new([(self.words[0] ^ hm[0]) % MAX, (self.words[1] ^ hm[1]) % MAX]);
-            out.resize(9, 0);
             for byte in &mut out[..8] {
                 let random = random_323(&mut seeds);
                 *byte = ((*random * 31.0).floor() + 64.0) as u8;
