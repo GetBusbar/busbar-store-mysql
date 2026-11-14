@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 use busbar_contract::abi::sdk::conn::Host;
-use busbar_contract::abi::sdk::store::v4::backend::{Backend, Committed};
-use busbar_contract::abi::sdk::store::v4::retirement::Horizon;
+use busbar_contract::abi::sdk::store::v4::backend::{Backend, CommitSlot, Committed};
 use busbar_contract::abi::sdk::store::wire::{drive_kept, Body, Pool};
 use busbar_contract::abi::sdk::store::{Op, Step};
 use busbar_contract::persistence::*;
@@ -31,7 +29,6 @@ pub(crate) struct MysqlV4 {
     own: Own,
     budget: usize,
     info: Arc<OnceLock<BackendInfo>>,
-    horizons: Arc<Mutex<BTreeMap<[u8; 16], Horizon>>>,
     bootstrap: super::bootstrap::Bootstrap,
 }
 
@@ -89,7 +86,6 @@ impl Backend for MysqlV4 {
             own: Own::here(),
             budget: settings.input_budget,
             info: Arc::new(OnceLock::new()),
-            horizons: Arc::new(Mutex::new(BTreeMap::new())),
             bootstrap: super::bootstrap::Bootstrap::new()?,
         })
     }
@@ -100,9 +96,17 @@ impl Backend for MysqlV4 {
             op,
             "primitive MySQL connection unavailable".to_owned(),
             |conn| {
-                let facts = schema::open(&mut conn)
-                    .await
-                    .map_err(|_| "primitive MySQL physical admission refused".to_owned())?;
+                let facts = match schema::open(&mut conn).await {
+                    Ok(facts) => facts,
+                    // Explain a receipt-era dataset; nothing was changed.
+                    Err(_) if schema::receipt_era(&mut conn).await => {
+                        return Err(
+                            busbar_contract::abi::sdk::store::v4::slot::RECEIPT_ERA_REFUSAL
+                                .to_owned(),
+                        )
+                    }
+                    Err(_) => return Err("primitive MySQL physical admission refused".to_owned()),
+                };
                 info.set(facts)
                     .map_err(|_| "primitive MySQL already connected".to_owned())
             }
@@ -160,36 +164,15 @@ impl Backend for MysqlV4 {
         &self,
         op: &mut Op<'_>,
         request: &PreparedCandidate<Own>,
+        slot: CommitSlot,
     ) -> Step<Result<Committed<Own>, Failure>> {
         let request = request.clone();
         let info = self.info();
-        let horizons = self.horizons.clone();
-        on_conn!(self, op, Failure::Unavailable, |conn| {
-            let result = native::commit(&mut conn, info, &request).await;
-            // Receipt maintenance is a separate transaction and must never replace Applied.
-            if matches!(
-                &result,
-                Ok(Committed {
-                    decision: Decision::Applied(_),
-                    ..
-                })
-            ) {
-                let mut writers = BTreeSet::from([request.candidate().id.writer]);
-                for mutation in &request.candidate().mutations {
-                    if let Mutation::Put { address, .. } = mutation {
-                        if address.namespace == control::NAMESPACE.0 {
-                            if let Some(control::Key::Writer(writer)) =
-                                control::Key::decode(&address.key)
-                            {
-                                writers.insert(writer);
-                            }
-                        }
-                    }
-                }
-                let _ = native::maintain(&mut conn, &horizons, &writers).await;
-            }
-            result
-        })
+        // One native transaction; there is no post-commit maintenance.
+        on_conn!(self, op, Failure::Unavailable, |conn| native::commit(
+            &mut conn, info, &request, slot
+        )
+        .await)
     }
     fn clock(
         &self,

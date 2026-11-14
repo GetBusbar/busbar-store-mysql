@@ -418,7 +418,7 @@ impl State {
                 if tables.iter().all(|t| {
                     matches!(
                         t.as_str(),
-                        "busbar_v4_meta" | "busbar_v4_records" | "busbar_v4_receipts"
+                        "busbar_v4_meta" | "busbar_v4_records" | "busbar_v4_slots"
                     ) || (origin && t == "store_meta")
                 }) {
                     let (source, marker, catalogue) = current_source(control).await?;
@@ -780,10 +780,7 @@ impl State {
                     binding: self.authority.clone(),
                 }))
             }
-            l::Request::Finish {
-                upgrade,
-                activation_receipt,
-            } => {
+            l::Request::Finish { upgrade, decision } => {
                 let prior = self.authorize(&upgrade)?.clone();
                 let control = self.control.as_mut().ok_or(l::Error::Corrupt)?;
                 let actual = native::load(control)
@@ -799,7 +796,7 @@ impl State {
                 native::check(control, &actual)
                     .await
                     .map_err(native_error)?;
-                let row = super::native::finish_upgrade(control, &actual, &activation_receipt)
+                let row = super::native::finish_upgrade(control, &actual, &decision)
                     .await
                     .map_err(|e| {
                         if e == p::Failure::Unknown {
@@ -810,14 +807,11 @@ impl State {
                     })?;
                 let recovery = recovery(&row)?;
                 self.upgrade = Some(row.clone());
-                if activation_receipt.phase == l::CompletionPhase::Complete {
+                if decision.phase == l::CompletionPhase::Complete {
+                    // The host-verified checkpoint the Complete slot was published for.
                     Ok(l::Response::ServingReady(l::ServingReady {
                         recovery,
-                        completed_checkpoint_digest: row
-                            .completed
-                            .as_ref()
-                            .ok_or(l::Error::Corrupt)?
-                            .checkpoint,
+                        completed_checkpoint_digest: decision.checkpoint_value_digest,
                     }))
                 } else {
                     Ok(l::Response::RecoveryReady(recovery))
@@ -839,7 +833,11 @@ fn recovery(row: &native::Upgrade) -> Result<l::RecoveryReady, l::Error> {
     Ok(l::RecoveryReady {
         upgrade: row.target,
         target: p::DatasetId(row.target),
-        activation_receipt_digest: row.activation.as_ref().ok_or(l::Error::Refused)?.receipt,
+        activation_receipt_digest: row
+            .activation
+            .as_ref()
+            .ok_or(l::Error::Refused)?
+            .phase_digest,
         selector_digest: native::selector_digest(row).map_err(native_error)?,
     })
 }

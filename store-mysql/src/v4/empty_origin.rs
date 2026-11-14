@@ -17,7 +17,7 @@ const TABLES: [&str; 4] = [
     "store_meta",
     "busbar_v4_meta",
     "busbar_v4_records",
-    "busbar_v4_receipts",
+    "busbar_v4_slots",
 ];
 type Result<T> = std::result::Result<T, Failure>;
 fn name(event: &str) -> String {
@@ -139,7 +139,7 @@ pub(super) async fn check(conn: &mut Conn) -> Result<()> {
     Ok(())
 }
 /// Only the known physical origin metadata may be ignored. Even one opaque
-/// record/receipt (including authority) prevents classification as Empty.
+/// record/slot row (including authority) prevents classification as Empty.
 pub(super) async fn empty(conn: &mut Conn) -> Result<bool> {
     if !owned(conn).await? {
         return Ok(false);
@@ -157,7 +157,7 @@ pub(super) async fn empty(conn: &mut Conn) -> Result<bool> {
     } else {
         false
     };
-    for table in ["busbar_v4_records", "busbar_v4_receipts"] {
+    for table in ["busbar_v4_records", "busbar_v4_slots"] {
         if tables.iter().any(|name| name == table) {
             super::schema::verify(conn, table).await?;
             let count: Option<u64> = conn

@@ -18,10 +18,21 @@ fn lifecycle_failure(error: crate::legacy::lifecycle::Error) -> Failure {
 
 const META: &str = "busbar_v4_meta";
 const RECORDS: &str = "busbar_v4_records";
-const RECEIPTS: &str = "busbar_v4_receipts";
+const SLOTS: &str = "busbar_v4_slots";
 const META_DDL: &str = "CREATE TABLE busbar_v4_meta (k BINARY(1) NOT NULL PRIMARY KEY, facts BINARY(64) NOT NULL, ready BINARY(1) NOT NULL) ENGINE=InnoDB";
 const RECORDS_DDL: &str = "CREATE TABLE busbar_v4_records (namespace BINARY(16) NOT NULL, address_hash BINARY(32) NOT NULL, raw_key LONGBLOB NOT NULL, value LONGBLOB NOT NULL, PRIMARY KEY(namespace,address_hash)) ENGINE=InnoDB";
-const RECEIPTS_DDL: &str = "CREATE TABLE busbar_v4_receipts (writer BINARY(16) NOT NULL, operation BINARY(16) NOT NULL, payload LONGBLOB NOT NULL, PRIMARY KEY(writer,operation)) ENGINE=InnoDB";
+const SLOTS_DDL: &str = "CREATE TABLE busbar_v4_slots(writer BINARY(16) NOT NULL, slot INT UNSIGNED NOT NULL, seq BIGINT UNSIGNED NOT NULL, fp BINARY(32) NOT NULL, verdict TINYINT UNSIGNED NOT NULL, observed BIGINT NOT NULL, PRIMARY KEY(writer, slot)) ENGINE=InnoDB";
+// Physical format 2: records plus per-(writer, slot) rows (STORE-TRANSACTIONS §2.6).
+use busbar_contract::abi::sdk::store::v4::slot::{PHYSICAL_VERSION, RECEIPT_ERA_VERSION};
+
+/// Whether a refused dataset's facts name the receipt-era physical format. Read-only.
+pub(super) async fn receipt_era(conn: &mut Conn) -> bool {
+    let facts: Result<Vec<Vec<u8>>, _> = conn
+        .query("SELECT facts FROM busbar_v4_meta WHERE k=X'01' LIMIT 2")
+        .await;
+    matches!(facts.as_deref(), Ok([facts]) if metadata::decode(facts)
+        .is_ok_and(|info| info.physical_version == RECEIPT_ERA_VERSION))
+}
 
 pub(super) async fn posture(conn: &mut Conn) -> Result<(), Failure> {
     let (mode, flush, binlog, sync): (String, u64, u64, u64) = conn.query_first(
@@ -85,7 +96,7 @@ pub(super) async fn prepare_upgrade(
 }
 
 pub(super) async fn inspect_current(conn: &mut Conn) -> Result<BackendInfo, Failure> {
-    for table in [META, RECORDS, RECEIPTS] {
+    for table in [META, RECORDS, SLOTS] {
         verify(conn, table).await?;
     }
     let (info, ready) = inspect_initializing(conn).await?;
@@ -108,7 +119,7 @@ pub(super) async fn inspect_initializing(conn: &mut Conn) -> Result<(BackendInfo
         return Err(Failure::Refused);
     }
     let info = metadata::decode(facts).map_err(|_| Failure::Corrupt)?;
-    if info.physical_version != 1 || info.durability != Durability::Local {
+    if info.physical_version != PHYSICAL_VERSION || info.durability != Durability::Local {
         return Err(Failure::Refused);
     }
     Ok((info, ready == &[1]))
@@ -144,7 +155,7 @@ async fn initialize(
             .collect::<Vec<_>>()
     };
     if tables.iter().any(|(name, kind)| {
-        kind != "BASE TABLE" || ![META, RECORDS, RECEIPTS].contains(&name.as_str())
+        kind != "BASE TABLE" || ![META, RECORDS, SLOTS].contains(&name.as_str())
     }) {
         return Err(Failure::Refused);
     }
@@ -180,7 +191,7 @@ async fn initialize(
                 .try_into()
                 .map_err(|_| Failure::Corrupt)?,
             clock_authority: identities[32..].try_into().map_err(|_| Failure::Corrupt)?,
-            physical_version: 1,
+            physical_version: PHYSICAL_VERSION,
             durability: Durability::Local,
         };
         let facts = metadata::encode(info).map_err(|_| Failure::Unavailable)?;
@@ -207,13 +218,13 @@ async fn initialize(
         return Err(Failure::Corrupt);
     }
     let info = metadata::decode(facts).map_err(|_| Failure::Corrupt)?;
-    if info.physical_version != 1 || info.durability != Durability::Local {
+    if info.physical_version != PHYSICAL_VERSION || info.durability != Durability::Local {
         return Err(Failure::Refused);
     }
     if upgrade.is_some_and(|u| info.dataset.0 != u.target) {
         return Err(Failure::Refused);
     }
-    for (table, ddl) in [(RECORDS, RECORDS_DDL), (RECEIPTS, RECEIPTS_DDL)] {
+    for (table, ddl) in [(RECORDS, RECORDS_DDL), (SLOTS, SLOTS_DDL)] {
         let exists: Option<u64> = conn.exec_first("SELECT COUNT(*) FROM information_schema.tables WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=:table", params! {"table" => table}).await.map_err(|_| Failure::Unavailable)?;
         if exists == Some(0) {
             if ready != &[0] {
@@ -262,10 +273,13 @@ pub(super) async fn verify(conn: &mut Conn, table: &str) -> Result<(), Failure> 
             ("raw_key", "longblob", ""),
             ("value", "longblob", ""),
         ],
-        RECEIPTS => vec![
+        SLOTS => vec![
             ("writer", "binary(16)", "PRI"),
-            ("operation", "binary(16)", "PRI"),
-            ("payload", "longblob", ""),
+            ("slot", "int unsigned", "PRI"),
+            ("seq", "bigint unsigned", ""),
+            ("fp", "binary(32)", ""),
+            ("verdict", "tinyint unsigned", ""),
+            ("observed", "bigint", ""),
         ],
         _ => return Err(Failure::Corrupt),
     };
@@ -275,7 +289,7 @@ pub(super) async fn verify(conn: &mut Conn, table: &str) -> Result<(), Failure> 
             .zip(expected)
             .any(|((name, ty, null, key, default, extra), (n, t, k))| {
                 name != n
-                    || ty != t
+                    || integer_type(ty) != t
                     || null != "NO"
                     || key != k
                     || default.is_some()
@@ -288,7 +302,7 @@ pub(super) async fn verify(conn: &mut Conn, table: &str) -> Result<(), Failure> 
     let pk = match table {
         META => vec!["k"],
         RECORDS => vec!["namespace", "address_hash"],
-        _ => vec!["writer", "operation"],
+        _ => vec!["writer", "slot"],
     };
     if indexes.len() != pk.len()
         || indexes.iter().zip(pk).enumerate().any(
@@ -305,4 +319,36 @@ pub(super) async fn verify(conn: &mut Conn, table: &str) -> Result<(), Failure> 
         return Err(Failure::Corrupt);
     }
     Ok(())
+}
+
+/// MySQL before 8.0.19 and MariaDB report integer display widths (`int(10) unsigned`);
+/// the width is not part of the type.
+fn integer_type(column_type: &str) -> String {
+    match (column_type.find('('), column_type.find(')')) {
+        (Some(open), Some(close)) if open < close && column_type[..open].ends_with("int") => {
+            format!("{}{}", &column_type[..open], &column_type[close + 1..])
+        }
+        _ => column_type.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn integer_display_widths_are_not_part_of_the_slot_types() {
+        assert_eq!(integer_type("int(10) unsigned"), "int unsigned");
+        assert_eq!(integer_type("bigint(20)"), "bigint");
+        assert_eq!(integer_type("tinyint unsigned"), "tinyint unsigned");
+        assert_eq!(integer_type("binary(16)"), "binary(16)");
+    }
+
+    #[test]
+    fn receipt_era_refusal_is_explained() {
+        assert_eq!(PHYSICAL_VERSION, 2);
+        assert_eq!(RECEIPT_ERA_VERSION, 1);
+        use busbar_contract::abi::sdk::store::v4::slot::RECEIPT_ERA_REFUSAL;
+        assert!(RECEIPT_ERA_REFUSAL.starts_with("pre-release receipt-era dataset"));
+    }
 }
