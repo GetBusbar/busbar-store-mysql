@@ -85,7 +85,7 @@ fn actual_linked_and_dropped_mysql_images_open_ready_read_and_close() {
     .unwrap();
     let key = p::CommitKey::self_fenced(&p::SelfFenced::check(&bootstrap).unwrap());
     assert!(matches!(
-        common::block(linked.commit(bootstrap, key)),
+        common::block(linked.commit_for_test(bootstrap)),
         Ok(p::Decision::Applied(_))
     ));
     let candidate = p::PreparedCandidate::new(p::Candidate {
@@ -107,18 +107,16 @@ fn actual_linked_and_dropped_mysql_images_open_ready_read_and_close() {
     })
     .unwrap();
     assert!(matches!(
-        common::block(linked.commit(candidate.clone(), slot(0, 1))),
+        common::block(linked.commit_for_test(candidate.clone())),
         Ok(p::Decision::Applied(_))
     ));
     drop(linked);
     let (plugin, dispatcher) = common::native_plugin(Some(&library)).unwrap();
     let dropped = common::open_native(plugin, dispatcher, &database.url).unwrap();
     assert_eq!(dropped.info(), info);
-    // The same (slot, seq) through the reloaded image replays the recorded verdict.
-    assert!(matches!(
-        common::block(dropped.commit(candidate, slot(0, 1))),
-        Ok(p::Decision::Applied(_))
-    ));
+    assert!(
+        matches!(common::block(dropped.commit_for_test(candidate)),Ok(p::Decision::Applied(value)) if value==Secret::new(vec![7,0,255]))
+    );
     let read = common::block(dropped.read(Arc::new(p::Read {
         dataset: info.dataset,
         addresses: vec![address],
@@ -176,4 +174,25 @@ fn a_store_library_loaded_as_another_kind_is_refused() {
     assert!(
         dispatch::load_dropped::<dispatch::kinds::secret::Secret>(&library, &stated, bind).is_err()
     );
+}
+
+/// Core's `PersistenceBackend::commit` takes a `CommitKey` (LINT-RULES R9): a test that drives
+/// the loaded backend directly commits with the dev-only test key.
+trait CommitForTest {
+    fn commit_for_test(
+        &self,
+        candidate: busbar_contract::persistence::PreparedCandidate,
+    ) -> busbar_contract::persistence::Call<'_, busbar_contract::persistence::Decision>;
+}
+
+impl<T: busbar_contract::persistence::PersistenceBackend + ?Sized> CommitForTest for T {
+    fn commit_for_test(
+        &self,
+        candidate: busbar_contract::persistence::PreparedCandidate,
+    ) -> busbar_contract::persistence::Call<'_, busbar_contract::persistence::Decision> {
+        self.commit(
+            candidate,
+            busbar_contract::persistence::CommitKey::for_tests(),
+        )
+    }
 }
