@@ -4,13 +4,13 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use busbar_contract::abi::sdk::conn::Host;
 use busbar_contract::abi::sdk::store::v4::backend::{Backend, Committed};
-use busbar_contract::abi::sdk::store::v4::retirement::Horizon;
 use busbar_contract::abi::sdk::store::wire::{drive_kept, Body, Pool};
 use busbar_contract::abi::sdk::store::{Op, Step};
 use busbar_contract::persistence::*;
 use busbar_contract::Secret;
 
-use super::{native, schema};
+use super::native::{self, Horizon};
+use super::schema;
 use crate::mysqlwire::{Conn, Opts};
 
 busbar_contract::own_seal!(Own);
@@ -36,6 +36,8 @@ pub(crate) struct MysqlV4 {
     own: Own,
     budget: usize,
     info: Arc<OnceLock<BackendInfo>>,
+    /// The host the loader lent at open: its `clock.now` dates receipt maintenance.
+    host: Option<Host<busbar_contract::plugin::markers::StoreKind>>,
     horizons: Arc<Mutex<BTreeMap<[u8; 16], Horizon>>>,
     bootstrap: super::bootstrap::Bootstrap,
 }
@@ -82,7 +84,7 @@ impl Backend for MysqlV4 {
     fn open(
         settings: &[u8],
         secrets: &[&[u8]],
-        _: Option<Host<busbar_contract::plugin::markers::StoreKind>>,
+        host: Option<Host<busbar_contract::plugin::markers::StoreKind>>,
     ) -> Result<Self, String> {
         let settings: Settings = busbar_contract::abi::sdk::cred::settings_lent(settings, secrets)
             .map_err(|_| refused("invalid primitive MySQL settings"))?;
@@ -97,6 +99,7 @@ impl Backend for MysqlV4 {
             own: Own::here(),
             budget: settings.input_budget,
             info: Arc::new(OnceLock::new()),
+            host,
             horizons: Arc::new(Mutex::new(BTreeMap::new())),
             bootstrap: super::bootstrap::Bootstrap::new()?,
         })
@@ -171,6 +174,7 @@ impl Backend for MysqlV4 {
     ) -> Step<Result<Committed<Own>, Failure>> {
         let request = request.clone();
         let info = self.info();
+        let host = self.host;
         let horizons = self.horizons.clone();
         on_conn!(self, op, Failure::Unavailable, |conn| {
             let result = native::commit(&mut conn, info, &request).await;
@@ -194,7 +198,7 @@ impl Backend for MysqlV4 {
                         }
                     }
                 }
-                let _ = native::maintain(&mut conn, &horizons, &writers).await;
+                let _ = native::maintain(&mut conn, host, &horizons, &writers).await;
             }
             result
         })

@@ -3,14 +3,19 @@
 use super::backend::{Own, OwnSecret};
 use super::schema;
 use crate::mysqlwire::{args, Conn, Params};
+use busbar_contract::abi::mechanism::ticket::Ticket;
+use busbar_contract::abi::sdk::conn::Host;
 use busbar_contract::abi::sdk::store::v4::backend::Committed;
-use busbar_contract::abi::sdk::store::v4::retirement::Horizon;
+use busbar_contract::abi::sdk::store::v4::retirement::MIN_RETENTION;
 use busbar_contract::persistence::{control, *};
+use busbar_contract::plugin::markers::StoreKind;
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::sync::Mutex;
+use std::task::Poll;
+use std::time::Duration;
 use zeroize::Zeroizing;
 
 type Result<T> = std::result::Result<T, Failure>;
@@ -1013,10 +1018,61 @@ async fn walk_range(conn: &mut Conn, mutation: &Mutation<Own>, remove: bool) -> 
     }
 }
 
+/// The SDK's receipt horizon (`store::v4::retirement::Horizon`, the same proof and rules)
+/// kept on the host clock's monotonic nanoseconds (`clock.now`'s `mono_ns`) rather than on
+/// a `std::time::Instant`: the store reads no OS clock of its own.
+#[derive(Debug)]
+pub(super) struct Horizon {
+    collectible: u64,
+    pending: u64,
+    observed_ns: u64,
+}
+
+impl Horizon {
+    /// Begin observing a floor already proven durably retired by this backend.
+    fn new(retired_floor: u64, now_ns: u64) -> Self {
+        Self {
+            collectible: 0,
+            pending: retired_floor,
+            observed_ns: now_ns,
+        }
+    }
+
+    /// The highest floor whose receipts have existed for a full [`MIN_RETENTION`]. A lowered
+    /// floor is corruption, not permission to reset the timer.
+    fn observe(&mut self, retired_floor: u64, now_ns: u64) -> Result<u64> {
+        if retired_floor < self.pending {
+            return Err(Failure::Corrupt);
+        }
+        if self.pending > self.collectible
+            && now_ns
+                .checked_sub(self.observed_ns)
+                .is_some_and(|elapsed| Duration::from_nanos(elapsed) >= MIN_RETENTION)
+        {
+            self.collectible = self.pending;
+        }
+        if self.pending == self.collectible && retired_floor > self.pending {
+            self.pending = retired_floor;
+            self.observed_ns = now_ns;
+        }
+        Ok(self.collectible)
+    }
+}
+
+/// The host's monotonic time now (`clock.now`, which never pends), in nanoseconds.
+fn host_mono_ns(host: Option<Host<StoreKind>>) -> Result<u64> {
+    let host = host.ok_or(Failure::Unavailable)?;
+    match host.connector(Ticket::NONE).clock_now() {
+        Poll::Ready(Ok(reading)) => Ok(reading.mono_ns),
+        Poll::Ready(Err(_)) | Poll::Pending => Err(Failure::Unavailable),
+    }
+}
+
 /// A durable retirement is observed only while holding its exclusive native row
 /// lock. This waits for every earlier shared-lock writer transaction to complete.
 pub(super) async fn maintain(
     conn: &mut Conn,
+    host: Option<Host<StoreKind>>,
     horizons: &Mutex<BTreeMap<[u8; 16], Horizon>>,
     writers: &BTreeSet<[u8; 16]>,
 ) -> Result<()> {
@@ -1031,7 +1087,7 @@ pub(super) async fn maintain(
         return Ok(());
     }
     for writer in writers {
-        retire(conn, horizons, *writer).await?;
+        retire(conn, host, horizons, *writer).await?;
     }
     Ok(())
 }
@@ -1040,6 +1096,7 @@ pub(super) async fn maintain(
 /// native row lock.
 async fn retire(
     conn: &mut Conn,
+    host: Option<Host<StoreKind>>,
     horizons: &Mutex<BTreeMap<[u8; 16], Horizon>>,
     writer: [u8; 16],
 ) -> Result<()> {
@@ -1060,8 +1117,8 @@ async fn retire(
         .ok_or(Failure::Corrupt)?
         .retired_through;
     // Sample monotonic time after native lock admission, never while waiting: this
-    // step's one reading of the shared clock.
-    let now = crate::clock::now();
+    // step's one reading of the host clock.
+    let now = host_mono_ns(host)?;
     let collectible = {
         let mut guards = horizons.lock().map_err(|_| Failure::Unavailable)?;
         guards
