@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use bytes::BytesMut;
 use mysql_common::constants::{
-    CapabilityFlags, Command, StatusFlags, DEFAULT_MAX_ALLOWED_PACKET, MAX_PAYLOAD_LEN,
+    CapabilityFlags, ColumnType, Command, StatusFlags, DEFAULT_MAX_ALLOWED_PACKET, MAX_PAYLOAD_LEN,
 };
 use mysql_common::io::{ParseBuf, ReadMysqlExt};
 use mysql_common::named_params::ParsedNamedParams;
@@ -120,6 +120,9 @@ pub(crate) const NATIVE_INIT: &[&str] = &[
 ];
 const BATCH_NATIVE_INIT: &str = "SET SESSION sql_mode = CONCAT(@@sql_mode, ',STRICT_ALL_TABLES'), time_zone = '+00:00', transaction_isolation = 'REPEATABLE-READ'";
 
+/// The native identity query ([`crate::legacy::native_identity`]), the first statement of every op.
+pub(crate) const IDENTITY_QUERY: &str = "SELECT @@GLOBAL.server_uuid,DATABASE()";
+
 /// Older dialects and managed SQL filters can reject the combined spelling.
 /// Retry only the existing authoritative commands, never a transport/codec fault.
 pub(crate) fn batching_refused(error: &Error) -> bool {
@@ -136,6 +139,231 @@ const MAX_DEFAULT_PACKET: usize = 64 * 1024 * 1024;
 
 fn result_budget_exceeded(rows: usize, bytes: usize) -> bool {
     rows > MAX_RESULT_ROWS || bytes > MAX_RESULT_BYTES
+}
+
+/// A reusable per-connection buffer larger than this is released after use rather than kept,
+/// so a burst of large values does not pin memory on an idle kept connection.
+const KEEP_BUFFER: usize = 16 * 1024;
+/// Column definitions remembered per connection ([`State::columns`]).
+const KEEP_COLUMNS: usize = 16;
+/// Request bytes a pipeline may have in flight. Small enough that the whole batch always fits
+/// the socket buffers, so writing it can never wait on the server draining its answers.
+const PIPELINE_BYTES: usize = 8 * 1024;
+
+/// Named parameters, borrowed: `(name, bytes)` in any order, as `params!` named them.
+pub(crate) type Args<'a> = &'a [(&'a str, &'a [u8])];
+
+/// `args!{"ns" => a, "hash" => b}`: borrowed byte parameters for the `*_args` statements.
+macro_rules! args {
+    ($($name:literal => $value:expr),* $(,)?) => {
+        &[$(($name, &$value[..])),*][..]
+    };
+}
+pub(crate) use args;
+
+/// The query-text hasher of the statement caches (FxHash). Keys are this crate's own SQL
+/// texts, never user input, and each cache is bounded by `stmt_cache_size`, so flooding is
+/// not a concern; SipHash over a few hundred bytes per statement was.
+#[derive(Default, Clone, Copy)]
+struct QueryHash;
+impl std::hash::BuildHasher for QueryHash {
+    type Hasher = FxHasher;
+    fn build_hasher(&self) -> FxHasher {
+        FxHasher(0)
+    }
+}
+struct FxHasher(u64);
+impl std::hash::Hasher for FxHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        const K: u64 = 0x51_7c_c1_b7_27_22_0a_95;
+        let (words, rest) = bytes.as_chunks::<8>();
+        for word in words {
+            self.0 = (self.0.rotate_left(5) ^ u64::from_le_bytes(*word)).wrapping_mul(K);
+        }
+        for &byte in rest {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(byte)).wrapping_mul(K);
+        }
+    }
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+fn zip_args<'a, const N: usize>(
+    names: [&'a str; N],
+    values: [&'a [u8]; N],
+) -> [(&'a str, &'a [u8]); N] {
+    let mut i = 0;
+    names.map(|name| {
+        let value = values[i];
+        i += 1;
+        (name, value)
+    })
+}
+
+/// The value `args` names `name` (the last, as a `params!` map keeps the last of a repeated name).
+fn arg<'a>(args: Args<'a>, name: &[u8]) -> Option<&'a [u8]> {
+    args.iter()
+        .rev()
+        .find(|(key, _)| key.as_bytes() == name)
+        .map(|(_, value)| *value)
+}
+
+fn missing(name: &[u8]) -> Error {
+    Error::DriverError(DriverError::MissingNamedParameter(
+        String::from_utf8_lossy(name).into_owned(),
+    ))
+}
+
+/// The length of `n` as a MySQL length-encoded integer.
+fn lenenc_len(n: u64) -> usize {
+    match n {
+        0..=250 => 1,
+        251..=0xffff => 3,
+        0x1_0000..=0xff_ffff => 4,
+        _ => 9,
+    }
+}
+
+fn put_lenenc(buf: &mut Vec<u8>, n: u64) {
+    match n {
+        0..=250 => buf.push(n as u8),
+        251..=0xffff => {
+            buf.push(0xfc);
+            buf.extend_from_slice(&(n as u16).to_le_bytes());
+        }
+        0x1_0000..=0xff_ffff => {
+            buf.push(0xfd);
+            buf.extend_from_slice(&(n as u32).to_le_bytes()[..3]);
+        }
+        _ => {
+            buf.push(0xfe);
+            buf.extend_from_slice(&n.to_le_bytes());
+        }
+    }
+}
+
+/// The `COM_STMT_EXECUTE` payload `ComStmtExecuteRequestBuilder` serializes for statement `id`
+/// with every parameter `Value::Bytes` (no long data), the values taken from `args` by name.
+fn put_execute(buf: &mut Vec<u8>, id: u32, names: &[Vec<u8>], args: Args<'_>) {
+    buf.push(Command::COM_STMT_EXECUTE as u8);
+    buf.extend_from_slice(&id.to_le_bytes());
+    buf.push(0); // CURSOR_TYPE_NO_CURSOR
+    buf.extend_from_slice(&1u32.to_le_bytes()); // iteration count
+    if names.is_empty() {
+        return;
+    }
+    // A bytes value is never NULL: the bitmap is all zero.
+    buf.resize(buf.len() + names.len().div_ceil(8), 0);
+    buf.push(1); // NEW_PARAMS_BOUND
+    for _ in names {
+        buf.extend_from_slice(&[ColumnType::MYSQL_TYPE_VAR_STRING as u8, 0]);
+    }
+    for name in names {
+        let value = arg(args, name).unwrap_or_default();
+        put_lenenc(buf, value.len() as u64);
+        buf.extend_from_slice(value);
+    }
+}
+
+/// Wipe a kept buffer's bytes and keep its allocation, unless it outgrew [`KEEP_BUFFER`].
+fn wipe_kept(buf: &mut Zeroizing<Vec<u8>>) {
+    if buf.capacity() > KEEP_BUFFER {
+        *buf = Zeroizing::new(Vec::new());
+    } else {
+        buf.as_mut_slice().zeroize();
+        buf.clear();
+    }
+}
+
+/// A result row whose every column is bytes, decoded straight from the binary row packet
+/// without the generic `Value`/`Row` staging. Anything the fast decode does not take (a NULL,
+/// a non-bytes column type, a short packet) goes through the generic parse and conversion,
+/// so results and refusals are exactly the generic path's.
+pub(crate) trait BytesRow: FromRow + Sized {
+    const WIDTH: usize;
+    fn build(next: &mut dyn FnMut() -> Option<Vec<u8>>) -> Option<Self>;
+    fn wipe(&mut self);
+}
+impl BytesRow for Vec<u8> {
+    const WIDTH: usize = 1;
+    fn build(next: &mut dyn FnMut() -> Option<Vec<u8>>) -> Option<Self> {
+        next()
+    }
+    fn wipe(&mut self) {
+        self.zeroize();
+    }
+}
+impl BytesRow for (Vec<u8>, Vec<u8>) {
+    const WIDTH: usize = 2;
+    fn build(next: &mut dyn FnMut() -> Option<Vec<u8>>) -> Option<Self> {
+        let first = next()?;
+        match next() {
+            Some(second) => Some((first, second)),
+            None => {
+                let mut first = first;
+                first.zeroize();
+                None
+            }
+        }
+    }
+    fn wipe(&mut self) {
+        self.0.zeroize();
+        self.1.zeroize();
+    }
+}
+
+/// A fast-decoded row, wiped if it is dropped before it is handed over.
+struct Held<T: BytesRow>(Option<T>);
+impl<T: BytesRow> Drop for Held<T> {
+    fn drop(&mut self) {
+        if let Some(row) = &mut self.0 {
+            row.wipe();
+        }
+    }
+}
+
+/// Whether the binary protocol decodes this column type as `Value::Bytes` (a length-encoded string).
+fn bytes_column(column: &Column) -> bool {
+    use ColumnType as T;
+    matches!(
+        column.column_type(),
+        T::MYSQL_TYPE_STRING
+            | T::MYSQL_TYPE_VAR_STRING
+            | T::MYSQL_TYPE_BLOB
+            | T::MYSQL_TYPE_TINY_BLOB
+            | T::MYSQL_TYPE_MEDIUM_BLOB
+            | T::MYSQL_TYPE_LONG_BLOB
+            | T::MYSQL_TYPE_SET
+            | T::MYSQL_TYPE_ENUM
+            | T::MYSQL_TYPE_DECIMAL
+            | T::MYSQL_TYPE_VARCHAR
+            | T::MYSQL_TYPE_BIT
+            | T::MYSQL_TYPE_NEWDECIMAL
+            | T::MYSQL_TYPE_GEOMETRY
+            | T::MYSQL_TYPE_VECTOR
+            | T::MYSQL_TYPE_JSON
+    )
+}
+
+/// The fast decode of [`BytesRow`]: `None` sends the packet through the generic path.
+fn fast_row<T: BytesRow>(payload: &[u8], columns: &[Column]) -> Option<T> {
+    if columns.len() != T::WIDTH || !columns.iter().all(bytes_column) {
+        return None;
+    }
+    // Binary row: a 0x00 header, the server-side NULL bitmap, then the values (as `parse_row`).
+    let mut input = ParseBuf(payload);
+    if input.checked_eat_u8() != Some(0) {
+        return None;
+    }
+    let bitmap = input
+        .parse::<NullBitmap<ServerSide, Cow<'_, [u8]>>>(columns.len())
+        .ok()?;
+    if (0..columns.len()).any(|i| bitmap.is_null(i)) {
+        return None;
+    }
+    let mut next = || Some(input.checked_eat_lenenc_str()?.to_vec());
+    T::build(&mut next)
 }
 
 /// A server-side failure (an ERR packet).
@@ -405,6 +633,8 @@ pub struct Opts {
     pub stmt_cache_size: usize,
     /// Captured before any public URL parsing; clones share SDK-owned secret storage.
     credential_url: CredUrl,
+    /// [`Opts::target`], formatted once when the URL is parsed (every op dials it).
+    dial: String,
 }
 
 impl fmt::Debug for Opts {
@@ -519,6 +749,7 @@ impl Opts {
             enable_cleartext_plugin: false,
             stmt_cache_size: STMT_CACHE_DEFAULT,
             credential_url: credential_url.clone(),
+            dial: String::new(),
         };
         let pairs: HashMap<String, String> = url.query_pairs().into_owned().collect();
         for (key, value) in &pairs {
@@ -612,6 +843,7 @@ impl Opts {
                 _ => return Err(UrlError::UnknownParameter(key.to_string())),
             }
         }
+        opts.dial = opts.target();
         Ok(opts)
     }
 
@@ -726,9 +958,26 @@ struct State {
     nonce: Vec<u8>,
     auth_plugin: AuthPlugin<'static>,
     /// Prepared statements by their (positional) query text.
-    stmts: HashMap<Vec<u8>, Arc<Stmt>>,
+    stmts: HashMap<Vec<u8>, Arc<Stmt>, QueryHash>,
     /// Each query text's parse into (positional text, named-parameter order), so a repeated query is not re-parsed per execute.
-    parsed: HashMap<String, Arc<ParsedQuery>>,
+    parsed: HashMap<String, Arc<ParsedQuery>, QueryHash>,
+    /// The encoded outbound packets of one write, wiped and kept for the next (never above [`KEEP_BUFFER`]).
+    out: SecretBytes,
+    /// One outbound command payload, wiped and kept for the next.
+    payload: Zeroizing<Vec<u8>>,
+    /// A read packet's buffer handed back by [`Conn::recycle`], wiped, for the next read.
+    spare: Zeroizing<Vec<u8>>,
+    /// Column definitions this connection already parsed, by their exact packet bytes: the
+    /// server repeats the same definitions for every execute of a statement, and the parse of
+    /// identical bytes is identical, so a repeat reuses the parse (and its shared metadata).
+    columns: Vec<(Vec<u8>, Column)>,
+    /// Result-set shapes this connection already built from [`State::columns`], shared again for an
+    /// equal set (the same definitions in the same order).
+    sets: Vec<Arc<[Column]>>,
+    /// The columns of the result set being read (kept for the next).
+    set: Vec<Column>,
+    /// A throwaway target for re-deriving the codec's sequence state before a pipelined answer.
+    rewind: BytesMut,
     /// The last OK packet (affected rows, last insert id).
     has_results: bool,
     /// The connection is a unix socket (the driver sent a cleartext password over one).
@@ -750,6 +999,15 @@ pub struct Conn {
     st: State,
     /// A `Transaction` was dropped uncommitted: roll it back before the next statement.
     rollback_pending: bool,
+    /// A query [`Conn::open_ahead`] already wrote whose answer is unread: the next [`Conn::query`]
+    /// of exactly that text reads it; anything else first reads and drops it.
+    ahead: Option<&'static str>,
+    /// The statement [`Conn::will_prepare`] declared for the next write.
+    next_prepare: Option<Arc<ParsedQuery>>,
+    /// A prepare written ahead whose answer is unread.
+    preparing: Option<Arc<ParsedQuery>>,
+    /// A prepare written ahead that the server refused, for that statement's `prepare`.
+    prepare_failed: Option<(Arc<ParsedQuery>, Error)>,
     /// The byte stream failed (an I/O or codec error): never kept.
     broken: bool,
     /// [`Conn::release`] reset it: keep it.
@@ -808,8 +1066,15 @@ impl State {
             connection_id: 0,
             nonce: Vec::new(),
             auth_plugin: AuthPlugin::MysqlNativePassword,
-            stmts: HashMap::new(),
-            parsed: HashMap::new(),
+            stmts: HashMap::default(),
+            parsed: HashMap::default(),
+            out: SecretBytes(BytesMut::new()),
+            payload: Zeroizing::new(Vec::new()),
+            spare: Zeroizing::new(Vec::new()),
+            columns: Vec::new(),
+            sets: Vec::new(),
+            set: Vec::new(),
+            rewind: BytesMut::new(),
             has_results: false,
             socket,
         }
@@ -825,6 +1090,10 @@ impl Conn {
             io,
             st: State::new(opts),
             rollback_pending: false,
+            ahead: None,
+            next_prepare: None,
+            preparing: None,
+            prepare_failed: None,
             broken: false,
             keep: false,
         }
@@ -832,7 +1101,23 @@ impl Conn {
 
     /// THE OP'S CONNECTION over `wire` (need `need`, the target the URL names): the kept one when it is idle and answers a ping (the driver pool's `check_health`), else a fresh dial, its handshake, authentication, `max_allowed_packet` and the `init` statements, exactly as the driver's `Conn::new` ran them.
     pub async fn open(wire: Wire, opts: &Arc<Opts>, need: u32, init: &[&str]) -> Result<Conn> {
-        Self::open_unscrubbed(wire, opts, need, init)
+        Self::open_unscrubbed(wire, opts, need, init, None)
+            .await
+            .map_err(|e| e.scrubbed(opts))
+    }
+
+    /// [`Conn::open`] for an op whose first statement is the text query `ahead`: a kept
+    /// connection's health ping and that query go out in one write (a fresh connection sends
+    /// it later, as usual). The ping is still judged first: a connection that fails it is
+    /// discarded unread, exactly as before, and the query is then sent on its replacement.
+    pub async fn open_ahead(
+        wire: Wire,
+        opts: &Arc<Opts>,
+        need: u32,
+        init: &[&str],
+        ahead: &'static str,
+    ) -> Result<Conn> {
+        Self::open_unscrubbed(wire, opts, need, init, Some(ahead))
             .await
             .map_err(|e| e.scrubbed(opts))
     }
@@ -842,6 +1127,7 @@ impl Conn {
         opts: &Arc<Opts>,
         need: u32,
         init: &[&str],
+        ahead: Option<&'static str>,
     ) -> Result<Conn> {
         let timeout = opts
             .tcp_connect_timeout_ms
@@ -852,7 +1138,7 @@ impl Conn {
                 opts.scrub(e.to_string()),
             ))))
         };
-        wire.connect_timed(need, Some(&opts.target()), timeout)
+        wire.connect_timed(need, Some(&opts.dial), timeout)
             .await
             .map_err(could_not)?;
         if wire.reused() {
@@ -864,10 +1150,18 @@ impl Conn {
                     io: Io::Wire(wire.clone()),
                     st,
                     rollback_pending: false,
+                    ahead: None,
+                    next_prepare: None,
+                    preparing: None,
+                    prepare_failed: None,
                     broken: false,
                     keep: false,
                 };
-                if c.ping().await.is_ok() {
+                let healthy = match ahead {
+                    Some(query) if c.can_pipeline() => c.ping_ahead(query).await,
+                    _ => c.ping().await,
+                };
+                if healthy.is_ok() {
                     return Ok(c);
                 }
 
@@ -897,7 +1191,11 @@ impl Conn {
 
     /// The op is done with the connection: reset it for the next op (the driver pool's `reset_connection`: `COM_RESET_CONNECTION`, then the `init` statements again) and keep it; a connection whose stream failed, or that does not reset, is discarded.
     pub async fn release(mut self, init: &[&str]) {
-        if self.broken || !self.st.inbuf.is_empty() || self.st.has_results {
+        // A prepare written ahead is answered before the reset (the stream stays in order).
+        self.next_prepare = None;
+        self.collect_prepare().await;
+        self.prepare_failed = None;
+        if self.broken || self.ahead.is_some() || !self.st.inbuf.is_empty() || self.st.has_results {
             return;
         }
         let reset = match (self.st.server_version, self.st.mariadb_version) {
@@ -914,18 +1212,87 @@ impl Conn {
         };
         let fresh = State::new(self.st.opts.clone());
         let st = std::mem::replace(&mut self.st, fresh);
-        wire.set_session::<Kept>(Arc::new(Mutex::new(Some(st))));
+        // The session slot this connection was taken from (now empty) takes it back; a fresh
+        // slot only for a connection that had none.
+        match wire.session::<Kept>() {
+            Some(kept) => *kept.lock().unwrap_or_else(PoisonError::into_inner) = Some(st),
+            None => wire.set_session::<Kept>(Arc::new(Mutex::new(Some(st)))),
+        }
         self.keep = true;
     }
 
     async fn reset(&mut self, init: &[&str]) -> Result<()> {
-        self.write_command(Command::COM_RESET_CONNECTION, &[])
-            .await?;
+        // The batched native init always follows a successful reset: send both in one write
+        // and read the answers in order (same packets, same order; only the wait changes).
+        // A failed reset still refuses before the init answer is read, and its connection is
+        // discarded, so the session the init touched is never used.
+        let batched = init == NATIVE_INIT && self.can_pipeline();
+        if batched {
+            if self.broken {
+                return Err(Error::IoError("connection is broken".into()));
+            }
+            self.stage_payload(1)
+                .push(Command::COM_RESET_CONNECTION as u8);
+            self.encode_staged()?;
+            let query = BATCH_NATIVE_INIT.as_bytes();
+            let buf = self.stage_payload(1 + query.len());
+            buf.push(Command::COM_QUERY as u8);
+            buf.extend_from_slice(query);
+            self.encode_staged()?;
+            self.flush_out().await?;
+            self.rewind();
+        } else {
+            self.write_command(Command::COM_RESET_CONNECTION, &[])
+                .await?;
+        }
         let packet = self.read_packet().await?;
         self.handle_ok::<CommonOkPacket>(&packet)?;
+        self.recycle(packet);
         self.st.stmts.clear();
         self.rollback_pending = false;
+        if batched {
+            self.rewind();
+            let answer = async {
+                let meta = self.handle_result_set().await?;
+                self.rows_kept(meta, false, 0).await.map(drop)
+            };
+            match answer.await {
+                Ok(()) => return Ok(()),
+                Err(error) if batching_refused(&error) => {}
+                Err(error) => return Err(error),
+            }
+            for command in init {
+                self.query_drop(command).await?;
+            }
+            return Ok(());
+        }
         self.initialize(init).await
+    }
+
+    /// Whether answers can be read after several commands were written at once: the codec's
+    /// sequence state before each answer is then re-derived ([`Conn::rewind`]), which holds
+    /// for single-packet commands on the plain (uncompressed) codec.
+    fn can_pipeline(&self) -> bool {
+        !self.has_capability(CapabilityFlags::CLIENT_COMPRESS)
+    }
+
+    /// Put the codec where writing one single-packet command left it (sequence reset, one
+    /// packet encoded), so the next pipelined answer is read exactly as if its command had just
+    /// been written alone.
+    fn rewind(&mut self) {
+        self.st.codec.reset_seq_id();
+        let _ = self.st.codec.encode(&mut &[][..], &mut self.st.rewind);
+        self.st.rewind.clear();
+    }
+
+    /// Encode the staged command payload (sequence reset) onto the pending output, then wipe it.
+    fn encode_staged(&mut self) -> Result<()> {
+        let payload = std::mem::take(&mut self.st.payload);
+        self.st.codec.reset_seq_id();
+        let encoded = self.encode_packet(&payload);
+        self.st.payload = payload;
+        wipe_kept(&mut self.st.payload);
+        encoded
     }
 
     async fn initialize(&mut self, init: &[&str]) -> Result<()> {
@@ -968,7 +1335,9 @@ impl Conn {
 
     async fn read_packet(&mut self) -> Result<Zeroizing<Vec<u8>>> {
         for _ in 0..MAX_PROGRESS_PACKETS {
-            let mut buffer = Zeroizing::new(Vec::new());
+            // The kept buffer is empty and wiped ([`Conn::recycle`]); a fresh one otherwise.
+            let mut buffer = std::mem::take(&mut self.st.spare);
+            buffer.clear();
             match self.raw_read(&mut buffer).await {
                 Ok(()) if buffer.first() == Some(&0xff) => {
                     match ParseBuf(&buffer)
@@ -1000,38 +1369,86 @@ impl Conn {
         Err(DriverError::UnexpectedPacket.into())
     }
 
-    async fn write_packet(&mut self, payload: &[u8]) -> Result<()> {
-        let mut out = SecretBytes(BytesMut::new());
-        if let Err(e) = self.st.codec.encode(&mut &payload[..], &mut out) {
+    /// Hand a read packet's buffer back for the next read: wiped, and kept unless oversized.
+    fn recycle(&mut self, mut packet: Zeroizing<Vec<u8>>) {
+        wipe_kept(&mut packet);
+        if packet.capacity() > self.st.spare.capacity() {
+            self.st.spare = packet;
+        }
+    }
+
+    /// Encode `payload` as the next packet(s) onto the pending output.
+    fn encode_packet(&mut self, payload: &[u8]) -> Result<()> {
+        if self.st.out.is_empty() {
+            reserve_wiping(&mut self.st.out, payload.len().saturating_add(4));
+        }
+        if let Err(e) = self.st.codec.encode(&mut &payload[..], &mut self.st.out) {
             self.broken = true;
+            self.wipe_out();
             return Err(Error::CodecError(e));
         }
-        if let Err(e) = self.io.write_all(&out).await {
+        Ok(())
+    }
+
+    fn wipe_out(&mut self) {
+        if self.st.out.capacity() > KEEP_BUFFER {
+            self.st.out = SecretBytes(BytesMut::new());
+        } else {
+            self.st.out.as_mut().zeroize();
+            self.st.out.clear();
+        }
+    }
+
+    /// Write the pending output in one write, then wipe it.
+    async fn flush_out(&mut self) -> Result<()> {
+        let written = self.io.write_all(&self.st.out).await;
+        self.wipe_out();
+        if let Err(e) = written {
             self.broken = true;
             return Err(Error::IoError(e));
         }
         Ok(())
     }
 
+    async fn write_packet(&mut self, payload: &[u8]) -> Result<()> {
+        self.encode_packet(payload)?;
+        self.flush_out().await
+    }
+
+    /// Write the command payload staged in `self.st.payload`, then wipe it.
+    async fn write_payload(&mut self) -> Result<()> {
+        self.encode_staged()?;
+        self.flush_out().await
+    }
+
+    /// Stage a command payload of `len` bytes: the kept buffer, cleared and big enough.
+    fn stage_payload(&mut self, len: usize) -> &mut Vec<u8> {
+        if self.st.payload.capacity() < len {
+            self.st.payload = Zeroizing::new(Vec::with_capacity(len));
+        }
+        &mut self.st.payload
+    }
+
     async fn write_command_raw<T: MySerialize>(&mut self, cmd: &T) -> Result<()> {
         if self.broken {
             return Err(Error::IoError("connection is broken".into()));
         }
-        let mut buf = Zeroizing::new(Vec::new());
-        cmd.serialize(&mut buf);
-        self.st.codec.reset_seq_id();
-        self.write_packet(&buf).await
+        cmd.serialize(self.stage_payload(0));
+        self.write_payload().await
     }
 
     async fn write_command(&mut self, cmd: Command, data: &[u8]) -> Result<()> {
         if self.broken {
             return Err(Error::IoError("connection is broken".into()));
         }
-        let mut buf = Zeroizing::new(Vec::with_capacity(1 + data.len()));
+        let buf = self.stage_payload(1 + data.len());
         buf.push(cmd as u8);
         buf.extend_from_slice(data);
-        self.st.codec.reset_seq_id();
-        self.write_packet(&buf).await
+        self.encode_staged()?;
+        if cmd != Command::COM_STMT_PREPARE {
+            self.attach_prepare()?;
+        }
+        self.flush_out().await
     }
 
     /// A packet that fails to parse leaves the rest of its reply unread: the stream is desynced,
@@ -1349,6 +1766,46 @@ impl Conn {
         self.continue_auth(true).await
     }
 
+    /// A column definition packet's parse: the remembered one for identical bytes, else parsed
+    /// here (a parse error breaks the connection, as before) and remembered.
+    fn column(&mut self, packet: &[u8]) -> Result<Column> {
+        if let Some((_, column)) = self.st.columns.iter().find(|(raw, _)| raw == packet) {
+            return Ok(column.clone());
+        }
+        let column: Column = ParseBuf(packet).parse(()).map_err(|e| self.parse_err(e))?;
+        if packet.len() > 512 {
+            return Ok(column);
+        }
+        if self.st.columns.len() == KEEP_COLUMNS {
+            self.st.columns.remove(0);
+        }
+        self.st.columns.push((packet.to_vec(), column.clone()));
+        Ok(column)
+    }
+
+    /// The shared column set equal to `columns` (remembered), else a new one; `columns` is
+    /// kept, emptied, for the next result set.
+    fn column_set(&mut self, mut columns: Vec<Column>) -> Arc<[Column]> {
+        let set = match self.st.sets.iter().find(|set| set[..] == columns[..]) {
+            Some(set) => set.clone(),
+            None => {
+                let set: Arc<[Column]> = Arc::from(&columns[..]);
+                if columns.len() <= 8 {
+                    if self.st.sets.len() == KEEP_COLUMNS {
+                        self.st.sets.remove(0);
+                    }
+                    self.st.sets.push(set.clone());
+                }
+                set
+            }
+        };
+        columns.clear();
+        if columns.capacity() <= 64 {
+            self.st.set = columns;
+        }
+        set
+    }
+
     async fn handle_result_set(&mut self) -> Result<Meta> {
         if self.more_results_exists() {
             self.st.codec.sync_seq_id();
@@ -1357,6 +1814,7 @@ impl Conn {
         match pld[0] {
             0x00 => {
                 self.handle_ok::<CommonOkPacket>(&pld)?;
+                self.recycle(pld);
                 Ok(Meta::Empty)
             }
 
@@ -1364,11 +1822,13 @@ impl Conn {
                 self.write_packet(&[]).await?;
                 let payload = self.read_packet().await?;
                 self.handle_ok::<CommonOkPacket>(&payload)?;
+                self.recycle(payload);
                 Ok(Meta::Empty)
             }
             _ => {
                 let mut reader = &pld[..];
                 let column_count = reader.read_lenenc_int().map_err(|e| self.parse_err(e))?;
+                self.recycle(pld);
                 // The server's count is untrusted; 4096 is MySQL's column ceiling. A count
                 // above it is refused before a definition is read, so a lying server cannot
                 // stream definitions into an unbounded Vec.
@@ -1376,7 +1836,9 @@ impl Conn {
                     self.broken = true;
                     return Err(DriverError::UnexpectedPacket.into());
                 }
-                let mut columns: Vec<Column> = Vec::with_capacity(
+                let mut columns = std::mem::take(&mut self.st.set);
+                columns.clear();
+                columns.reserve(
                     usize::try_from(column_count)
                         .unwrap_or(usize::MAX)
                         .min(MAX_COLUMNS),
@@ -1389,13 +1851,16 @@ impl Conn {
                         self.broken = true;
                         return Err(DriverError::UnexpectedPacket.into());
                     }
-                    columns.push(ParseBuf(&pld).parse(()).map_err(|e| self.parse_err(e))?);
+                    let column = self.column(&pld)?;
+                    columns.push(column);
+                    self.recycle(pld);
                 }
 
                 let eof = self.read_packet().await?;
                 self.handle_ok::<OldEofPacket>(&eof)?;
+                self.recycle(eof);
                 self.st.has_results = column_count > 0;
-                Ok(Meta::Rows(columns.into()))
+                Ok(Meta::Rows(self.column_set(columns)))
             }
         }
     }
@@ -1409,11 +1874,13 @@ impl Conn {
             if pld[0] == 0xfe && pld.len() < MAX_PAYLOAD_LEN {
                 self.st.has_results = false;
                 self.handle_ok::<ResultSetTerminator>(&pld)?;
+                self.recycle(pld);
                 return Ok(None);
             }
         } else if pld[0] == 0xfe && pld.len() < 8 {
             self.st.has_results = false;
             self.handle_ok::<OldEofPacket>(&pld)?;
+            self.recycle(pld);
             return Ok(None);
         }
         Ok(Some(pld))
@@ -1441,13 +1908,65 @@ impl Conn {
                     return Err(DriverError::UnexpectedPacket.into());
                 }
                 if out.0.len() == keep {
+                    self.recycle(pld);
                     continue;
                 }
                 let row =
                     parse_row(&pld, columns.clone(), binary).map_err(|e| self.parse_err(e))?;
+                self.recycle(pld);
                 out.0.push(row);
             }
         }
+        self.finish_sets(bytes, count).await?;
+        Ok(std::mem::take(&mut out.0))
+    }
+
+    /// The rows of the result set `meta` opened, only the first kept and fast-decoded when it
+    /// can be ([`BytesRow`]); the rest exactly as [`Conn::rows_kept`] with `keep` 1, then the
+    /// conversion `exec_first` made.
+    async fn first_row<T: BytesRow>(&mut self, meta: Meta) -> Result<Option<T>> {
+        let mut fast = Held::<T>(None);
+        let mut slow = SecretRows(Vec::new());
+        let mut bytes = 0usize;
+        let mut count = 0usize;
+        if let Meta::Rows(columns) = meta {
+            while let Some(pld) = self.next_row_packet().await? {
+                bytes = bytes.saturating_add(pld.len()).saturating_add(
+                    columns
+                        .len()
+                        .saturating_mul(std::mem::size_of::<Option<Value>>()),
+                );
+                count += 1;
+                if result_budget_exceeded(count, bytes) {
+                    self.broken = true;
+                    return Err(DriverError::UnexpectedPacket.into());
+                }
+                if count == 1 {
+                    match fast_row::<T>(&pld, &columns) {
+                        Some(row) => fast.0 = Some(row),
+                        None => {
+                            let row = parse_row(&pld, columns.clone(), true)
+                                .map_err(|e| self.parse_err(e))?;
+                            slow.0.push(row);
+                        }
+                    }
+                }
+                self.recycle(pld);
+            }
+        }
+        self.finish_sets(bytes, count).await?;
+        if let Some(row) = fast.0.take() {
+            return Ok(Some(row));
+        }
+        std::mem::take(&mut slow.0)
+            .into_iter()
+            .next()
+            .map(convert::<T>)
+            .transpose()
+    }
+
+    /// Every further result set the statement produced, read and dropped (bounded).
+    async fn finish_sets(&mut self, mut bytes: usize, mut count: usize) -> Result<()> {
         let mut sets = 1usize;
         while self.more_results_exists() {
             sets += 1;
@@ -1464,14 +1983,20 @@ impl Conn {
                         self.broken = true;
                         return Err(DriverError::UnexpectedPacket.into());
                     }
+                    self.recycle(packet);
                 }
             }
         }
-        Ok(std::mem::take(&mut out.0))
+        Ok(())
     }
 
     /// Roll back a transaction dropped uncommitted.
     async fn settle(&mut self) -> Result<()> {
+        self.prepare_failed = None;
+        self.collect_prepare().await;
+        if self.ahead.take().is_some() {
+            self.drain(1).await;
+        }
         if self.broken {
             return Err(Error::IoError("connection is broken".into()));
         }
@@ -1492,11 +2017,74 @@ impl Conn {
         self.rows(meta, false).await
     }
 
+    /// PREPARE AHEAD: the next command this connection writes carries `query`'s
+    /// `COM_STMT_PREPARE` behind it in the same write (when `query` is not prepared yet). Its
+    /// answer is read before anything else is written, and taken by the `prepare` of `query`.
+    ///
+    /// The server receives the packets the one-at-a-time calls send, in the same order, as long
+    /// as the caller declares only the statement that follows on the expected path: then only
+    /// the waiting differs. On another path (the command failed, or the code branched) the
+    /// server has prepared one statement the old order would not have; a prepare reads no rows
+    /// and takes no row locks, and every statement is dropped by the connection's reset.
+    pub fn will_prepare(&mut self, query: &str) -> Result<()> {
+        if !self.can_pipeline() || self.st.opts.stmt_cache_size == 0 {
+            return Ok(());
+        }
+        let parsed = self.parsed_query(query)?;
+        if !self.st.stmts.contains_key(&parsed.positional) {
+            self.next_prepare = Some(parsed);
+        }
+        Ok(())
+    }
+
+    /// Put the declared [`Conn::will_prepare`] behind the command being written.
+    fn attach_prepare(&mut self) -> Result<()> {
+        let Some(parsed) = self.next_prepare.take() else {
+            return Ok(());
+        };
+        if self.preparing.is_some() || self.st.stmts.contains_key(&parsed.positional) {
+            return Ok(());
+        }
+        let query = &parsed.positional;
+        let buf = self.stage_payload(1 + query.len());
+        buf.push(Command::COM_STMT_PREPARE as u8);
+        buf.extend_from_slice(query);
+        self.encode_staged()?;
+        self.preparing = Some(parsed);
+        Ok(())
+    }
+
+    /// Read the answer of a prepare sent ahead, if one is pending: cached on success, kept for
+    /// the `prepare` of the same text on a server refusal.
+    async fn collect_prepare(&mut self) {
+        let Some(parsed) = self.preparing.take() else {
+            return;
+        };
+        if self.broken {
+            return;
+        }
+        self.rewind();
+        if let Err(error) = self.prepared_answer(&parsed.positional).await {
+            self.prepare_failed = Some((parsed, error));
+        }
+    }
+
     async fn prepare(&mut self, query: &[u8]) -> Result<Arc<Stmt>> {
+        self.collect_prepare().await;
+        if let Some((parsed, error)) = self.prepare_failed.take() {
+            if parsed.positional == query {
+                return Err(error);
+            }
+        }
         if let Some(s) = self.st.stmts.get(query) {
             return Ok(s.clone());
         }
         self.write_command(Command::COM_STMT_PREPARE, query).await?;
+        self.prepared_answer(query).await
+    }
+
+    /// The answer to `COM_STMT_PREPARE` of `query`, cached (`stmt_cache_size`).
+    async fn prepared_answer(&mut self, query: &[u8]) -> Result<Arc<Stmt>> {
         let pld = self.read_packet().await?;
         let stmt = ParseBuf(&pld)
             .parse::<StmtPacket>(())
@@ -1517,10 +2105,13 @@ impl Conn {
                     self.broken = true;
                     return Err(DriverError::UnexpectedPacket.into());
                 }
+                self.recycle(definition);
             }
             let eof = self.read_packet().await?;
             self.handle_ok::<OldEofPacket>(&eof)?;
+            self.recycle(eof);
         }
+        self.recycle(pld);
         let s = Arc::new(Stmt {
             id: stmt.statement_id(),
             num_params: stmt.num_params(),
@@ -1556,35 +2147,38 @@ impl Conn {
         Ok(())
     }
 
+    /// The query text's cached parse (positional text, named-parameter order).
+    fn parsed_query(&mut self, query: &str) -> Result<Arc<ParsedQuery>> {
+        if let Some(p) = self.st.parsed.get(query) {
+            return Ok(p.clone());
+        }
+        let p = ParsedNamedParams::parse(query.as_bytes())
+            .map_err(|_| Error::DriverError(DriverError::MixedParams))?;
+        let named = if p.params().is_empty() {
+            None
+        } else {
+            Some(p.params().iter().map(|p| p.to_vec()).collect())
+        };
+        let parsed = Arc::new(ParsedQuery {
+            positional: p.query().to_vec(),
+            named,
+        });
+        let cap = self.st.opts.stmt_cache_size;
+        if cap > 0 {
+            if self.st.parsed.len() >= cap {
+                if let Some(key) = self.st.parsed.keys().next().cloned() {
+                    self.st.parsed.remove(&key);
+                }
+            }
+            self.st.parsed.insert(query.to_owned(), parsed.clone());
+        }
+        Ok(parsed)
+    }
+
     async fn execute(&mut self, query: &str, params: Params) -> Result<Meta> {
         let params = SecretParams(params);
         self.settle().await?;
-        let parsed = match self.st.parsed.get(query) {
-            Some(p) => p.clone(),
-            None => {
-                let p = ParsedNamedParams::parse(query.as_bytes())
-                    .map_err(|_| Error::DriverError(DriverError::MixedParams))?;
-                let named = if p.params().is_empty() {
-                    None
-                } else {
-                    Some(p.params().iter().map(|p| p.to_vec()).collect())
-                };
-                let parsed = Arc::new(ParsedQuery {
-                    positional: p.query().to_vec(),
-                    named,
-                });
-                let cap = self.st.opts.stmt_cache_size;
-                if cap > 0 {
-                    if self.st.parsed.len() >= cap {
-                        if let Some(key) = self.st.parsed.keys().next().cloned() {
-                            self.st.parsed.remove(&key);
-                        }
-                    }
-                    self.st.parsed.insert(query.to_owned(), parsed.clone());
-                }
-                parsed
-            }
-        };
+        let parsed = self.parsed_query(query)?;
         let (positional, named) = (&parsed.positional, &parsed.named);
         let stmt = self.prepare(positional).await?;
         let mut values = SecretValues(Vec::new());
@@ -1596,16 +2190,21 @@ impl Conn {
                     .as_ref()
                     .ok_or(DriverError::NamedParamsForPositionalQuery)?;
                 for name in names {
-                    let value = map.get(name).ok_or_else(|| {
-                        Error::DriverError(DriverError::MissingNamedParameter(
-                            String::from_utf8_lossy(name).into_owned(),
-                        ))
-                    })?;
+                    let value = map.get(name).ok_or_else(|| missing(name))?;
                     values.0.push(value.clone());
                 }
             }
         }
-        let values = &values.0;
+        self.execute_values(&stmt, &values.0).await
+    }
+
+    async fn execute_values(&mut self, stmt: &Stmt, values: &[Value]) -> Result<Meta> {
+        self.write_execute_values(stmt, values).await?;
+        self.handle_result_set().await
+    }
+
+    /// The writes of [`Conn::execute_values`] (long data, then the execute), no answer read.
+    async fn write_execute_values(&mut self, stmt: &Stmt, values: &[Value]) -> Result<()> {
         if stmt.num_params as usize != values.len() {
             return Err(DriverError::MismatchedStmtParams(stmt.num_params, values.len()).into());
         }
@@ -1616,14 +2215,194 @@ impl Conn {
             self.send_long_data(stmt.id, values).await?;
         }
         self.st.codec.reset_seq_id();
-        self.write_packet(&buf).await?;
-        self.handle_result_set().await
+        self.encode_packet(&buf)?;
+        self.attach_prepare()?;
+        self.flush_out().await
+    }
+
+    /// [`Conn::execute`] with borrowed byte parameters named as `params!` named them: the same
+    /// checks in the same order and the same `COM_STMT_EXECUTE` bytes, encoded straight from
+    /// the borrowed values (no `Value` copies, no map). A statement that would need
+    /// `COM_STMT_SEND_LONG_DATA` takes the generic path.
+    async fn execute_args(&mut self, query: &str, args: Args<'_>) -> Result<Meta> {
+        self.settle().await?;
+        let parsed = self.parsed_query(query)?;
+        let stmt = self.prepare(&parsed.positional).await?;
+        match self.encode_execute(&stmt, &parsed, args)? {
+            true => {
+                self.encode_staged()?;
+                self.attach_prepare()?;
+                self.flush_out().await?;
+                self.handle_result_set().await
+            }
+            false => {
+                let names = parsed.named.as_deref().unwrap_or_default();
+                let values = SecretValues(
+                    names
+                        .iter()
+                        .map(|name| Value::Bytes(arg(args, name).unwrap_or_default().to_vec()))
+                        .collect(),
+                );
+                self.execute_values(&stmt, &values.0).await
+            }
+        }
+    }
+
+    /// Stage the `COM_STMT_EXECUTE` payload of `stmt` with `args` in `self.st.payload` (with
+    /// the generic path's refusals); `false` when it needs long data (nothing staged).
+    fn encode_execute(
+        &mut self,
+        stmt: &Stmt,
+        parsed: &ParsedQuery,
+        args: Args<'_>,
+    ) -> Result<bool> {
+        let names = parsed
+            .named
+            .as_ref()
+            .ok_or(DriverError::NamedParamsForPositionalQuery)?;
+        // `ComStmtExecuteRequestBuilder`: header 10, NULL bitmap, bound flag, 2 type bytes per
+        // parameter, then each value as a length-encoded string.
+        let bitmap = names.len().div_ceil(8);
+        let mut total = 10 + bitmap + 1 + 2 * names.len();
+        for name in names {
+            let value = arg(args, name).ok_or_else(|| missing(name))?;
+            total = total
+                .saturating_add(lenenc_len(value.len() as u64))
+                .saturating_add(value.len());
+        }
+        if stmt.num_params as usize != names.len() {
+            return Err(DriverError::MismatchedStmtParams(stmt.num_params, names.len()).into());
+        }
+        if total > MAX_PAYLOAD_LEN {
+            return Ok(false);
+        }
+        let buf = self.stage_payload(total);
+        put_execute(buf, stmt.id, names, args);
+        Ok(true)
+    }
+
+    /// PIPELINED STATEMENTS: write the `COM_STMT_EXECUTE` of `query` for a prefix of `rows`
+    /// (each row's parameters by `values`, named `names`) in one write, without reading any
+    /// answer; how many were written (at least one when `rows` is not empty). Each answer is
+    /// then read, in order, with [`Conn::recv_first_args`] or [`Conn::recv_drop`] — every
+    /// written statement's answer must be read before anything else is sent.
+    ///
+    /// The server receives exactly the packets the one-at-a-time calls would have sent, in the
+    /// same order (settle, prepare once, then the executes); only the waiting differs. The
+    /// caller must only pipeline statements that are harmless to have run after an earlier
+    /// one failed or was refused (for example, lock-free reads): in MySQL a failed statement
+    /// does not stop the ones queued behind it, and a rolled-back transaction would let them
+    /// run in autocommit.
+    ///
+    /// The batch stops at [`PIPELINE_BYTES`] of payload, so writing it never waits on the
+    /// server; a row that needs long data, or a compressed connection, is sent alone.
+    pub async fn send_args<'a, R, const N: usize>(
+        &mut self,
+        query: &str,
+        names: [&str; N],
+        rows: &'a [R],
+        values: impl Fn(&'a R) -> [&'a [u8]; N],
+    ) -> Result<usize> {
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        self.settle().await?;
+        let parsed = self.parsed_query(query)?;
+        let stmt = self.prepare(&parsed.positional).await?;
+        let single = !self.can_pipeline();
+        let mut bytes = 0usize;
+        let mut sent = 0usize;
+        for row in rows {
+            let args = zip_args(names, values(row));
+            if !self.encode_execute(&stmt, &parsed, &args)? {
+                if sent > 0 {
+                    break;
+                }
+                // Long data: the generic writes, alone (nothing is pending yet).
+                let names = parsed.named.as_deref().unwrap_or_default();
+                let owned = SecretValues(
+                    names
+                        .iter()
+                        .map(|name| Value::Bytes(arg(&args, name).unwrap_or_default().to_vec()))
+                        .collect(),
+                );
+                self.write_execute_values(&stmt, &owned.0).await?;
+                return Ok(1);
+            }
+            let len = self.st.payload.len();
+            if sent > 0 && (single || bytes.saturating_add(len) > PIPELINE_BYTES) {
+                wipe_kept(&mut self.st.payload);
+                break;
+            }
+            bytes = bytes.saturating_add(len);
+            self.encode_staged()?;
+            sent += 1;
+        }
+        self.flush_out().await?;
+        Ok(sent)
+    }
+
+    /// The next pipelined answer ([`Conn::send_args`]), as [`Conn::exec_first_args`] reads it.
+    pub async fn recv_first_args<T: BytesRow>(&mut self) -> Result<Option<T>> {
+        if self.can_pipeline() {
+            self.rewind();
+        }
+        let meta = self.handle_result_set().await?;
+        self.first_row(meta).await
+    }
+
+    /// The next pipelined answer ([`Conn::send_args`]), read and dropped.
+    pub async fn recv_drop(&mut self) -> Result<()> {
+        if self.can_pipeline() {
+            self.rewind();
+        }
+        let meta = self.handle_result_set().await?;
+        self.rows_kept(meta, true, 0).await.map(drop)
+    }
+
+    /// Read and drop `count` pipelined answers no longer wanted (a server error is an answer
+    /// too); stops at a fault that leaves the stream unusable (the connection is then broken).
+    pub async fn drain(&mut self, count: usize) {
+        for _ in 0..count {
+            if self.broken {
+                return;
+            }
+            match self.recv_drop().await {
+                Ok(()) | Err(Error::MySqlError(_)) => {}
+                Err(_) => {
+                    self.broken = true;
+                    return;
+                }
+            }
+        }
+    }
+
+    /// A prepared statement with borrowed byte parameters ([`args!`]), the first row
+    /// (binary protocol), as `T`: [`Conn::exec_first`] without the copies.
+    pub async fn exec_first_args<T: BytesRow>(
+        &mut self,
+        query: &str,
+        args: Args<'_>,
+    ) -> Result<Option<T>> {
+        let meta = self.execute_args(query, args).await?;
+        self.first_row(meta).await
+    }
+
+    /// A prepared statement with borrowed byte parameters ([`args!`]), its rows dropped.
+    pub async fn exec_drop_args(&mut self, query: &str, args: Args<'_>) -> Result<()> {
+        let meta = self.execute_args(query, args).await?;
+        self.rows_kept(meta, true, 0).await.map(drop)
     }
 
     /// `COM_QUERY`, every row (text protocol), as `T`.
     pub async fn query<T: FromRow>(&mut self, query: impl AsRef<str>) -> Result<Vec<T>> {
-        self.settle().await?;
-        let rows = self.query_raw(query.as_ref()).await?;
+        let rows = if self.take_ahead(query.as_ref()).await {
+            let meta = self.handle_result_set().await?;
+            self.rows(meta, false).await?
+        } else {
+            self.settle().await?;
+            self.query_raw(query.as_ref()).await?
+        };
         let mut rows = SecretRows(rows);
         let mut converted = Vec::with_capacity(rows.0.len());
         while let Some(row) = rows.0.pop() {
@@ -1691,6 +2470,46 @@ impl Conn {
         let params = params.into();
         let meta = self.execute(query.as_ref(), params).await?;
         self.rows_kept(meta, true, 0).await.map(drop)
+    }
+
+    /// `COM_PING` with the text query `query` written behind it in the same write; the ping's
+    /// answer is read and judged as [`Conn::ping`] does, the query's is left for [`Conn::query`].
+    async fn ping_ahead(&mut self, query: &'static str) -> Result<()> {
+        if self.broken {
+            return Err(Error::IoError("connection is broken".into()));
+        }
+        self.stage_payload(1).push(Command::COM_PING as u8);
+        self.encode_staged()?;
+        let buf = self.stage_payload(1 + query.len());
+        buf.push(Command::COM_QUERY as u8);
+        buf.extend_from_slice(query.as_bytes());
+        self.encode_staged()?;
+        self.flush_out().await?;
+        self.rewind();
+        let packet = self.read_packet().await?;
+        if packet.first() != Some(&0x00) {
+            self.broken = true;
+            return Err(DriverError::UnexpectedPacket.into());
+        }
+        self.recycle(packet);
+        self.ahead = Some(query);
+        Ok(())
+    }
+
+    /// Whether the answer of `query` is already on its way ([`Conn::open_ahead`]): then the
+    /// codec is set to read it. Any other pending answer is read and dropped first.
+    async fn take_ahead(&mut self, query: &str) -> bool {
+        match self.ahead.take() {
+            None => false,
+            Some(sent) if sent == query && !self.broken && !self.rollback_pending => {
+                self.rewind();
+                true
+            }
+            Some(_) => {
+                self.drain(1).await;
+                false
+            }
+        }
     }
 
     /// `COM_PING`.
