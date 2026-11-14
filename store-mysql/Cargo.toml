@@ -36,7 +36,6 @@ tracing = { workspace = true }
 # driver's connection logic, every byte over the op's wire.
 mysql_common = { workspace = true }
 flate2 = { workspace = true }
-foldhash = { workspace = true }
 bytes = { workspace = true }
 # The 1.5.5 driver's URL reading (`mysql://...`): pure parsing, no socket.
 url = { workspace = true }
