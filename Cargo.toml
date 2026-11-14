@@ -163,3 +163,8 @@ ulid = "1"
 # F8), upstream PRs pending.
 [patch.crates-io]
 mysql_common = { git = "https://github.com/MattJackson/rust_mysql_common", rev = "5dcaa3a63d10445009ba11c9b2a1676c1e0df9b7" }
+# YAML: busbar-contract needs serde-saphyr and granit-parser with busbar's opt-in serde_yaml-compatibility
+# options (null_scalars_as_text, lowercase_radix_prefixes_only, bom_inside_document_as_content); the
+# same forks busbar's root patches in at the pin (patches apply only at the consuming workspace root).
+serde-saphyr = { git = "https://github.com/MattJackson/serde-saphyr", rev = "61b12ca45482dbecb3b8461ead62ae05d3777493" }
+granit-parser = { git = "https://github.com/MattJackson/granit-parser", rev = "8c5ec50275a0056501615a039ca1a8e6be103da3" }
