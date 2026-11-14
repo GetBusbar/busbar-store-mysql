@@ -46,7 +46,7 @@ Drop the built `.so`/`.dll`/`.dylib` into busbar's `plugins_dir`, or install it 
 
 ### Security: the network path to the server
 
-TLS is not supported by this store. The SDK captures the DSN password before public URL parsing
+TLS is not supported by this store, so it reaches only a loopback server or a unix socket: busbar never sends a login in clear to a host that is not loopback (BUSBAR-3146). The SDK captures the DSN password before public URL parsing
 and constructs complete sealed authentication packets. With `caching_sha2_password`, full
 authentication over plaintext TCP requires `server_public_key_sha256=<64 hex digits>`, the SHA-256
 of the server public key's DER. A mismatched key is refused before the encrypted response is sent.

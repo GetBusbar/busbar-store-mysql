@@ -86,6 +86,9 @@ impl Backend for MysqlV4 {
         }
         let opts = Opts::from_captured(settings.url.0)
             .map_err(|_| "invalid primitive MySQL URL".to_owned())?;
+        if !opts.reaches_loopback_only() {
+            return Err(CREDENTIALS_OVER_PLAINTEXT.to_owned());
+        }
         Ok(Self {
             opts: Arc::new(opts),
             pool: Pool::new(crate::KEPT_CONNECTIONS),
@@ -228,4 +231,34 @@ mod tests {
         .is_ok());
         assert!(MysqlV4::validate(br#"{"url":"mysql://user:password@localhost/database","input_budget":1,"unknown":true}"#).is_err());
     }
+
+    /// One plaintext rule: this store has no TLS, so a login reaches only loopback or a socket.
+    #[test]
+    fn a_login_never_crosses_in_clear_to_a_host_that_is_not_loopback() {
+        for url in [
+            "mysql://user:password@db.internal/database",
+            "mysql://user:password@10.0.0.5:3306/database",
+        ] {
+            let e = MysqlV4::validate(
+                format!(r#"{{"url":"{url}","input_budget":1048576}}"#).as_bytes(),
+            )
+            .expect_err("refused");
+            assert!(e.starts_with("BUSBAR-3146"), "{url}: {e}");
+            assert!(!e.contains("password@"), "{e}");
+        }
+        for url in [
+            "mysql://user:password@127.0.0.1/database",
+            "mysql://user:password@[::1]/database",
+            "mysql://user:password@db.internal/database?socket=/run/mysqld.sock",
+        ] {
+            MysqlV4::validate(format!(r#"{{"url":"{url}","input_budget":1048576}}"#).as_bytes())
+                .unwrap_or_else(|e| panic!("{url}: {e}"));
+        }
+    }
 }
+
+/// The plaintext rule (BUSBAR-3146): this store has no TLS, so its login would cross in clear; it
+/// reaches only a loopback server or a unix socket.
+pub(crate) const CREDENTIALS_OVER_PLAINTEXT: &str = "BUSBAR-3146: the mysql store has no TLS, so \
+     its login would be sent in clear; busbar never sends credentials in clear to a host that is \
+     not loopback. Point the URL at a loopback server or a unix socket (`?socket=`)";
