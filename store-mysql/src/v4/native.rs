@@ -446,12 +446,12 @@ fn receipt_bytes(request: &PreparedCandidate<Own>, time: u64) -> Result<Zeroizin
     payload
         .try_reserve_exact(size)
         .map_err(|_| Failure::Overloaded)?;
-    payload.extend_from_slice(RECEIPT_PREFIX);
-    payload.extend_from_slice(&request.fingerprint());
-    payload.extend_from_slice(&candidate.id.writer_epoch.to_le_bytes());
-    payload.extend_from_slice(&candidate.id.execution_epoch.to_le_bytes());
-    payload.extend_from_slice(&time.to_le_bytes());
-    payload.extend_from_slice(bytes(&candidate.result));
+    busbar_contract::secure::append(&mut payload, RECEIPT_PREFIX);
+    busbar_contract::secure::append(&mut payload, &request.fingerprint());
+    busbar_contract::secure::append(&mut payload, &candidate.id.writer_epoch.to_le_bytes());
+    busbar_contract::secure::append(&mut payload, &candidate.id.execution_epoch.to_le_bytes());
+    busbar_contract::secure::append(&mut payload, &time.to_le_bytes());
+    busbar_contract::secure::append(&mut payload, bytes(&candidate.result));
     Ok(payload)
 }
 

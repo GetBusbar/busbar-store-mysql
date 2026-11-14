@@ -1106,16 +1106,17 @@ impl State {
                     return Err(Error::Bounds);
                 }
                 let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(capacity));
-                bytes.push(1);
-                bytes.extend_from_slice(&reader.decoder_digest());
-                bytes.extend_from_slice(&table.to_le_bytes());
-                bytes.extend_from_slice(
+                busbar_contract::secure::append(&mut bytes, &[1]);
+                busbar_contract::secure::append(&mut bytes, &reader.decoder_digest());
+                busbar_contract::secure::append(&mut bytes, &table.to_le_bytes());
+                busbar_contract::secure::append(
+                    &mut bytes,
                     &u32::try_from(length)
                         .map_err(|_| Error::Bounds)?
                         .to_le_bytes(),
                 );
                 if let Some(position) = &position {
-                    bytes.extend_from_slice(position.expose_own(owner));
+                    busbar_contract::secure::append(&mut bytes, position.expose_own(owner));
                 }
                 Some(Secret::held(std::mem::take(&mut *bytes)))
             };
