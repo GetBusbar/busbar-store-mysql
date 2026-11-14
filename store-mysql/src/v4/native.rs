@@ -784,14 +784,14 @@ async fn apply(
         ahead(conn, &get_sql("FOR UPDATE"));
     }
     let writer = get(conn, &writer_at, writer_lock).await?;
-    // An initialization is exempt from fences only on a dataset with no records,
-    // slot rows or authority. On any other dataset it is an ordinary candidate: a
-    // peer's registrar is not admitted (FENCED), and an admitted registrar's resend
-    // fails its Absent predicates (CONDITION_CONFLICT).
-    let mut fresh = false;
-    if bootstrap && root.is_none() && writer.is_none() {
+    if bootstrap {
+        // The emptiness proof counts every record `control::counts_toward_empty` counts: all but the
+        // import namespace R, which this store's migrate fills before admission. Receipts all count.
         let any_record: Option<Vec<u8>> = conn
-            .query_first("SELECT address_hash FROM busbar_v4_records LIMIT 1 FOR UPDATE")
+            .exec_first_args(
+                "SELECT address_hash FROM busbar_v4_records WHERE namespace<>:ns LIMIT 1 FOR UPDATE",
+                args! {"ns"=>control::IMPORT_NAMESPACE.0},
+            )
             .await
             .map_err(|_| Failure::Unknown)?;
         fresh = any_record.is_none();
