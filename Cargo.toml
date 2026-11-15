@@ -55,10 +55,10 @@ large_futures = "deny"
 [workspace.dependencies]
 # The sanctioned fast map hasher (ruling 311).
 foldhash = "0.2"
-busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "d990ab7a5b35d2262391aca620a6abba92cefc3d" }
-busbar-plugin-loader = { git = "https://github.com/GetBusbar/busbar", rev = "d990ab7a5b35d2262391aca620a6abba92cefc3d" }
-busbar-kernel = { git = "https://github.com/GetBusbar/busbar", rev = "d990ab7a5b35d2262391aca620a6abba92cefc3d" }
-"busbar-core-connector" = { "git" = "https://github.com/GetBusbar/busbar", "rev" = "287afb3417d3576390e932759f76aba0b73c3e0c" }
+busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "dfc5e2b7ab9b89e01f53f3c2f0f99cc7077659da" }
+busbar-plugin-loader = { git = "https://github.com/GetBusbar/busbar", rev = "dfc5e2b7ab9b89e01f53f3c2f0f99cc7077659da" }
+busbar-kernel = { git = "https://github.com/GetBusbar/busbar", rev = "dfc5e2b7ab9b89e01f53f3c2f0f99cc7077659da" }
+"busbar-core-connector" = { "git" = "https://github.com/GetBusbar/busbar", "rev" = "b37d81c133056fe60a129c5cb165b00024139e8d" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"
@@ -174,3 +174,8 @@ mysql_common = { git = "https://github.com/MattJackson/rust_mysql_common", rev =
 # same forks busbar's root patches in at the pin (patches apply only at the consuming workspace root).
 serde-saphyr = { git = "https://github.com/MattJackson/serde-saphyr", rev = "a94d2da01a448d348b5d14945e29192e511b8452" }
 granit-parser = { git = "https://github.com/MattJackson/granit-parser", rev = "d31e9292a0be49de7d3a85ee07555bb9d0afce20" }
+# JSON: busbar-contract's facade needs the sonic-rs fork busbar's root patches in at the pin (exact
+# numbers through foreign deserializers, the authenticated Value hand-off); the loader (dev-only
+# here) needs the olpc-cjson fork with its sonic-rs Formatter. Same revs as busbar's root.
+sonic-rs = { git = "https://github.com/MattJackson/sonic-rs", rev = "10b80cdcbfb07c0edc6535df28f7b248dc4f5223" }
+olpc-cjson = { git = "https://github.com/MattJackson/olpc-cjson", rev = "0a96a65b1122a2bbb93fd36cae3b36dd2b045c7e" }
