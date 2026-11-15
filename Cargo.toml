@@ -24,6 +24,11 @@ members = [
     "store-mysql-plugin",
 ]
 
+# plugin-checks 4 (SDK-SAFE-TEST-HOST 10.6): no member feature is test-only today; a feature named `test*`, or one
+# forwarding to busbar-contract test-support/abi-scan/test-seal or to a busbar-plugin-test feature, is listed here.
+[workspace.metadata.busbar]
+test-only-features = []
+
 [workspace.package]
 edition = "2021"
 rust-version = "1.98"
@@ -57,6 +62,7 @@ large_futures = "deny"
 foldhash = "0.2"
 busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "d990ab7a5b35d2262391aca620a6abba92cefc3d" }
 busbar-plugin-loader = { git = "https://github.com/GetBusbar/busbar", rev = "d990ab7a5b35d2262391aca620a6abba92cefc3d" }
+busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "d990ab7a5b35d2262391aca620a6abba92cefc3d" }
 busbar-kernel = { git = "https://github.com/GetBusbar/busbar", rev = "d990ab7a5b35d2262391aca620a6abba92cefc3d" }
 "busbar-core-connector" = { "git" = "https://github.com/GetBusbar/busbar", "rev" = "287afb3417d3576390e932759f76aba0b73c3e0c" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
