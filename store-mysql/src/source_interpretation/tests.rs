@@ -109,3 +109,69 @@ fn synthetic_mysql_dev_keeps_binary_identifiers_and_decimal_quantity() {
         assert_eq!(cell.ledger.requests, 1);
     });
 }
+
+/// ADM-04: a 1.5.5 key row records no rotation count or time, so a published key reads back with
+/// none (count 0, no time). The reader names no origin; the importer stamps the release.
+#[test]
+fn published_keys_read_back_never_rotated_and_unstamped() {
+    let data: serde_json::Value =
+        serde_json::from_slice(include_bytes!("fixtures/mysql-1.5.5-rows.json")).unwrap();
+    let keys = data["api_keys"].as_array().unwrap();
+    assert!(!keys.is_empty(), "the published fixture holds keys");
+    for original in keys {
+        let columns = original
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        let json = columns
+            .iter()
+            .map(|name| match &original[*name] {
+                serde_json::Value::Object(_) | serde_json::Value::Array(_) => {
+                    Some(serde_json::to_vec(&original[*name]).unwrap())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let cells = columns
+            .iter()
+            .enumerate()
+            .map(|(index, column)| match &original[*column] {
+                serde_json::Value::Null => Cell::Null,
+                serde_json::Value::String(s) => Cell::Text(s.as_bytes()),
+                serde_json::Value::Bool(value) => Cell::Integer(i64::from(*value)),
+                serde_json::Value::Number(n) => Cell::Integer(n.as_i64().unwrap()),
+                _ => Cell::Text(json[index].as_ref().unwrap()),
+            })
+            .collect::<Vec<_>>();
+        let source = busbar_contract::persistence::lifecycle::SourceRow {
+            table: 0,
+            native_key: busbar_contract::Secret::held(vec![1]),
+            value: busbar_contract::persistence::legacy_row::encode::<Owner>(&cells, 1024 * 1024)
+                .unwrap(),
+        };
+        let catalogue = busbar_contract::persistence::archive::Table {
+            name: "api_keys".into(),
+            columns: columns.iter().map(|v| (*v).to_owned()).collect(),
+            native_layout: vec![1],
+        };
+        let chunk =
+            super::super::interpret(3, &catalogue, &source, 1024 * 1024, &Owner::here()).unwrap();
+        let busbar_contract::persistence::lifecycle::source::HistoricalFact::Key { value, .. } =
+            &chunk.facts[0]
+        else {
+            panic!("a key row is a key fact")
+        };
+        assert_eq!(
+            (
+                value.rotation_count,
+                value.rotated_at,
+                value.migrated_from.as_deref()
+            ),
+            (0, None, None),
+            "key {}",
+            value.id
+        );
+    }
+}

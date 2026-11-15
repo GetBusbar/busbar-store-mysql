@@ -101,7 +101,8 @@ busbar_contract::store_v4_door!(
     MAX_INFLIGHT,
     needs: NEEDS,
     extensions: EXTENSIONS,
-    settings_schema: busbar_contract::abi::mechanism::call::Blob::json(include_bytes!("settings.schema.json"))
+    settings_schema: busbar_contract::abi::mechanism::call::Blob::json(include_bytes!("settings.schema.json")),
+    former_names: &["busbar-store-mysql-plugin"],
 );
 
 #[cfg(test)]

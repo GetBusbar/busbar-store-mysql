@@ -539,6 +539,11 @@ pub fn decode<'a, C: AsRef<str>>(
             binding_mode: None,
             minted_by: None,
             idp_provider: None,
+            // No historical key row records a rotation count or time, so a source key carries none
+            // (ADM-04's "never rotated"). The importer, not the reader, stamps the origin.
+            rotated_at: None,
+            rotation_count: 0,
+            migrated_from: None,
         };
         if dev {
             key.idp_subject = c.optional_text(col!(KEYS_DEV, "idp_subject"))?;
