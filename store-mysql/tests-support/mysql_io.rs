@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The actual connector and TCP carrier used by this repository's live MySQL tests.
 //! No MySQL protocol or connection-table implementation lives here.
+#[path = "tcp_carrier.rs"]
+mod tcp_carrier;
+
 use busbar_contract::conn::{ConnWake, DeclaredConns};
 use busbar_contract::transport::{EgressTrust, TransportSettings};
 use busbar_core_connector::doors::Dispatched;
@@ -43,7 +46,7 @@ fn transport_dispatcher() -> &'static Arc<Dispatcher> {
 pub fn host(wake: ConnWake, trust: EgressTrust) -> Arc<dyn DeclaredConns> {
     busbar_core_connector::io::install_process_reactor(reactor());
     let dispatcher = transport_dispatcher();
-    let row = LinkedRow::of(busbar_transport_tcp::linked::door).expect("real TCP statement");
+    let row = LinkedRow::of(tcp_carrier::door).expect("real TCP statement");
     let plugin = load_linked::<Transport>(
         &row,
         Bind {

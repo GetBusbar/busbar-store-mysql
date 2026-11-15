@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Helpers shared by this crate's live-MySQL test binaries (`e2e.rs`, `admin_api_e2e.rs`, `conformance.rs`): one copy of each, so a fix lands once.
+//! Helpers shared by this crate's live-MySQL test binaries (`e2e.rs`, `conformance.rs`): one copy of each, so a fix lands once.
 
 #[path = "../../../store-mysql/tests-support/mysql_io.rs"]
 pub mod mysql_io;
@@ -124,8 +124,6 @@ pub fn real_binaries() -> (PathBuf, PathBuf) {
 }
 
 /// THE TEST-ONLY FIRST-PARTY KEYPAIR (ed25519, `busbar-plugin-pack keygen`), never the release key.
-pub const E2E_RELEASE_PUBKEY: &str =
-    "9209607c315f66473c8cca8bf9a7b8031115d01bb47341613cebf57f0e4f271c";
 pub const E2E_RELEASE_PRIVKEY: &str =
     "290f2453f236650ab21b85a95d49b9dab088518e829e4d524b01e441636ab327";
 

@@ -61,6 +61,5 @@ busbar-plugin-loader = { workspace = true , features = ["test-support"] }
 mysql = { workspace = true }
 
 busbar-core-connector = { workspace = true }
-busbar-transport-tcp = { workspace = true }
 tokio = { workspace = true, features = ["rt", "net", "time"] }
 busbar-contract = { workspace = true, features = ["test-seal"] }

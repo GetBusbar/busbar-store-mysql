@@ -377,9 +377,7 @@ fn fast_row<T: BytesRow>(payload: &[u8], columns: &[Column]) -> Option<T> {
 /// A decoded row value, owned by the row the caller keeps: [`BytesRow`] hands each value over by
 /// ownership, so its one allocation is the value itself.
 fn row_value(bytes: &[u8]) -> Vec<u8> {
-    let mut value = Vec::with_capacity(bytes.len());
-    value.extend_from_slice(bytes);
-    value
+    crate::cold::owned_bytes(bytes)
 }
 
 /// A server-side failure (an ERR packet).
@@ -2588,10 +2586,9 @@ impl Conn {
             self.query_raw(query.as_ref()).await?
         };
         let mut rows = SecretRows(rows);
-        let mut converted = Vec::with_capacity(rows.0.len());
-        while let Some(row) = rows.0.pop() {
-            converted.push(convert::<T>(row)?);
-        }
+        let mut converted: Vec<T> = crate::cold::gathered::<_, Result<Vec<T>>>(
+            std::iter::from_fn(|| rows.0.pop()).map(convert::<T>),
+        )?;
         converted.reverse();
         Ok(converted)
     }
@@ -2625,10 +2622,9 @@ impl Conn {
         let meta = self.execute(query.as_ref(), params).await?;
         let rows = self.rows(meta, true).await?;
         let mut rows = SecretRows(rows);
-        let mut converted = Vec::with_capacity(rows.0.len());
-        while let Some(row) = rows.0.pop() {
-            converted.push(convert::<T>(row)?);
-        }
+        let mut converted: Vec<T> = crate::cold::gathered::<_, Result<Vec<T>>>(
+            std::iter::from_fn(|| rows.0.pop()).map(convert::<T>),
+        )?;
         converted.reverse();
         Ok(converted)
     }

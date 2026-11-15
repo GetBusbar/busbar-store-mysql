@@ -36,14 +36,9 @@ serde_json = { workspace = true }
 # Drives native primitive calls; the kernel store kit runs on a multi-thread runtime.
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time"] }
 mysql = { workspace = true }
-# For admin_api_e2e.rs: drives the real busbar admin HTTP API (install/mint) against an
-# OUT-OF-PROCESS busbar, fully synchronous (no tokio runtime — matches store-postgres-plugin's own
-# admin_api_e2e.rs rationale for `reqwest::blocking`).
-reqwest = { workspace = true, features = ["blocking", "json"] }
-base64 = { workspace = true }
 # The actual connector and TCP carrier for the live MySQL door tests. Dev-only.
 busbar-core-connector = { workspace = true }
-busbar-transport-tcp = { workspace = true }
+foldhash = { workspace = true }
 busbar-contract = { workspace = true, features = ["test-seal"] }
 # The kernel's store kit (`store_kit`, `test-support`): Startup conformance at the pinned core.
 busbar-kernel = { workspace = true, features = ["test-support"] }

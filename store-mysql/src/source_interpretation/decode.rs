@@ -521,13 +521,8 @@ pub fn decode<'a, C: AsRef<str>>(
             Some(c.json(col!(KEYS_DEV, "allowed_pools"))?)
         };
         // Each pool becomes a scope.
-        let allowed_scopes = pools.map(|pools| {
-            let mut scopes = Vec::with_capacity(pools.len());
-            for pool in pools {
-                scopes.push(ScopeRef::pool(pool));
-            }
-            scopes
-        });
+        let allowed_scopes = pools
+            .map(|pools| crate::cold::gathered::<_, Vec<_>>(pools.into_iter().map(ScopeRef::pool)));
         let mut key = VirtualKey {
             id: c.text(col!(KEYS_DEV, "id"))?,
             generation_hash: c.text(col!(KEYS_DEV, "generation_hash"))?,

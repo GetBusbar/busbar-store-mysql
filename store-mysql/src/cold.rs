@@ -80,3 +80,19 @@ pub(crate) fn parse_query(query: &[u8]) -> Option<ParsedText> {
 pub(crate) fn lock_clause(prefix: &str, lock: &str) -> String {
     format!("{prefix} {lock}")
 }
+
+/// An empty result buffer with room for `n` items: the output a request-path op hands back, whose
+/// one allocation is the answer itself, reserved fallibly so an oversized request refuses.
+#[cold]
+pub(crate) fn room<T>(n: usize) -> Result<Vec<T>, std::collections::TryReserveError> {
+    let mut items = Vec::new();
+    items.try_reserve_exact(n)?;
+    Ok(items)
+}
+
+/// The answer a one-time legacy read hands back, gathered from its items: the one allocation is
+/// the answer itself.
+#[cold]
+pub(crate) fn gathered<I: Iterator, C: FromIterator<I::Item>>(items: I) -> C {
+    items.collect()
+}

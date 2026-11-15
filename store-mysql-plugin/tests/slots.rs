@@ -120,13 +120,17 @@ fn clean_exit_and_crash() {
     }
 }
 
+/// The commit count for the row bound. The SDK constant (1,000,000) is days of durable commits against
+/// a real MySQL (about 25 ms each in CI); `no_retention.rs` bounds the same property at 10,000.
+const SLOT_NO_GROWTH_COMMITS: usize = 5_000;
+
 /// 8.10: the shared commit count; the server clock cannot be jumped.
 #[test]
 fn no_growth() {
     if let Some(s) = subject() {
         assert!(!common::block(cases::no_growth(
             &s,
-            cases::NO_GROWTH_COMMITS,
+            SLOT_NO_GROWTH_COMMITS,
             64
         )));
     }

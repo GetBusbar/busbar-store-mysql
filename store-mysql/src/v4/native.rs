@@ -256,10 +256,7 @@ pub(super) async fn read(
         .start_transaction()
         .await
         .map_err(|_| Failure::Unavailable)?;
-    let mut values = Vec::new();
-    values
-        .try_reserve_exact(request.addresses.len())
-        .map_err(|_| Failure::Overloaded)?;
+    let mut values = crate::cold::room(request.addresses.len()).map_err(|_| Failure::Overloaded)?;
     // Shared row and absence/gap locks make every observed value current at the
     // later clock sample; a preceding MVCC snapshot cannot prove that relationship.
     for at in &request.addresses {
@@ -399,7 +396,7 @@ pub(super) async fn scan(conn: &mut Conn, info: BackendInfo, request: &Scan) -> 
     // The selected keys are taken from the front of the ordered set as their answers arrive;
     // a window's locator hashes live in a fixed array, so the page stages no key copies.
     let fetch = selected.len().min(request.max_items);
-    let mut rows = Vec::with_capacity(fetch);
+    let mut rows = crate::cold::room(fetch).map_err(|_| Failure::Overloaded)?;
     let mut used = 0usize;
     let mut more = selected.len() > fetch;
     let mut hashes = [[0u8; 32]; PIPELINE_WINDOW];
