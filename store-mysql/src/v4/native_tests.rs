@@ -428,6 +428,7 @@ fn native_door_primitives_replay_and_serialization_boundaries() {
                 .collect(),
             None,
         ),
+        slot(200, 1),
     );
     let page_of = |max_items: usize, max_bytes: usize, after: Option<Vec<u8>>| {
         let mut request = scan_request(info, paged, vec![]);
