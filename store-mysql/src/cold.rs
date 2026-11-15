@@ -4,7 +4,8 @@
 //! THE COLD MODULE (LINT-RULES LR-167): the out-of-line, rare work the request-path modules need,
 //! outside the request-path marker. Refusal and failure text, the once-per-process connect
 //! attribute, settings-time decoding, and the owned copies a cache miss or a long-data statement
-//! keeps. Nothing here loops.
+//! keeps, and the owned fields of a historical row's interpreted record (the one-time legacy
+//! upgrade read). Nothing here loops.
 
 use std::fmt;
 use std::sync::Arc;
@@ -23,7 +24,8 @@ pub(crate) fn address_text(host: &dyn fmt::Display, port: u16) -> String {
     format!("{host}:{port}")
 }
 
-/// A server refusal's message, owned by the error past its packet.
+/// Text owned past its source: a server refusal's message kept by the error past its packet, or
+/// a field of a historical row's interpreted record (the one-time legacy upgrade read).
 #[cold]
 pub(crate) fn owned_text(text: &str) -> String {
     text.to_owned()
@@ -44,7 +46,8 @@ pub(crate) fn percent_decoded(s: &str) -> String {
 }
 
 /// A value handed over by ownership (a cached parse's text, a long-data parameter the generic
-/// builder takes): its one allocation is the value itself, not a staging copy.
+/// builder takes, a historical row's interpreted field): its one allocation is the value
+/// itself, not a staging copy.
 #[cold]
 pub(crate) fn owned_bytes(bytes: &[u8]) -> Vec<u8> {
     bytes.to_vec()

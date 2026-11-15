@@ -87,7 +87,7 @@ pub(crate) fn interpret<O: OwnerSeal>(
         },
         HistoricalRow::Credential(value) => HistoricalFact::Credential {
             meta: value.meta,
-            envelope: Secret::held(Vec::from(value.envelope.unwrap_or_default())),
+            envelope: Secret::held(crate::cold::owned_bytes(value.envelope.unwrap_or_default())),
         },
         HistoricalRow::Denied {
             subject,
@@ -159,7 +159,7 @@ pub(crate) fn interpret<O: OwnerSeal>(
     group.update(b"mysql.interpreted-row/1\0");
     group.update(&original.table.to_le_bytes());
     group.update(original.native_key.expose_own(owner));
-    let group = Vec::from(group.finish());
+    let group = crate::cold::owned_bytes(&group.finish());
     Ok(SourceChunk {
         reader: descriptor(physical)?,
         family: fact.family(),
@@ -200,7 +200,7 @@ fn archival<O: OwnerSeal>(
         if cell(name)? == Cell::Null {
             Ok(None)
         } else {
-            text(name).map(|v| Some(String::from(v)))
+            text(name).map(|v| Some(crate::cold::owned_text(v)))
         }
     };
     let timestamp = |name| -> Result<u64, Error> {
@@ -212,15 +212,15 @@ fn archival<O: OwnerSeal>(
     // The archived fact owns copies of the row's fields.
     let fact = match table {
         "store_records" => HistoricalFact::Record {
-            schema: String::from(text("schema_id")?),
-            key: Secret::held(Vec::from(bytes("rkey")?)),
-            value: Secret::held(Vec::from(bytes("value")?)),
+            schema: crate::cold::owned_text(text("schema_id")?),
+            key: Secret::held(crate::cold::owned_bytes(bytes("rkey")?)),
+            value: Secret::held(crate::cold::owned_bytes(bytes("value")?)),
         },
         "plane_tokens" => {
             text("token")?;
             HistoricalFact::Token {
-                kind: String::from(text("kind")?),
-                token: Secret::held(Vec::from(bytes("token")?)),
+                kind: crate::cold::owned_text(text("kind")?),
+                token: Secret::held(crate::cold::owned_bytes(bytes("token")?)),
                 expires_at: timestamp("expires_at")?,
             }
         }
@@ -235,8 +235,8 @@ fn archival<O: OwnerSeal>(
             };
             HistoricalFact::Receipt {
                 operation,
-                body: Secret::held(Vec::from(body)),
-                answer: Secret::held(Vec::from(answer)),
+                body: Secret::held(crate::cold::owned_bytes(body)),
+                answer: Secret::held(crate::cold::owned_bytes(answer)),
                 recorded_at: Some(timestamp("recorded_at")?),
                 expires_at_ms: None,
                 historical_digest,
@@ -266,13 +266,13 @@ fn archival<O: OwnerSeal>(
                 _ => return Err(Error::Corrupt),
             };
             HistoricalFact::History {
-                kind: String::from(text("kind")?),
-                id: String::from(id),
+                kind: crate::cold::owned_text(text("kind")?),
+                id: crate::cold::owned_text(id),
                 parent,
                 sequence,
                 timestamp: timestamp("ts")?,
                 disposition,
-                body: Secret::held(Vec::from(bytes("body")?)),
+                body: Secret::held(crate::cold::owned_bytes(bytes("body")?)),
                 append,
             }
         }

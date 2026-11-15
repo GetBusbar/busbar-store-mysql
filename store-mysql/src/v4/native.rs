@@ -396,28 +396,32 @@ pub(super) async fn scan(conn: &mut Conn, info: BackendInfo, request: &Scan) -> 
     // (`Conn::send_args`): the same statements in the same order, judged in the same order;
     // reads sent ahead of a stop are drained and have no effect. The window starts small and
     // doubles, so a page cut short by `max_bytes` reads at most about as much again ahead.
-    let mut keys: Vec<Vec<u8>> = Vec::with_capacity(selected.len());
-    keys.extend(selected);
-    let fetch = keys.len().min(request.max_items);
+    // The selected keys are taken from the front of the ordered set as their answers arrive;
+    // a window's locator hashes live in a fixed array, so the page stages no key copies.
+    let fetch = selected.len().min(request.max_items);
     let mut rows = Vec::with_capacity(fetch);
     let mut used = 0usize;
-    let mut more = keys.len() > fetch;
-    let mut hashes: Vec<[u8; 32]> = Vec::with_capacity(fetch.min(PIPELINE_WINDOW));
+    let mut more = selected.len() > fetch;
+    let mut hashes = [[0u8; 32]; PIPELINE_WINDOW];
     let mut done = 0usize;
     let mut window = 4usize;
     let namespace = request.namespace.0;
     'page: while done < fetch {
-        let end = fetch.min(done + window);
-        hashes.clear();
-        hashes.extend(keys[done..end].iter().map(|key| hash_parts(namespace, key)));
+        let width = window.min(fetch - done);
+        for (hash, key) in hashes.iter_mut().zip(selected.iter()).take(width) {
+            *hash = hash_parts(namespace, key);
+        }
         let sent = tx
-            .send_args(GET_CONSISTENT, ["ns", "hash"], &hashes, |hash| {
+            .send_args(GET_CONSISTENT, ["ns", "hash"], &hashes[..width], |hash| {
                 [&namespace[..], &hash[..]]
             })
             .await
             .map_err(|_| Failure::Unavailable)?;
         for index in 0..sent {
-            let key = std::mem::take(&mut keys[done + index]);
+            let Some(key) = selected.pop_first() else {
+                tx.drain(sent - index).await;
+                return Err(Failure::Corrupt);
+            };
             let answer = tx.recv_first_args::<(Vec<u8>, Vec<u8>)>().await;
             let ahead = sent - index - 1;
             let value = match answer {
@@ -811,32 +815,37 @@ async fn apply(
     }
     // Namespace locks serialize affected partitions, including range phantoms.
     // There is no exclusive dataset lock on an ordinary write.
-    let mut namespaces = BTreeSet::new();
+    // Each affected namespace, in order, keyed to the generation this commit writes for it
+    // (filled under its lock below): one map, no second staging list.
+    let mut generations = BTreeMap::new();
     for mutation in &candidate.mutations {
-        namespaces.insert(match mutation {
-            Mutation::Put { address, .. } | Mutation::Delete(address) => address.namespace,
-            Mutation::DeleteRange { namespace, .. } => namespace.0,
-        });
+        generations.insert(
+            match mutation {
+                Mutation::Put { address, .. } | Mutation::Delete(address) => address.namespace,
+                Mutation::DeleteRange { namespace, .. } => namespace.0,
+            },
+            0u64,
+        );
     }
     let mut invalid = None;
-    if namespaces.contains(&control::GENERATION_NAMESPACE.0) {
+    if generations.contains_key(&control::GENERATION_NAMESPACE.0) {
         invalid = Some(Failure::Refused);
     }
-    let mut generations = Vec::new();
-    let last = namespaces.len();
-    for (index, namespace) in namespaces.into_iter().enumerate() {
+    let last = generations.len();
+    for (index, (namespace, next)) in generations.iter_mut().enumerate() {
         if index + 1 == last && !candidate.predicates.is_empty() {
             ahead(conn, &get_sql("LOCK IN SHARE MODE"));
         }
         let previous = get_at(
             conn,
             control::GENERATION_NAMESPACE.0,
-            &namespace,
+            namespace,
             "FOR UPDATE",
         )
         .await?;
+        // An exhausted generation refuses the commit before any write.
         match generation(previous.as_ref().map(bytes))?.checked_add(1) {
-            Some(next) => generations.push((namespace, next)),
+            Some(value) => *next = value,
             None => invalid = Some(Failure::Refused),
         }
     }
