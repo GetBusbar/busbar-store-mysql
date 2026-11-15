@@ -6,8 +6,8 @@
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fmt;
-use std::fmt::Write as _;
 use std::future::Future;
+use std::hash::BuildHasher as _;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
@@ -18,7 +18,6 @@ use mysql_common::constants::{
     CapabilityFlags, ColumnType, Command, StatusFlags, DEFAULT_MAX_ALLOWED_PACKET, MAX_PAYLOAD_LEN,
 };
 use mysql_common::io::{ParseBuf, ReadMysqlExt};
-use mysql_common::named_params::ParsedNamedParams;
 use mysql_common::packets::NullBitmap;
 use mysql_common::packets::{
     AuthPlugin, AuthSwitchRequest, Column, ComStmtClose, ComStmtExecuteRequestBuilder,
@@ -29,7 +28,6 @@ use mysql_common::proto::codec::{Compression, PacketCodec};
 use mysql_common::proto::MySerialize;
 use mysql_common::row::convert::{from_row_opt, FromRow};
 use mysql_common::value::{BinValue, ServerSide, TextValue, ValueDeserializer};
-use zeroize::Zeroize;
 
 pub use mysql_common::params::Params;
 pub use mysql_common::row::Row;
@@ -37,6 +35,7 @@ pub use mysql_common::value::Value;
 
 use crate::credentials::{CredUrl, MysqlAuth, MysqlHandshake, PasswordAt};
 use crate::query_hash::QueryMap;
+use crate::secret_buf::{reserve_wiping, wipe_reused, SecretBuf, SecretBytes};
 use busbar_contract::abi::sdk::cred::Seal;
 use busbar_contract::abi::sdk::store::wire::Wire;
 
@@ -62,7 +61,7 @@ impl Drop for SecretValues {
 
 fn wipe_value(value: &mut Value) {
     if let Value::Bytes(bytes) = value {
-        bytes.zeroize();
+        wipe_bytes(bytes);
     }
 }
 
@@ -76,64 +75,6 @@ impl Drop for SecretRows {
                 }
             }
         }
-    }
-}
-
-/// A kept packet buffer (a codec target, so a plain `Vec`): its whole allocation is wiped when it
-/// is recycled ([`wipe_kept`]) and when it drops.
-#[derive(Default)]
-struct SecretBuf(Vec<u8>);
-impl std::ops::Deref for SecretBuf {
-    type Target = Vec<u8>;
-    fn deref(&self) -> &Vec<u8> {
-        &self.0
-    }
-}
-impl std::ops::DerefMut for SecretBuf {
-    fn deref_mut(&mut self) -> &mut Vec<u8> {
-        &mut self.0
-    }
-}
-impl Drop for SecretBuf {
-    fn drop(&mut self) {
-        wipe_bytes(&mut self.0);
-    }
-}
-
-struct SecretBytes(BytesMut);
-
-fn reserve_wiping(buf: &mut BytesMut, additional: usize) {
-    if additional > buf.capacity() - buf.len() {
-        let required = buf
-            .len()
-            .checked_add(additional)
-            .expect("buffer capacity overflow");
-        // Geometric growth avoids quadratic copying on repeated small appends.
-        let capacity = buf
-            .capacity()
-            .checked_mul(2)
-            .unwrap_or(required)
-            .max(required);
-        let mut replacement = BytesMut::with_capacity(capacity);
-        replacement.extend_from_slice(buf);
-        buf.as_mut().zeroize();
-        *buf = replacement;
-    }
-}
-impl std::ops::Deref for SecretBytes {
-    type Target = BytesMut;
-    fn deref(&self) -> &BytesMut {
-        &self.0
-    }
-}
-impl std::ops::DerefMut for SecretBytes {
-    fn deref_mut(&mut self) -> &mut BytesMut {
-        &mut self.0
-    }
-}
-impl Drop for SecretBytes {
-    fn drop(&mut self) {
-        self.0.as_mut().zeroize();
     }
 }
 
@@ -186,21 +127,13 @@ macro_rules! args {
 }
 pub(crate) use args;
 
-/// A value handed over by ownership (a row value the caller keeps, a long-data parameter the
-/// generic builder takes): its one allocation is the value itself, not a staging copy.
-fn owned_bytes(bytes: &[u8]) -> Vec<u8> {
-    let mut value = Vec::with_capacity(bytes.len());
-    value.extend_from_slice(bytes);
-    value
-}
-
 /// The generic path's values for a statement that needs long data: each of `names` taken
 /// from `args` (absent ones empty), owned as the `Value`s the request builder takes.
 fn long_data_values(names: &[Vec<u8>], args: Args<'_>) -> SecretValues {
     let mut values = SecretValues(Vec::with_capacity(names.len()));
     for name in names {
         let value = arg(args, name).unwrap_or_default();
-        values.0.push(Value::Bytes(owned_bytes(value)));
+        values.0.push(Value::Bytes(crate::cold::owned_bytes(value)));
     }
     values
 }
@@ -306,7 +239,7 @@ impl BytesRow for Vec<u8> {
         next()
     }
     fn wipe(&mut self) {
-        self.zeroize();
+        wipe_bytes(self);
     }
 }
 impl BytesRow for (Vec<u8>, Vec<u8>) {
@@ -317,14 +250,14 @@ impl BytesRow for (Vec<u8>, Vec<u8>) {
             Some(second) => Some((first, second)),
             None => {
                 let mut first = first;
-                first.zeroize();
+                wipe_bytes(&mut first);
                 None
             }
         }
     }
     fn wipe(&mut self) {
-        self.0.zeroize();
-        self.1.zeroize();
+        wipe_bytes(&mut self.0);
+        wipe_bytes(&mut self.1);
     }
 }
 
@@ -377,8 +310,16 @@ fn fast_row<T: BytesRow>(payload: &[u8], columns: &[Column]) -> Option<T> {
     if (0..columns.len()).any(|i| bitmap.is_null(i)) {
         return None;
     }
-    let mut next = || Some(owned_bytes(input.checked_eat_lenenc_str()?));
+    let mut next = || Some(row_value(input.checked_eat_lenenc_str()?));
     T::build(&mut next)
+}
+
+/// A decoded row value, owned by the row the caller keeps: [`BytesRow`] hands each value over by
+/// ownership, so its one allocation is the value itself.
+fn row_value(bytes: &[u8]) -> Vec<u8> {
+    let mut value = Vec::with_capacity(bytes.len());
+    value.extend_from_slice(bytes);
+    value
 }
 
 /// A server-side failure (an ERR packet).
@@ -447,7 +388,7 @@ impl<'a> From<mysql_common::packets::ServerError<'a>> for MySqlError {
             state: SqlState(x.sql_state_ref().map_or(*b"HY000", |s| s.as_bytes())),
             code: x.error_code(),
             // The text outlives the packet it arrived in: the error owns it.
-            message: x.message_str().into(),
+            message: crate::cold::owned_text(x.message_str().as_ref()),
         }
     }
 }
@@ -757,7 +698,7 @@ fn is_tls_parameter(k: &str) -> bool {
 
 /// The URL's user or database, percent-decoded into the text the settings keep.
 fn decode(s: &str) -> String {
-    String::from(percent_encoding::percent_decode(s.as_bytes()).decode_utf8_lossy())
+    crate::cold::percent_decoded(s)
 }
 
 impl Opts {
@@ -958,10 +899,7 @@ impl Opts {
             (None, url::Host::Ipv4(ip)) => ip,
             (None, url::Host::Ipv6(ip)) => ip,
         };
-        // Written straight into the text the refusal keeps.
-        let mut address = String::new();
-        let _ = write!(address, "{host}:{}", self.port);
-        address
+        crate::cold::address_text(host, self.port)
     }
 }
 
@@ -997,7 +935,7 @@ impl Io {
                 w.input(|i| {
                     reserve_wiping(into, i.len());
                     into.extend_from_slice(i);
-                    i.zeroize();
+                    i.clear();
                 });
                 Ok(n)
             }
@@ -1062,10 +1000,16 @@ struct State {
     /// Column definitions this connection already parsed, by their exact packet bytes: the
     /// server repeats the same definitions for every execute of a statement, and the parse of
     /// identical bytes is identical, so a repeat reuses the parse (and its shared metadata).
-    columns: VecDeque<(Vec<u8>, Column)>,
+    /// Keyed by the packet's hash (the bytes are checked on a hit); [`State::column_order`] is the
+    /// eviction order.
+    columns: QueryMap<u64, (Vec<u8>, Column)>,
+    column_order: VecDeque<u64>,
     /// Result-set shapes this connection already built from [`State::columns`], shared again for an
     /// equal set (the same definitions in the same order).
-    sets: VecDeque<Arc<[Column]>>,
+    /// Keyed by the hash of its definitions' hashes (the columns are compared on a hit);
+    /// [`State::set_order`] is the eviction order.
+    sets: QueryMap<u64, Arc<[Column]>>,
+    set_order: VecDeque<u64>,
     /// The columns of the result set being read (kept for the next).
     set: Vec<Column>,
     /// A throwaway target for re-deriving the codec's sequence state before a pipelined answer.
@@ -1138,9 +1082,7 @@ fn connect_attr_pairs() -> [(&'static [u8], &'static [u8]); 6] {
                     .unwrap_or_else(|a| a.to_string_lossy().into())
             })
             .unwrap_or_default();
-        let mut pid = String::new();
-        let _ = write!(pid, "{}", std::process::id());
-        (program_name, pid)
+        (program_name, crate::cold::pid_text())
     });
     [
         ("_client_name".as_bytes(), "rust-mysql-simple".as_bytes()),
@@ -1175,9 +1117,7 @@ fn io_err(e: &std::io::Error) -> Error {
 
 /// A failure's words, written straight into the text the error that reports it keeps.
 fn failure_text(failure: &dyn fmt::Display) -> String {
-    let mut text = String::new();
-    let _ = write!(text, "{failure}");
-    text
+    crate::cold::failure_text(failure)
 }
 
 impl State {
@@ -1199,8 +1139,10 @@ impl State {
             out: SecretBytes(BytesMut::new()),
             payload: SecretBuf::default(),
             spare: SecretBuf::default(),
-            columns: VecDeque::new(),
-            sets: VecDeque::new(),
+            columns: QueryMap::default(),
+            column_order: VecDeque::new(),
+            sets: QueryMap::default(),
+            set_order: VecDeque::new(),
             set: Vec::new(),
             rewind: BytesMut::new(),
             has_results: false,
@@ -1529,7 +1471,7 @@ impl Conn {
         if self.st.out.capacity() > KEEP_BUFFER {
             self.st.out = SecretBytes(BytesMut::new());
         } else {
-            self.st.out.as_mut().zeroize();
+            wipe_reused(self.st.out.as_mut());
             self.st.out.clear();
         }
     }
@@ -1663,10 +1605,13 @@ impl Conn {
         self.st.server_version = handshake.server_version_parsed();
         self.st.mariadb_version = handshake.maria_db_server_version_parsed();
 
-        let mut nonce = Vec::from(handshake.scramble_1_ref());
-        nonce.extend_from_slice(handshake.scramble_2_ref().unwrap_or(&[][..]));
-        nonce.resize(20, 0);
-        self.st.nonce = nonce;
+        // The connection's nonce buffer, refilled in place.
+        self.st.nonce.clear();
+        self.st.nonce.extend_from_slice(handshake.scramble_1_ref());
+        self.st
+            .nonce
+            .extend_from_slice(handshake.scramble_2_ref().unwrap_or(&[][..]));
+        self.st.nonce.resize(20, 0);
         self.st.auth_plugin = match handshake.auth_plugin() {
             Some(x @ AuthPlugin::CachingSha2Password) => x.into_owned(),
             _ => AuthPlugin::MysqlNativePassword,
@@ -1697,11 +1642,11 @@ impl Conn {
     async fn write_handshake_response(&mut self) -> Result<()> {
         let seq = self.next_auth_seq()?;
         let attrs = connect_attr_pairs();
-        let seal = self
-            .st
-            .opts
-            .credential_url
-            .mysql_handshake_response(&MysqlHandshake {
+        let auth = self.mysql_auth()?;
+        // The public parts are staged in the kept payload buffer, wiped again below.
+        let mut scratch = std::mem::take(&mut self.st.payload);
+        let seal = self.st.opts.credential_url.mysql_handshake_response(
+            &MysqlHandshake {
                 seq,
                 capabilities: self.st.caps.bits(),
                 max_packet: self
@@ -1716,12 +1661,15 @@ impl Conn {
                 },
                 user: self.st.opts.user.as_deref().unwrap_or_default().as_bytes(),
                 database: self.st.opts.db_name.as_deref().map(str::as_bytes),
-                auth: self.mysql_auth()?,
+                auth,
                 nonce: &self.st.nonce,
                 attrs: &attrs,
-            })
-            .map_err(auth_refused)?;
-        self.write_auth(seal).await
+            },
+            &mut scratch,
+        );
+        self.st.payload = scratch;
+        wipe_kept(&mut self.st.payload);
+        self.write_auth(seal.map_err(auth_refused)?).await
     }
 
     /// Auth is uncompressed and each SDK recipe emits exactly one complete packet.
@@ -1900,17 +1848,31 @@ impl Conn {
 
     /// A column definition packet's parse: the remembered one for identical bytes, else parsed
     /// here (a parse error breaks the connection, as before) and remembered.
-    fn column(&mut self, packet: &[u8]) -> Result<Column> {
-        if let Some((_, column)) = self.st.columns.iter().find(|(raw, _)| raw == packet) {
-            return Ok(column.clone());
+    /// Also returns the packet's cache key, which [`Conn::column_set`] folds into the set's key.
+    fn column(&mut self, packet: &[u8]) -> Result<(Column, u64)> {
+        let key = self.st.columns.hasher().hash_one(packet);
+        if let Some((raw, column)) = self.st.columns.get(&key) {
+            if raw[..] == packet[..] {
+                return Ok((column.clone(), key));
+            }
         }
         let column: Column = ParseBuf(packet).parse(()).map_err(|e| self.parse_err(&e))?;
         if packet.len() > 512 {
-            return Ok(column);
+            return Ok((column, key));
+        }
+        // A key collision takes over that entry (and its buffer) in place.
+        if let Some((raw, kept)) = self.st.columns.get_mut(&key) {
+            raw.clear();
+            raw.extend_from_slice(packet);
+            *kept = column.clone();
+            return Ok((column, key));
         }
         // A full cache drops its oldest definition and hands that entry's buffer to this one.
-        let evicted = if self.st.columns.len() == KEEP_COLUMNS {
-            self.st.columns.pop_front()
+        let evicted = if self.st.column_order.len() == KEEP_COLUMNS {
+            self.st
+                .column_order
+                .pop_front()
+                .and_then(|oldest| self.st.columns.remove(&oldest))
         } else {
             None
         };
@@ -1918,22 +1880,25 @@ impl Conn {
         let mut raw = evicted.map(|(raw, _)| raw).unwrap_or_default();
         raw.clear();
         raw.extend_from_slice(packet);
-        self.st.columns.push_back((raw, column.clone()));
-        Ok(column)
+        self.st.columns.insert(key, (raw, column.clone()));
+        self.st.column_order.push_back(key);
+        Ok((column, key))
     }
 
-    /// The shared column set equal to `columns` (remembered), else a new one; `columns` is
-    /// kept, emptied, for the next result set.
-    fn column_set(&mut self, mut columns: Vec<Column>) -> Arc<[Column]> {
-        let set = match self.st.sets.iter().find(|set| set[..] == columns[..]) {
-            Some(set) => set.clone(),
-            None => {
-                let set: Arc<[Column]> = Arc::from(&columns[..]);
-                if columns.len() <= 8 {
-                    if self.st.sets.len() == KEEP_COLUMNS {
-                        self.st.sets.pop_front();
+    /// The shared column set equal to `columns` (remembered under `key`, the fold of its
+    /// definitions' keys), else a new one; `columns` is kept, emptied, for the next result set.
+    fn column_set(&mut self, mut columns: Vec<Column>, key: u64) -> Arc<[Column]> {
+        let set = match self.st.sets.get(&key) {
+            Some(set) if set[..] == columns[..] => set.clone(),
+            _ => {
+                let set = crate::cold::share_columns(&columns);
+                if columns.len() <= 8 && self.st.sets.insert(key, set.clone()).is_none() {
+                    if self.st.set_order.len() == KEEP_COLUMNS {
+                        if let Some(oldest) = self.st.set_order.pop_front() {
+                            self.st.sets.remove(&oldest);
+                        }
                     }
-                    self.st.sets.push_back(set.clone());
+                    self.st.set_order.push_back(key);
                 }
                 set
             }
@@ -1983,6 +1948,7 @@ impl Conn {
                         .min(MAX_COLUMNS),
                 );
                 let mut metadata_bytes = 0usize;
+                let mut set_key = 0u64;
                 for _ in 0..column_count {
                     let pld = self.read_packet().await?;
                     metadata_bytes = metadata_bytes.saturating_add(pld.len());
@@ -1990,7 +1956,8 @@ impl Conn {
                         self.broken = true;
                         return Err(DriverError::UnexpectedPacket.into());
                     }
-                    let column = self.column(&pld)?;
+                    let (column, key) = self.column(&pld)?;
+                    set_key = self.st.sets.hasher().hash_one((set_key, key));
                     columns.push(column);
                     self.recycle(pld);
                 }
@@ -1999,7 +1966,7 @@ impl Conn {
                 self.handle_ok::<OldEofPacket>(&eof)?;
                 self.recycle(eof);
                 self.st.has_results = column_count > 0;
-                Ok(Meta::Rows(self.column_set(columns)))
+                Ok(Meta::Rows(self.column_set(columns, set_key)))
             }
         }
     }
@@ -2299,22 +2266,10 @@ impl Conn {
         if let Some(p) = self.st.parsed.get(query) {
             return Ok(p.clone());
         }
-        let p = ParsedNamedParams::parse(query.as_bytes())
-            .map_err(|_| Error::Driver(DriverError::MixedParams))?;
         // The parse is cached: its texts are owned by the cached entry.
-        let named = if p.params().is_empty() {
-            None
-        } else {
-            let mut named = Vec::with_capacity(p.params().len());
-            for name in p.params() {
-                named.push(owned_bytes(name));
-            }
-            Some(named)
-        };
-        let parsed = Arc::new(ParsedQuery {
-            positional: owned_bytes(p.query()),
-            named,
-        });
+        let (positional, named) = crate::cold::parse_query(query.as_bytes())
+            .ok_or(Error::Driver(DriverError::MixedParams))?;
+        let parsed = Arc::new(ParsedQuery { positional, named });
         let cap = self.st.opts.stmt_cache_size;
         if cap > 0 {
             let evicted = if self.st.parsed.len() >= cap {

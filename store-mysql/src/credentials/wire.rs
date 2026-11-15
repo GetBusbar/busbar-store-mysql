@@ -145,7 +145,13 @@ impl CredUrl {
         }
     }
 
-    pub(crate) fn mysql_handshake_response(&self, h: &MysqlHandshake<'_>) -> Result<Seal, Refused> {
+    /// `buf` is the caller's reused buffer for the public parts (cleared here; the seal copies
+    /// them, so the caller wipes and keeps it).
+    pub(crate) fn mysql_handshake_response(
+        &self,
+        h: &MysqlHandshake<'_>,
+        buf: &mut Vec<u8>,
+    ) -> Result<Seal, Refused> {
         self.allows(h.auth)?;
         let mut caps = h.capabilities | CLIENT_PLUGIN_AUTH;
         if h.database.is_some() {
@@ -159,29 +165,33 @@ impl CredUrl {
             caps |= CLIENT_CONNECT_ATTRS;
         }
         let scramble = self.scramble(h.auth, h.nonce)?;
-        let mut prefix = Vec::new();
-        prefix.extend_from_slice(&caps.to_le_bytes());
-        prefix.extend_from_slice(&h.max_packet.to_le_bytes());
-        prefix.push(h.collation);
-        prefix.extend_from_slice(&[0; 23]);
-        prefix.extend_from_slice(h.user);
-        prefix.push(0);
-        let mut suffix = Vec::new();
-        if caps & CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA != 0 {
-            lenenc(&mut prefix, scramble.len() as u64);
-        } else if caps & CLIENT_SECURE_CONNECTION != 0 {
+        // The public prefix (before the scramble), then the public suffix (after it), in `buf`.
+        buf.clear();
+        buf.extend_from_slice(&caps.to_le_bytes());
+        buf.extend_from_slice(&h.max_packet.to_le_bytes());
+        buf.push(h.collation);
+        buf.extend_from_slice(&[0; 23]);
+        buf.extend_from_slice(h.user);
+        buf.push(0);
+        let lenenc_data = caps & CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA != 0;
+        let secure = caps & CLIENT_SECURE_CONNECTION != 0;
+        if lenenc_data {
+            lenenc(buf, scramble.len() as u64);
+        } else if secure {
             let len = u8::try_from(scramble.len())
                 .map_err(|_| Refused("the auth response does not fit a one-byte length"))?;
-            prefix.push(len);
-        } else {
-            suffix.push(0);
+            buf.push(len);
+        }
+        let split = buf.len();
+        if !lenenc_data && !secure {
+            buf.push(0);
         }
         if let Some(db) = h.database {
-            suffix.extend_from_slice(db);
-            suffix.push(0);
+            buf.extend_from_slice(db);
+            buf.push(0);
         }
-        suffix.extend_from_slice(h.auth.name());
-        suffix.push(0);
+        buf.extend_from_slice(h.auth.name());
+        buf.push(0);
         if !h.attrs.is_empty() {
             let total: u64 = h
                 .attrs
@@ -193,20 +203,20 @@ impl CredUrl {
                         + v.len() as u64
                 })
                 .sum();
-            lenenc(&mut suffix, total);
+            lenenc(buf, total);
             for (key, value) in h.attrs {
-                lenenc(&mut suffix, key.len() as u64);
-                suffix.extend_from_slice(key);
-                lenenc(&mut suffix, value.len() as u64);
-                suffix.extend_from_slice(value);
+                lenenc(buf, key.len() as u64);
+                buf.extend_from_slice(key);
+                lenenc(buf, value.len() as u64);
+                buf.extend_from_slice(value);
             }
         }
         mysql_packet(
             h.seq,
             &SealedValue::compose(&[
-                Part::Public(&prefix),
+                Part::Public(&buf[..split]),
                 Part::Value(&scramble),
-                Part::Public(&suffix),
+                Part::Public(&buf[split..]),
             ]),
         )
     }

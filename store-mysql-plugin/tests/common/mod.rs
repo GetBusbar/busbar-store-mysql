@@ -22,7 +22,7 @@ pub fn node() -> u64 {
 }
 
 /// The newest mtime across every workspace crate's `src/` — "how fresh must a cdylib be to be the one this source tree describes".
-pub fn newest_source_mtime() -> std::time::SystemTime {
+fn newest_source_mtime() -> std::time::SystemTime {
     let ws_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("the plugin crate always sits under the workspace root");
@@ -30,7 +30,7 @@ pub fn newest_source_mtime() -> std::time::SystemTime {
 }
 
 /// [`newest_source_mtime`] for the workspace rooted at `ws_root`.
-pub fn newest_source_mtime_under(ws_root: &std::path::Path) -> std::time::SystemTime {
+fn newest_source_mtime_under(ws_root: &std::path::Path) -> std::time::SystemTime {
     fn is_cfg_test_file(p: &std::path::Path) -> bool {
         let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
         stem == "tests" || stem.starts_with("tests_") || stem.ends_with("_tests")
@@ -109,7 +109,7 @@ pub fn plugin_path() -> PathBuf {
 }
 
 /// The exact assembled host checkout; `.busbar-ref` selects its independently pinned SDK.
-pub fn busbar_root() -> PathBuf {
+fn busbar_root() -> PathBuf {
     let root = std::env::var_os("BUSBAR_CHECKOUT")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../busbar"));

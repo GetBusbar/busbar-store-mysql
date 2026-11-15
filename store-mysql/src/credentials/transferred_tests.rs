@@ -95,7 +95,9 @@ fn mysql_handshake_response_lays_out_every_field() {
         nonce: &nonce,
         attrs: &[(b"_client_name", b"busbar")],
     };
-    let seal = c.mysql_handshake_response(&h).expect("response");
+    let seal = c
+        .mysql_handshake_response(&h, &mut Vec::new())
+        .expect("response");
     let w = seal.wire();
     let len = u32::from_le_bytes([w[0], w[1], w[2], 0]) as usize;
     assert_eq!(len, w.len() - 4);
@@ -308,7 +310,9 @@ fn mysql_messages_match_the_driver_byte_for_byte() {
         nonce: &nonce,
         attrs: &[(b"_client_name", b"busbar")],
     };
-    let seal = c.mysql_handshake_response(&h).expect("response");
+    let seal = c
+        .mysql_handshake_response(&h, &mut Vec::new())
+        .expect("response");
     assert_eq!(
         hex::encode(&seal.wire()[4..]),
         "08823800000000012d0000000000000000000000000000000000000000000000616c6963650014568193bda62da86a7bd3e297f5d17dc3063744db6462006d7973716c5f6e61746976655f70617373776f726400140c5f636c69656e745f6e616d6506627573626172"
@@ -346,7 +350,7 @@ fn mysql_clear_and_old_are_refused_unless_the_operator_allows_them() {
     let strict = from_url("mysql://u:pw@db/app");
     for auth in [MysqlAuth::Clear, MysqlAuth::Old] {
         let e = strict
-            .mysql_handshake_response(&h(auth))
+            .mysql_handshake_response(&h(auth), &mut Vec::new())
             .err()
             .expect("refused");
         let remedy = match auth {
@@ -357,7 +361,9 @@ fn mysql_clear_and_old_are_refused_unless_the_operator_allows_them() {
         assert!(strict.mysql_auth_switch_response(3, auth, &nonce).is_err());
     }
     for auth in [MysqlAuth::Native, MysqlAuth::CachingSha2] {
-        assert!(strict.mysql_handshake_response(&h(auth)).is_ok());
+        assert!(strict
+            .mysql_handshake_response(&h(auth), &mut Vec::new())
+            .is_ok());
         assert!(strict.mysql_auth_switch_response(3, auth, &nonce).is_ok());
     }
     let clear = from_url("mysql://u:pw@db/app?enable_cleartext_plugin=true");
@@ -368,8 +374,12 @@ fn mysql_clear_and_old_are_refused_unless_the_operator_allows_them() {
         .mysql_auth_switch_response(3, MysqlAuth::Old, &nonce)
         .is_err());
     let old = from_url("mysql://u:pw@db/app?secure_auth=false");
-    assert!(old.mysql_handshake_response(&h(MysqlAuth::Old)).is_ok());
-    assert!(old.mysql_handshake_response(&h(MysqlAuth::Clear)).is_err());
+    assert!(old
+        .mysql_handshake_response(&h(MysqlAuth::Old), &mut Vec::new())
+        .is_ok());
+    assert!(old
+        .mysql_handshake_response(&h(MysqlAuth::Clear), &mut Vec::new())
+        .is_err());
 
     let socket = from_url("mysql://u:pw@localhost/app?socket=/tmp/m.sock");
     assert!(socket
@@ -429,19 +439,19 @@ fn clear_password_one_byte_length_is_checked_before_framing() {
         attrs: &[],
     };
     let at_limit = allowing(&"p".repeat(254))
-        .mysql_handshake_response(&h)
+        .mysql_handshake_response(&h, &mut Vec::new())
         .unwrap()
         .wire();
     assert_eq!(at_limit[38], 255);
     assert!(allowing(&"p".repeat(255))
-        .mysql_handshake_response(&h)
+        .mysql_handshake_response(&h, &mut Vec::new())
         .is_err());
     let lenenc = MysqlHandshake {
         capabilities: h.capabilities | 0x0020_0000,
         ..h
     };
     let large = allowing(&"p".repeat(255))
-        .mysql_handshake_response(&lenenc)
+        .mysql_handshake_response(&lenenc, &mut Vec::new())
         .unwrap()
         .wire();
     assert_eq!(&large[38..41], &[0xfc, 0, 1]);

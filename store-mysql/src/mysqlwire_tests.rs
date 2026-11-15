@@ -8,90 +8,16 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
-thread_local! {
-    static SEALED_TCP: std::cell::RefCell<Option<TcpStream>> = const { std::cell::RefCell::new(None) };
-}
-
-#[allow(unsafe_code)]
 pub(super) fn write_sealed_tcp(
     stream: &TcpStream,
     seal: busbar_contract::abi::sdk::cred::Seal,
 ) -> Result<(), String> {
-    use busbar_contract::abi::host::conn::connector::IoIn;
-    use busbar_contract::abi::host::conn::connector::{self, ConnectorSlots};
-    use busbar_contract::abi::host::service::ServiceOut;
-    use busbar_contract::abi::mechanism::call::Outcome;
-    use busbar_contract::abi::mechanism::call::{AbiStr, RawOutcome};
-    use busbar_contract::abi::mechanism::ticket::Ticket;
-    use busbar_contract::abi::mechanism::ticket::{HostCtx, HostTables};
-    use busbar_contract::abi::sdk::conn::Host;
     use busbar_contract::abi::sdk::cred::SealedWrite;
-    unsafe extern "C" fn write_tcp(
-        _: HostCtx,
-        input: *const std::ffi::c_void,
-        out: *mut ServiceOut,
-    ) -> RawOutcome {
-        // SAFETY: SealedWrite lends this WRITE frame and its buffer for this call.
-        let i = unsafe { &*input.cast::<IoIn>() };
-        let bytes = unsafe { std::slice::from_raw_parts(i.buf, i.len) };
-        let result = SEALED_TCP.with(|cell| {
-            std::io::Write::write(cell.borrow_mut().as_mut().expect("test TCP stream"), bytes)
-        });
-        let outcome = match result {
-            Ok(n) => {
-                unsafe {
-                    (*out).len = n as u64;
-                }
-                Outcome::Ready
-            }
-            Err(_) => {
-                unsafe {
-                    (*out).error = AbiStr::of("test TCP write failed");
-                }
-                Outcome::Failed
-            }
-        };
-        unsafe {
-            (*out).outcome = RawOutcome::of(outcome);
-        }
-        RawOutcome::of(outcome)
-    }
-    struct Clear;
-    impl Drop for Clear {
-        fn drop(&mut self) {
-            SEALED_TCP.with(|cell| {
-                cell.borrow_mut().take();
-            });
-        }
-    }
-    SEALED_TCP
-        .with(|cell| {
-            *cell.borrow_mut() = Some(stream.try_clone()?);
-            Ok::<_, std::io::Error>(())
-        })
-        .map_err(|e| e.to_string())?;
-    let _clear = Clear;
-    let slots = ConnectorSlots {
-        size: std::mem::size_of::<ConnectorSlots>() as u32,
-        slots: connector::SERVICES,
-        write: Some(write_tcp),
-        ..unsafe { std::mem::zeroed() }
-    };
-    let tables = HostTables {
-        size: std::mem::size_of::<HostTables>() as u32,
-        conns: &slots,
-        ctx: HostCtx::NONE,
-        ..unsafe { std::mem::zeroed() }
-    };
-    // SAFETY: tables and connector slots remain live through the sole sealed write below.
-    let host =
-        unsafe { Host::<busbar_contract::plugin::markers::StoreKind>::test_from_raw(&tables) };
-    let mut connector = host.connector(Ticket {
-        slot: 1,
-        generation: 1,
-    });
+    use busbar_contract::abi::sdk::test_support::chip::drive_sealed;
+    // The SDK's dev-only stand-in for the host wire: the sealed bytes go straight to the stream.
     let mut write = SealedWrite::message(seal);
-    match write.poll(&mut connector, 1) {
+    let mut stream = stream;
+    match drive_sealed(&mut write, |bytes| Poll::Ready(stream.write(bytes))) {
         Poll::Ready(result) => result.map_err(|e| e.to_string()),
         Poll::Pending => Err("blocking test TCP write unexpectedly pended".into()),
     }
@@ -627,7 +553,10 @@ fn surplus_result_sets_are_bounded_on_the_wire() {
 fn guarded_rows_parse_text_and_binary_and_reject_partial_secret_rows() {
     use mysql_common::constants::ColumnType;
     use mysql_common::packets::Column;
-    let columns: Arc<[Column]> = vec![Column::new(ColumnType::MYSQL_TYPE_VAR_STRING); 2].into();
+    let columns: Arc<[Column]> = Arc::new([
+        Column::new(ColumnType::MYSQL_TYPE_VAR_STRING),
+        Column::new(ColumnType::MYSQL_TYPE_VAR_STRING),
+    ]);
     for (binary, packet) in [
         (false, b"\x03one\x03two".as_slice()),
         (true, b"\0\0\x03one\x03two".as_slice()),
@@ -934,7 +863,7 @@ fn fast_bytes_rows_agree_with_the_generic_parse_and_conversion() {
     let blob = Column::new(ColumnType::MYSQL_TYPE_LONG_BLOB);
     let string = Column::new(ColumnType::MYSQL_TYPE_VAR_STRING);
     let long = Column::new(ColumnType::MYSQL_TYPE_LONGLONG);
-    let two: Arc<[Column]> = vec![blob.clone(), string.clone()].into();
+    let two: Arc<[Column]> = Arc::new([blob.clone(), string.clone()]);
     let generic = |payload: &[u8], columns: &Arc<[Column]>| {
         super::parse_row(payload, columns.clone(), true)
             .ok()
@@ -960,11 +889,11 @@ fn fast_bytes_rows_agree_with_the_generic_parse_and_conversion() {
             assert_eq!(Some(row), generic(&payload, &two), "{payload:?}");
         }
     }
-    let typed: Arc<[Column]> = vec![blob.clone(), long].into();
+    let typed: Arc<[Column]> = Arc::new([blob.clone(), long]);
     assert!(
         super::fast_row::<(Vec<u8>, Vec<u8>)>(b"\0\0\x01a\x01\0\0\0\0\0\0\0", &typed).is_none()
     );
-    let one: Arc<[Column]> = vec![blob].into();
+    let one: Arc<[Column]> = Arc::new([blob]);
     assert!(super::fast_row::<(Vec<u8>, Vec<u8>)>(b"\0\0\x01a", &one).is_none());
     assert_eq!(
         super::fast_row::<Vec<u8>>(b"\0\0\x01a", &one),

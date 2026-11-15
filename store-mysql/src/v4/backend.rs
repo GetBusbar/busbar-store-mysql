@@ -18,7 +18,7 @@ pub(super) const INIT: &[&str] = crate::mysqlwire::NATIVE_INIT;
 
 /// A refusal in the Backend trait's words (it reports one as an owned String).
 fn refused(text: &'static str) -> String {
-    String::from(text)
+    crate::cold::owned_text(text)
 }
 
 #[derive(serde::Deserialize)]

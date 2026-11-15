@@ -6,7 +6,6 @@ use crate::mysqlwire::{args, Conn, Params};
 use busbar_contract::abi::sdk::store::v4::backend::{CommitSlot, Committed};
 use busbar_contract::abi::sdk::store::v4::slot::{SlotRow, Verdict};
 use busbar_contract::persistence::{control, *};
-use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -58,10 +57,7 @@ const BATCH_LENGTHS_SQL: [[&str; 2]; 2] = batch_sql!("address_hash,OCTET_LENGTH(
 const BATCH_KEYS_SQL: [[&str; 2]; 2] = batch_sql!("address_hash,raw_key");
 
 fn hash_parts(namespace: [u8; 16], key: &[u8]) -> [u8; 32] {
-    let mut digest = Sha256::new();
-    digest.update(namespace);
-    digest.update(key);
-    digest.finalize().into()
+    busbar_contract::crypto::sha256_parts(&[&namespace, key])
 }
 fn hash(address: &Address) -> [u8; 32] {
     hash_parts(address.namespace, &address.key)
@@ -94,13 +90,7 @@ fn locked(
         "LOCK IN SHARE MODE" => Cow::Borrowed(share),
         "FOR UPDATE" => Cow::Borrowed(update),
         // No caller in this store asks for another lock; the text is still spelled the same.
-        other => {
-            let mut text = String::with_capacity(prefix.len() + 1 + other.len());
-            text.push_str(prefix);
-            text.push(' ');
-            text.push_str(other);
-            Cow::Owned(text)
-        }
+        other => Cow::Owned(crate::cold::lock_clause(prefix, other)),
     }
 }
 macro_rules! locked {
@@ -517,7 +507,8 @@ pub(super) async fn finish_upgrade(
         .await
         .map_err(|_| Failure::Unavailable)?;
     let checked = async {
-        let digest = |value: &OwnSecret| -> [u8; 32] { Sha256::digest(bytes(value)).into() };
+        let digest =
+            |value: &OwnSecret| -> [u8; 32] { busbar_contract::crypto::sha256(bytes(value)) };
         let checkpoint = get(&mut tx, &decision.checkpoint_address, "LOCK IN SHARE MODE")
             .await?
             .ok_or(Failure::Refused)?;
@@ -688,7 +679,8 @@ async fn apply(
     // all authority validation remain after the slot row.
     let bootstrap = control::initialization(request, info.dataset);
     let root_exclusive = bootstrap || changes_control(candidate, control::DATASET_KEY);
-    let mut writer_locks = BTreeMap::from([(id.writer, bootstrap)]);
+    let mut writer_locks = BTreeMap::new();
+    writer_locks.insert(id.writer, bootstrap);
     let mut closed = BTreeSet::new();
     for mutation in &candidate.mutations {
         if let Mutation::Put { address, value } = mutation {

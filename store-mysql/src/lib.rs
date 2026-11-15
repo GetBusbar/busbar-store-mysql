@@ -13,9 +13,12 @@ pub(crate) const KEPT_CONNECTIONS: usize = 8;
 /// MySQL duplicate-key error, interpreted by the physical transport.
 pub(crate) const ER_DUP_ENTRY: u16 = 1062;
 
+/// Out-of-line refusal text and rare owned copies for the request-path modules (LR-167).
+mod cold;
 mod credentials;
 pub(crate) mod legacy;
 mod query_hash;
+mod secret_buf;
 // busbar:request-path
 #[cfg_attr(
     not(test),
