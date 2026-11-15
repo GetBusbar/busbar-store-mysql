@@ -5,7 +5,7 @@
 //! mints a key and credential, then checks the HTTP result and physical records
 //! and slot rows independently through MySQL.
 
-mod common;
+pub mod common;
 
 use base64::Engine as _;
 use common::{build_real_binaries, plugin_path, E2E_RELEASE_PRIVKEY, E2E_RELEASE_PUBKEY};

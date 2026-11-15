@@ -4,7 +4,7 @@
 //!
 //! The growth case makes `EXACT_COMMITS` (10 000) slotted commits over `PEAK` slots and asserts
 //! the writer holds at most `PEAK` slot rows: one row per commit would show as thousands more.
-mod common;
+pub mod common;
 use busbar_contract::abi::sdk::store::v4::conformance::{self, Subject};
 use busbar_contract::persistence::PersistenceBackend;
 use mysql::prelude::Queryable;

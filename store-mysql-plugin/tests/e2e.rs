@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! Invalid native settings fail at the actual loaded image before any connection.
-mod common;
+pub mod common;
 use busbar_plugin_loader::store_v4::{Limits, LoadedPersistence};
 
 #[test]

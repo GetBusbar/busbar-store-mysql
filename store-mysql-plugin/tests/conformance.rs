@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! Actual linked and loadable native primitive images, including replay after unload.
-mod common;
+pub mod common;
 use busbar_contract::abi::sdk::store::v4::conformance::slot;
 use busbar_contract::{
     persistence::{self as p, control, PersistenceBackend},

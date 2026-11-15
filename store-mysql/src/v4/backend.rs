@@ -200,6 +200,12 @@ impl Backend for MysqlV4 {
     }
 }
 
+/// The plaintext rule (BUSBAR-3146): this store has no TLS, so its login would cross in clear; it
+/// reaches only a loopback server or a unix socket.
+pub(crate) const CREDENTIALS_OVER_PLAINTEXT: &str = "BUSBAR-3146: the mysql store has no TLS, so \
+     its login would be sent in clear; busbar never sends credentials in clear to a host that is \
+     not loopback. Point the URL at a loopback server or a unix socket (`?socket=`)";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -243,9 +249,3 @@ mod tests {
         }
     }
 }
-
-/// The plaintext rule (BUSBAR-3146): this store has no TLS, so its login would cross in clear; it
-/// reaches only a loopback server or a unix socket.
-pub(crate) const CREDENTIALS_OVER_PLAINTEXT: &str = "BUSBAR-3146: the mysql store has no TLS, so \
-     its login would be sent in clear; busbar never sends credentials in clear to a host that is \
-     not loopback. Point the URL at a loopback server or a unix socket (`?socket=`)";

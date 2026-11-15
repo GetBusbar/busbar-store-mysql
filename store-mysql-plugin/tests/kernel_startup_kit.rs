@@ -4,7 +4,7 @@
 //! The kernel's store kit (STORE-STARTUP-KIT, decision 190 item 2) over the actual MySQL store:
 //! Startup conformance from the pinned core, run against this store through its linked door on
 //! a live server.
-mod common;
+pub mod common;
 use busbar_contract::persistence::PersistenceBackend;
 use busbar_kernel::persistence::store_kit::{self, Fixture};
 use busbar_plugin_loader::store_v4::LoadedPersistence;

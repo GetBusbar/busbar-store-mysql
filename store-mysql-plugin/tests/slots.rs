@@ -4,7 +4,7 @@
 //! The slot-row commit rule (STORE-TRANSACTIONS §2.5, §8) through the real linked door and
 //! loader, over a disposable MySQL database per case: the shared SDK conformance cases,
 //! the receipt-era refusal (8.12) and the hit-path statement shape (8.13).
-mod common;
+pub mod common;
 use busbar_contract::abi::sdk::store::v4::backend::CommitSlot;
 use busbar_contract::abi::sdk::store::v4::conformance as cases;
 use busbar_contract::persistence::{self as p, PersistenceBackend};
