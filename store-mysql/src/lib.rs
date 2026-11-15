@@ -17,6 +17,8 @@ pub(crate) const ER_DUP_ENTRY: u16 = 1062;
 mod cold;
 mod credentials;
 pub(crate) mod legacy;
+/// This store's own upgrade from 1.5.5 (MIGRATE-ON-BOOT §5): the settings bag rule and the data step.
+pub(crate) mod migrate;
 mod query_hash;
 // busbar:request-path
 #[cfg_attr(
