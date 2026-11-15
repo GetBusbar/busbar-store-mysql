@@ -56,10 +56,13 @@ pub(crate) fn share_columns(columns: &[Column]) -> Arc<[Column]> {
     Arc::from(columns)
 }
 
+/// A query's positional text and, for a named query, its parameter names in order.
+pub(crate) type ParsedText = (Vec<u8>, Option<Vec<Vec<u8>>>);
+
 /// A query text's parse, owned by the statement cache entry it fills (a parse-cache miss): the
 /// positional text, and the named-parameter order of a named query.
 #[cold]
-pub(crate) fn parse_query(query: &[u8]) -> Option<(Vec<u8>, Option<Vec<Vec<u8>>>)> {
+pub(crate) fn parse_query(query: &[u8]) -> Option<ParsedText> {
     let p = mysql_common::named_params::ParsedNamedParams::parse(query).ok()?;
     let named = if p.params().is_empty() {
         None
