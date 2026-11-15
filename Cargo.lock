@@ -1818,7 +1818,7 @@ dependencies = [
 [[package]]
 name = "mysql_common"
 version = "0.35.5"
-source = "git+https://github.com/MattJackson/rust_mysql_common?rev=5dcaa3a63d10445009ba11c9b2a1676c1e0df9b7#5dcaa3a63d10445009ba11c9b2a1676c1e0df9b7"
+source = "git+https://github.com/MattJackson/rust_mysql_common?rev=f8e1d4f6dbb61ed46e0cae1f1c451f9ffadded39#f8e1d4f6dbb61ed46e0cae1f1c451f9ffadded39"
 dependencies = [
  "base64 0.22.1",
  "bitflags",

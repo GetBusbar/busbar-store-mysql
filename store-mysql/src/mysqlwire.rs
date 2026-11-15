@@ -13,7 +13,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use busbar_contract::abi::sdk::wipe::wipe_bytes;
-use busbar_contract::secure::SecureString;
+use busbar_contract::secure::{SecureString, SecureVec};
 use bytes::BytesMut;
 use mysql_common::constants::{
     CapabilityFlags, ColumnType, Command, StatusFlags, DEFAULT_MAX_ALLOWED_PACKET, MAX_PAYLOAD_LEN,
@@ -21,11 +21,11 @@ use mysql_common::constants::{
 use mysql_common::io::{ParseBuf, ReadMysqlExt};
 use mysql_common::packets::NullBitmap;
 use mysql_common::packets::{
-    AuthPlugin, AuthSwitchRequest, Column, ComStmtClose, ComStmtExecuteRequestBuilder,
-    ComStmtSendLongData, CommonOkPacket, ErrPacket, HandshakePacket, OkPacketDeserializer,
-    OkPacketKind, OldAuthSwitchRequest, OldEofPacket, ResultSetTerminator, StmtPacket,
+    AuthPlugin, AuthSwitchRequest, Column, ComStmtExecuteRequestBuilder, CommonOkPacket, ErrPacket,
+    HandshakePacket, OkPacketDeserializer, OkPacketKind, OldAuthSwitchRequest, OldEofPacket,
+    ResultSetTerminator, StmtPacket,
 };
-use mysql_common::proto::codec::{Compression, PacketCodec};
+use mysql_common::proto::codec::{CodecSink, CodecSource, Compression, PacketCodec};
 use mysql_common::proto::MySerialize;
 use mysql_common::row::convert::{from_row_opt, FromRow};
 use mysql_common::value::{BinValue, ServerSide, TextValue, ValueDeserializer};
@@ -36,7 +36,6 @@ pub use mysql_common::value::Value;
 
 use crate::credentials::{CredUrl, MysqlAuth, MysqlHandshake, PasswordAt};
 use crate::query_hash::QueryMap;
-use crate::secret_buf::{reserve_wiping, wipe_reused, SecretBuf, SecretBytes};
 use busbar_contract::abi::sdk::cred::Seal;
 use busbar_contract::abi::sdk::store::wire::Wire;
 
@@ -175,19 +174,19 @@ fn lenenc_len(n: u64) -> usize {
     }
 }
 
-fn put_lenenc(buf: &mut Vec<u8>, n: u64) {
+fn put_lenenc(buf: &mut SecureVec, n: u64) {
     match n {
-        0..=250 => buf.push(n as u8),
+        0..=250 => buf.extend_from_slice(&[n as u8]),
         251..=0xffff => {
-            buf.push(0xfc);
+            buf.extend_from_slice(&[0xfc]);
             buf.extend_from_slice(&(n as u16).to_le_bytes());
         }
         0x1_0000..=0xff_ffff => {
-            buf.push(0xfd);
+            buf.extend_from_slice(&[0xfd]);
             buf.extend_from_slice(&(n as u32).to_le_bytes()[..3]);
         }
         _ => {
-            buf.push(0xfe);
+            buf.extend_from_slice(&[0xfe]);
             buf.extend_from_slice(&n.to_le_bytes());
         }
     }
@@ -195,17 +194,19 @@ fn put_lenenc(buf: &mut Vec<u8>, n: u64) {
 
 /// The `COM_STMT_EXECUTE` payload `ComStmtExecuteRequestBuilder` serializes for statement `id`
 /// with every parameter `Value::Bytes` (no long data), the values taken from `args` by name.
-fn put_execute(buf: &mut Vec<u8>, id: u32, names: &[Vec<u8>], args: Args<'_>) {
-    buf.push(Command::COM_STMT_EXECUTE as u8);
+fn put_execute(buf: &mut SecureVec, id: u32, names: &[Vec<u8>], args: Args<'_>) {
+    buf.extend_from_slice(&[Command::COM_STMT_EXECUTE as u8]);
     buf.extend_from_slice(&id.to_le_bytes());
-    buf.push(0); // CURSOR_TYPE_NO_CURSOR
+    buf.extend_from_slice(&[0]); // CURSOR_TYPE_NO_CURSOR
     buf.extend_from_slice(&1u32.to_le_bytes()); // iteration count
     if names.is_empty() {
         return;
     }
     // A bytes value is never NULL: the bitmap is all zero.
-    buf.resize(buf.len() + names.len().div_ceil(8), 0);
-    buf.push(1); // NEW_PARAMS_BOUND
+    for _ in 0..names.len().div_ceil(8) {
+        buf.extend_from_slice(&[0]);
+    }
+    buf.extend_from_slice(&[1]); // NEW_PARAMS_BOUND
     for _ in names {
         buf.extend_from_slice(&[ColumnType::MYSQL_TYPE_VAR_STRING as u8, 0]);
     }
@@ -216,12 +217,70 @@ fn put_execute(buf: &mut Vec<u8>, id: u32, names: &[Vec<u8>], args: Args<'_>) {
     }
 }
 
+/// The size of the `COM_STMT_EXECUTE` payload `ComStmtExecuteRequestBuilder` built for
+/// `values` serializes to (long-data values are sent apart and leave no bytes in it).
+fn execute_len(values: &[Value], as_long_data: bool) -> usize {
+    let mut len = 10;
+    if !values.is_empty() {
+        len += values.len().div_ceil(8) + 1 + 2 * values.len();
+    }
+    for value in values {
+        if !(as_long_data && matches!(value, Value::Bytes(_))) {
+            len += value.bin_len() as usize;
+        }
+    }
+    len
+}
+
+/// A connection's packet buffer (codec input, encoded output, a packet payload): a
+/// [`SecureVec`], so growth moves the live bytes into a fresh block and wipes the old one, a
+/// consumed prefix is wiped as it is released, and drop wipes what is left.
+#[derive(Default)]
+struct WireBuf(SecureVec);
+
+impl std::ops::Deref for WireBuf {
+    type Target = SecureVec;
+    fn deref(&self) -> &SecureVec {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for WireBuf {
+    fn deref_mut(&mut self) -> &mut SecureVec {
+        &mut self.0
+    }
+}
+
+impl CodecSource for WireBuf {
+    fn unread(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+
+    fn release(&mut self, count: usize) {
+        self.0.consume(count);
+    }
+}
+
+impl CodecSink for WireBuf {
+    fn written(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+
+    fn written_mut(&mut self) -> &mut [u8] {
+        &mut self.0
+    }
+
+    fn append_bytes(&mut self, bytes: &[u8]) {
+        self.0.extend_from_slice(bytes);
+    }
+}
+
 /// Wipe a kept buffer's bytes and keep its allocation, unless it outgrew [`KEEP_BUFFER`].
-fn wipe_kept(buf: &mut SecretBuf) {
+fn wipe_kept(buf: &mut WireBuf) {
     if buf.capacity() > KEEP_BUFFER {
-        *buf = SecretBuf::default();
+        *buf = WireBuf::default();
     } else {
-        wipe_bytes(&mut buf.0);
+        buf.clear();
     }
 }
 
@@ -929,12 +988,11 @@ impl Io {
     }
 
     /// Read more bytes onto `into`: how many (`0` = the server closed the connection).
-    async fn fill(&mut self, into: &mut BytesMut) -> Result<usize, String> {
+    async fn fill(&mut self, into: &mut WireBuf) -> Result<usize, String> {
         match self {
             Io::Wire(w) => {
                 let n = w.fill().await.map_err(|e| failure_text(&e))?;
                 w.input(|i| {
-                    reserve_wiping(into, i.len());
                     into.extend_from_slice(i);
                     i.clear();
                 });
@@ -942,15 +1000,13 @@ impl Io {
             }
             #[cfg(test)]
             Io::Tcp(s) => {
-                // Read straight into the wiping input buffer: room first (through the wiping
-                // reserve), then the unread tail cut off again.
-                let start = into.len();
-                reserve_wiping(into, 16 * 1024);
-                into.resize(start + 16 * 1024, 0);
-                let read = std::io::Read::read(s, &mut into[start..]);
-                let n = *read.as_ref().unwrap_or(&0);
-                into.truncate(start + n);
-                read.map_err(|e| e.to_string())
+                // Read straight into the wiping input buffer: the lent room past the held bytes,
+                // the unread tail wiped again.
+                into.read_into(16 * 1024, busbar_contract::secure::Tail::Wipe, |room| {
+                    std::io::Read::read(s, room)
+                })
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())
             }
         }
     }
@@ -980,7 +1036,7 @@ struct ParsedQuery {
 struct State {
     opts: Arc<Opts>,
     codec: PacketCodec,
-    inbuf: SecretBytes,
+    inbuf: WireBuf,
     caps: CapabilityFlags,
     status: StatusFlags,
     server_version: Option<(u16, u16, u16)>,
@@ -993,11 +1049,11 @@ struct State {
     /// Each query text's parse into (positional text, named-parameter order), so a repeated query is not re-parsed per execute.
     parsed: QueryMap<String, Arc<ParsedQuery>>,
     /// The encoded outbound packets of one write, wiped and kept for the next (never above [`KEEP_BUFFER`]).
-    out: SecretBytes,
+    out: WireBuf,
     /// One outbound command payload, wiped and kept for the next.
-    payload: SecretBuf,
+    payload: WireBuf,
     /// A read packet's buffer handed back by [`Conn::recycle`], wiped, for the next read.
-    spare: SecretBuf,
+    spare: WireBuf,
     /// Column definitions this connection already parsed, by their exact packet bytes: the
     /// server repeats the same definitions for every execute of a statement, and the parse of
     /// identical bytes is identical, so a repeat reuses the parse (and its shared metadata).
@@ -1127,7 +1183,7 @@ impl State {
         State {
             opts,
             codec: PacketCodec::default(),
-            inbuf: SecretBytes(BytesMut::new()),
+            inbuf: WireBuf::default(),
             caps: CapabilityFlags::empty(),
             status: StatusFlags::empty(),
             server_version: None,
@@ -1137,9 +1193,9 @@ impl State {
             auth_plugin: AuthPlugin::MysqlNativePassword,
             stmts: QueryMap::default(),
             parsed: QueryMap::default(),
-            out: SecretBytes(BytesMut::new()),
-            payload: SecretBuf::default(),
-            spare: SecretBuf::default(),
+            out: WireBuf::default(),
+            payload: WireBuf::default(),
+            spare: WireBuf::default(),
             columns: QueryMap::default(),
             column_order: VecDeque::new(),
             sets: QueryMap::default(),
@@ -1310,11 +1366,11 @@ impl Conn {
                 return Err(Error::Io("connection is broken".into()));
             }
             self.stage_payload(1)
-                .push(Command::COM_RESET_CONNECTION as u8);
+                .extend_from_slice(&[Command::COM_RESET_CONNECTION as u8]);
             self.encode_staged()?;
             let query = BATCH_NATIVE_INIT.as_bytes();
             let buf = self.stage_payload(1 + query.len());
-            buf.push(Command::COM_QUERY as u8);
+            buf.extend_from_slice(&[Command::COM_QUERY as u8]);
             buf.extend_from_slice(query);
             self.encode_staged()?;
             self.flush_out().await?;
@@ -1387,7 +1443,7 @@ impl Conn {
         Ok(())
     }
 
-    async fn raw_read(&mut self, buf: &mut Vec<u8>) -> Result<()> {
+    async fn raw_read(&mut self, buf: &mut WireBuf) -> Result<()> {
         loop {
             match self.st.codec.decode(&mut self.st.inbuf, buf) {
                 Ok(true) => return Ok(()),
@@ -1411,7 +1467,7 @@ impl Conn {
         }
     }
 
-    async fn read_packet(&mut self) -> Result<SecretBuf> {
+    async fn read_packet(&mut self) -> Result<WireBuf> {
         for _ in 0..MAX_PROGRESS_PACKETS {
             // The kept buffer is empty and wiped ([`Conn::recycle`]); a fresh one otherwise.
             let mut buffer = std::mem::take(&mut self.st.spare);
@@ -1448,7 +1504,7 @@ impl Conn {
     }
 
     /// Hand a read packet's buffer back for the next read: wiped, and kept unless oversized.
-    fn recycle(&mut self, mut packet: SecretBuf) {
+    fn recycle(&mut self, mut packet: WireBuf) {
         wipe_kept(&mut packet);
         if packet.capacity() > self.st.spare.capacity() {
             self.st.spare = packet;
@@ -1457,9 +1513,8 @@ impl Conn {
 
     /// Encode `payload` as the next packet(s) onto the pending output.
     fn encode_packet(&mut self, payload: &[u8]) -> Result<()> {
-        // On every packet, not only the first: a second packet that grows the output must move it
-        // through the wiping reserve, never the codec's own reallocation.
-        reserve_wiping(&mut self.st.out, payload.len().saturating_add(4));
+        // The output is a `SecureVec`: every growth, on any packet, moves it into a fresh block
+        // and wipes the old one.
         if let Err(e) = self.st.codec.encode(&mut &payload[..], &mut self.st.out) {
             self.broken = true;
             self.wipe_out();
@@ -1469,12 +1524,7 @@ impl Conn {
     }
 
     fn wipe_out(&mut self) {
-        if self.st.out.capacity() > KEEP_BUFFER {
-            self.st.out = SecretBytes(BytesMut::new());
-        } else {
-            wipe_reused(self.st.out.as_mut());
-            self.st.out.clear();
-        }
+        wipe_kept(&mut self.st.out);
     }
 
     /// Write the pending output in one write, then wipe it.
@@ -1500,19 +1550,28 @@ impl Conn {
     }
 
     /// Stage a command payload of `len` bytes: the kept buffer, cleared and big enough.
-    fn stage_payload(&mut self, len: usize) -> &mut Vec<u8> {
+    fn stage_payload(&mut self, len: usize) -> &mut SecureVec {
         if self.st.payload.capacity() < len {
-            self.st.payload = SecretBuf(Vec::with_capacity(len));
+            // Room for the whole payload up front; without it the first growth still wipes.
+            if let Ok(room) = SecureVec::with_capacity(len) {
+                self.st.payload = WireBuf(room);
+            }
         }
-        &mut self.st.payload
+        &mut self.st.payload.0
     }
 
-    async fn write_command_raw<T: MySerialize>(&mut self, cmd: &T) -> Result<()> {
-        if self.broken {
-            return Err(Error::Io("connection is broken".into()));
-        }
-        cmd.serialize(self.stage_payload(0));
-        self.write_payload().await
+    /// Stage `body`, which serializes to exactly `len` bytes, in the kept payload buffer.
+    /// mysql_common serializes into a `Vec`, so the buffer's own block is lent as one, emptied
+    /// (wiped) and already big enough for all `len` bytes: it never grows, so no block is freed
+    /// holding payload bytes, and it goes straight back into the `SecureVec`.
+    fn stage_serialized<T: MySerialize>(&mut self, body: &T, len: usize) {
+        self.st.payload.clear();
+        let mut lent = std::mem::take(&mut self.st.payload.0).into_vec();
+        lent.reserve_exact(len);
+        let room = lent.capacity();
+        body.serialize(&mut lent);
+        debug_assert_eq!(lent.capacity(), room, "the payload outgrew its lent block");
+        self.st.payload = WireBuf(SecureVec::from(lent));
     }
 
     async fn write_command(&mut self, cmd: Command, data: &[u8]) -> Result<()> {
@@ -1520,13 +1579,38 @@ impl Conn {
             return Err(Error::Io("connection is broken".into()));
         }
         let buf = self.stage_payload(1 + data.len());
-        buf.push(cmd as u8);
+        buf.extend_from_slice(&[cmd as u8]);
         buf.extend_from_slice(data);
         self.encode_staged()?;
         if cmd != Command::COM_STMT_PREPARE {
             self.attach_prepare()?;
         }
         self.flush_out().await
+    }
+
+    /// `COM_STMT_CLOSE` for statement `id` (the bytes `ComStmtClose` serializes).
+    async fn write_stmt_close(&mut self, id: u32) -> Result<()> {
+        if self.broken {
+            return Err(Error::Io("connection is broken".into()));
+        }
+        let buf = self.stage_payload(5);
+        buf.extend_from_slice(&[Command::COM_STMT_CLOSE as u8]);
+        buf.extend_from_slice(&id.to_le_bytes());
+        self.write_payload().await
+    }
+
+    /// One `COM_STMT_SEND_LONG_DATA` chunk of parameter `param` (the bytes
+    /// `ComStmtSendLongData` serializes), staged straight in the kept payload buffer.
+    async fn write_long_data(&mut self, stmt_id: u32, param: u16, chunk: &[u8]) -> Result<()> {
+        if self.broken {
+            return Err(Error::Io("connection is broken".into()));
+        }
+        let buf = self.stage_payload(7 + chunk.len());
+        buf.extend_from_slice(&[Command::COM_STMT_SEND_LONG_DATA as u8]);
+        buf.extend_from_slice(&stmt_id.to_le_bytes());
+        buf.extend_from_slice(&param.to_le_bytes());
+        buf.extend_from_slice(chunk);
+        self.write_payload().await
     }
 
     /// A packet that fails to parse leaves the rest of its reply unread: the stream is desynced,
@@ -1972,7 +2056,7 @@ impl Conn {
         }
     }
 
-    async fn next_row_packet(&mut self) -> Result<Option<SecretBuf>> {
+    async fn next_row_packet(&mut self) -> Result<Option<WireBuf>> {
         if !self.st.has_results {
             return Ok(None);
         }
@@ -2154,7 +2238,7 @@ impl Conn {
         }
         let query = &parsed.positional;
         let buf = self.stage_payload(1 + query.len());
-        buf.push(Command::COM_STMT_PREPARE as u8);
+        buf.extend_from_slice(&[Command::COM_STMT_PREPARE as u8]);
         buf.extend_from_slice(query);
         self.encode_staged()?;
         self.preparing = Some(parsed);
@@ -2234,8 +2318,7 @@ impl Conn {
             // then the entry's buffer is new, grown here once.
             let mut key = match evicted {
                 Some((key, evicted)) => {
-                    self.write_command_raw(&ComStmtClose::new(evicted.id))
-                        .await?;
+                    self.write_stmt_close(evicted.id).await?;
                     key
                 }
                 None => Vec::new(),
@@ -2254,8 +2337,7 @@ impl Conn {
                 let mut chunks = bytes.chunks(MAX_PAYLOAD_LEN - 6);
                 let first = chunks.next().unwrap_or(&[][..]);
                 for chunk in std::iter::once(first).chain(chunks) {
-                    let cmd = ComStmtSendLongData::new(stmt_id, i as u16, Cow::Borrowed(chunk));
-                    self.write_command_raw(&cmd).await?;
+                    self.write_long_data(stmt_id, i as u16, chunk).await?;
                 }
             }
         }
@@ -2326,7 +2408,7 @@ impl Conn {
             self.send_long_data(stmt.id, values).await?;
         }
         // Staged in the kept payload buffer once the long data is out (it stages there too).
-        body.serialize(self.stage_payload(0));
+        self.stage_serialized(&body, execute_len(values, as_long_data));
         self.encode_staged()?;
         self.attach_prepare()?;
         self.flush_out().await
@@ -2580,10 +2662,11 @@ impl Conn {
         if self.broken {
             return Err(Error::Io("connection is broken".into()));
         }
-        self.stage_payload(1).push(Command::COM_PING as u8);
+        self.stage_payload(1)
+            .extend_from_slice(&[Command::COM_PING as u8]);
         self.encode_staged()?;
         let buf = self.stage_payload(1 + query.len());
-        buf.push(Command::COM_QUERY as u8);
+        buf.extend_from_slice(&[Command::COM_QUERY as u8]);
         buf.extend_from_slice(query.as_bytes());
         self.encode_staged()?;
         self.flush_out().await?;

@@ -821,7 +821,7 @@ fn borrowed_execute_payload_matches_the_driver_builder() {
             ("ns", &b"first"[..]),
             ("ns", &a[..]),
         ];
-        let mut ours = Vec::new();
+        let mut ours = busbar_contract::secure::SecureVec::new();
         super::put_execute(&mut ours, 0x0102_0304 + round as u32, &names, args);
         let values: Vec<Value> = [&a, &a, &a, &b]
             .iter()
@@ -832,7 +832,7 @@ fn borrowed_execute_payload_matches_the_driver_builder() {
         assert!(!long);
         let mut theirs = Vec::new();
         body.serialize(&mut theirs);
-        assert_eq!(ours, theirs, "size {size}");
+        assert_eq!(ours.as_slice(), theirs, "size {size}");
     }
     for n in [
         0u64,
@@ -844,12 +844,12 @@ fn borrowed_execute_payload_matches_the_driver_builder() {
         0x100_0000,
         u64::MAX,
     ] {
-        let mut ours = Vec::new();
+        let mut ours = busbar_contract::secure::SecureVec::new();
         super::put_lenenc(&mut ours, n);
         assert_eq!(ours.len(), super::lenenc_len(n));
         let mut theirs = Vec::new();
         mysql_common::io::WriteMysqlExt::write_lenenc_int(&mut theirs, n).unwrap();
-        assert_eq!(ours, theirs, "{n}");
+        assert_eq!(ours.as_slice(), theirs, "{n}");
     }
 }
 

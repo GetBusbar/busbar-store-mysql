@@ -79,9 +79,13 @@ const CLIENT_PLUGIN_AUTH: u32 = 0x0008_0000;
 const CLIENT_CONNECT_ATTRS: u32 = 0x0010_0000;
 const CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA: u32 = 0x0020_0000;
 
-/// MySQL's length-encoded integer, appended (mysql_common's writer; a Vec write cannot fail).
-fn lenenc(out: &mut Vec<u8>, n: u64) {
-    let _ = out.write_lenenc_int(n);
+/// MySQL's length-encoded integer, appended (mysql_common's writer, into a 9-byte array it
+/// always fits).
+fn lenenc(out: &mut SecureVec, n: u64) {
+    let mut bytes = [0_u8; 9];
+    let mut room = &mut bytes[..];
+    let _ = room.write_lenenc_int(n);
+    out.extend_from_slice(&bytes[..lenenc_len(n) as usize]);
 }
 
 fn mysql_packet(seq: u8, payload: &SealedValue) -> Result<Seal, Refused> {
@@ -150,7 +154,7 @@ impl CredUrl {
     pub(crate) fn mysql_handshake_response(
         &self,
         h: &MysqlHandshake<'_>,
-        buf: &mut Vec<u8>,
+        buf: &mut SecureVec,
     ) -> Result<Seal, Refused> {
         self.allows(h.auth)?;
         let mut caps = h.capabilities | CLIENT_PLUGIN_AUTH;
@@ -169,10 +173,10 @@ impl CredUrl {
         buf.clear();
         buf.extend_from_slice(&caps.to_le_bytes());
         buf.extend_from_slice(&h.max_packet.to_le_bytes());
-        buf.push(h.collation);
+        buf.extend_from_slice(&[h.collation]);
         buf.extend_from_slice(&[0; 23]);
         buf.extend_from_slice(h.user);
-        buf.push(0);
+        buf.extend_from_slice(&[0]);
         let lenenc_data = caps & CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA != 0;
         let secure = caps & CLIENT_SECURE_CONNECTION != 0;
         if lenenc_data {
@@ -180,18 +184,18 @@ impl CredUrl {
         } else if secure {
             let len = u8::try_from(scramble.len())
                 .map_err(|_| Refused("the auth response does not fit a one-byte length"))?;
-            buf.push(len);
+            buf.extend_from_slice(&[len]);
         }
         let split = buf.len();
         if !lenenc_data && !secure {
-            buf.push(0);
+            buf.extend_from_slice(&[0]);
         }
         if let Some(db) = h.database {
             buf.extend_from_slice(db);
-            buf.push(0);
+            buf.extend_from_slice(&[0]);
         }
         buf.extend_from_slice(h.auth.name());
-        buf.push(0);
+        buf.extend_from_slice(&[0]);
         if !h.attrs.is_empty() {
             let total: u64 = h
                 .attrs
@@ -268,6 +272,7 @@ impl CredUrl {
 #[cfg(test)]
 mod lenenc_tests {
     use super::{lenenc, lenenc_len};
+    use busbar_contract::secure::SecureVec;
 
     /// MySQL's length-encoded integer at every width boundary (DEPENDENCY-LADDER S32): the bytes
     /// written and the size the attribute total is computed with.
@@ -286,7 +291,7 @@ mod lenenc_tests {
                 &[0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
             ),
         ] {
-            let mut out = vec![0xaa];
+            let mut out = SecureVec::from(vec![0xaa]);
             lenenc(&mut out, n);
             assert_eq!(&out[1..], want, "{n:#x}");
             assert_eq!(lenenc_len(n), want.len() as u64, "{n:#x}");

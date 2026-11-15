@@ -18,7 +18,6 @@ mod cold;
 mod credentials;
 pub(crate) mod legacy;
 mod query_hash;
-mod secret_buf;
 // busbar:request-path
 #[cfg_attr(
     not(test),
