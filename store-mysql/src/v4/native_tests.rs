@@ -686,14 +686,22 @@ fn native_door_primitives_replay_and_serialization_boundaries() {
 }
 
 /// A new, empty sibling database of the dedicated one, so a case that needs its own Initialize
-/// never shares a dataset with another case.
+/// never shares a dataset with another case. The fixture creates it as root and grants it to the
+/// store's scoped user (which may not create databases), as the plugin tests' scratch database does.
 fn sibling(url: &str, tag: &str) -> String {
     let name = format!("busbar_v4_{tag}_{}", std::process::id());
-    let mut admin = raw(url);
+    let user = raw_options(url)
+        .get_user()
+        .unwrap_or("busbar")
+        .replace('\'', "''");
+    let mut admin = observer(url);
     admin
         .query_drop(format!("DROP DATABASE IF EXISTS {name}"))
         .unwrap();
     admin.query_drop(format!("CREATE DATABASE {name}")).unwrap();
+    admin
+        .query_drop(format!("GRANT ALL PRIVILEGES ON {name}.* TO '{user}'@'%'"))
+        .unwrap();
     let (base, query) = url
         .split_once('?')
         .map_or((url, None), |(b, q)| (b, Some(q)));

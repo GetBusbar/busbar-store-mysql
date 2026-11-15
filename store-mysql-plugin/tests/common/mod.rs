@@ -7,7 +7,6 @@
 pub mod mysql_io;
 
 use std::path::PathBuf;
-use std::process::Command;
 
 /// A unique fixture identity for instances and disposable databases.
 pub fn node() -> u64 {
@@ -108,93 +107,20 @@ pub fn plugin_path() -> PathBuf {
     fresh
 }
 
-/// The exact assembled host checkout; `.busbar-ref` selects its independently pinned SDK.
-fn busbar_root() -> PathBuf {
-    let root = std::env::var_os("BUSBAR_CHECKOUT")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../busbar"));
-    let root = root.canonicalize().unwrap_or_else(|e| {
-        panic!(
-            "no busbar checkout at {} ({e}): set BUSBAR_CHECKOUT to a GetBusbar/busbar checkout at \
-             the .busbar-ref pin, or check it out beside this repo",
-            root.display()
-        )
-    });
-    let pin = include_str!("../../../.busbar-ref")
-        .split_whitespace()
-        .next()
-        .expect(".busbar-ref field 1 is the pinned busbar sha")
-        .to_string();
-    let host_revision = std::env::var("BUSBAR_ADMISSION_CORE_REVISION")
-        .expect("BUSBAR_ADMISSION_CORE_REVISION must select the exact assembled host");
-    assert!(
-        host_revision.len() == 40 && host_revision.bytes().all(|b| b.is_ascii_hexdigit()),
-        "BUSBAR_ADMISSION_CORE_REVISION must be a full SHA"
-    );
-    let head = Command::new("git")
-        .args(["-C", root.to_str().unwrap(), "rev-parse", "HEAD"])
-        .output()
-        .expect("git rev-parse the busbar checkout");
-    assert!(head.status.success(), "resolve the assembled host revision");
-    let head = String::from_utf8_lossy(&head.stdout).trim().to_string();
-    assert_eq!(
-        head,
-        host_revision,
-        "the busbar checkout at {} is not at the admitted host revision",
-        root.display()
-    );
-    let dirty = Command::new("git")
-        .args([
-            "-C",
-            root.to_str().unwrap(),
-            "status",
-            "--porcelain",
-            "--untracked-files=no",
-        ])
-        .output()
-        .expect("inspect assembled host source");
-    assert!(
-        dirty.status.success() && dirty.stdout.is_empty(),
-        "assembled host has modified source"
-    );
-    let vector: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(root.join("scripts/ci-product-pins.json"))
-            .expect("read assembled host SDK vector"),
-    )
-    .expect("parse assembled host SDK vector");
-    assert_eq!(
-        vector["sdk"].as_str(),
-        Some(pin.as_str()),
-        "assembled host and plugin SDK differ; qualify a coherent cohort"
-    );
-    root
-}
-
-/// Build the admitted host and packer through the same owner preparation hook used before
-/// nextest. Cargo rechecks the locked sources even when native CI already prepared the binaries.
-pub fn build_real_binaries() -> (PathBuf, PathBuf) {
-    let root = busbar_root();
-    let target = PathBuf::from(
-        std::env::var_os("CARGO_TARGET_DIR")
-            .expect("CARGO_TARGET_DIR must name the assigned native target directory"),
-    );
-    let prepare = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .join("testing/native/prepare.sh");
-    let status = Command::new("bash")
-        .arg(prepare)
-        .env("BUSBAR_CHECKOUT", root)
-        .status()
-        .expect("run the owner preparation hook for the actual busbar binaries");
-    assert!(
-        status.success(),
-        "building the actual busbar binaries failed"
-    );
-    (
-        target.join("debug/busbar"),
-        target.join("debug/busbar-plugin-pack"),
-    )
+/// The real host and packer: core's published release binaries at `.busbar-ref`, which CI fetches
+/// once and names in `BUSBAR_BIN` and `BUSBAR_PLUGIN_PACK_BIN`. A test never builds core itself. An
+/// unset variable is a FAILURE, never a skip: this is the only proof that a real busbar installs and
+/// boots on this store.
+pub fn real_binaries() -> (PathBuf, PathBuf) {
+    let named = |var: &str| {
+        let path = std::env::var_os(var).unwrap_or_else(|| {
+            panic!("{var} is unset: it must name core's published binary at the .busbar-ref rev")
+        });
+        PathBuf::from(path)
+            .canonicalize()
+            .unwrap_or_else(|e| panic!("{var} does not name a binary ({e})"))
+    };
+    (named("BUSBAR_BIN"), named("BUSBAR_PLUGIN_PACK_BIN"))
 }
 
 /// THE TEST-ONLY FIRST-PARTY KEYPAIR (ed25519, `busbar-plugin-pack keygen`), never the release key.

@@ -390,7 +390,7 @@ fn open(url: &str) -> Outcome {
 }
 
 fn dsn(options: &str) -> String {
-    format!("mysql://u:{PASSWORD}@db/d?max_allowed_packet=65536{options}")
+    format!("mysql://u:{PASSWORD}@127.0.0.1/d?max_allowed_packet=65536{options}")
 }
 
 #[test]
@@ -413,7 +413,7 @@ fn literal_and_lent_dsn_capture_keep_only_public_configuration() {
         literal.opts.as_ref(),
         "settings trim before password and auth-floor capture"
     );
-    let query_url = "mysql://u@db/d?secure_auth=false&password=p+q";
+    let query_url = "mysql://u@127.0.0.1/d?secure_auth=false&password=p+q";
     let query =
         serde_json::json!({"url": format!("  {query_url} \n"), "input_budget":1048576}).to_string();
     let query = MysqlV4::open(query.as_bytes(), &[], None).unwrap();
@@ -426,7 +426,7 @@ fn literal_and_lent_dsn_capture_keep_only_public_configuration() {
     assert!(!lent.opts.secure_auth && lent.opts.enable_cleartext_plugin);
     let debug = format!("{:?}", lent.opts);
     assert!(!debug.contains(PASSWORD));
-    assert_eq!(lent.opts.target(), "db:3306");
+    assert_eq!(lent.opts.target(), "127.0.0.1:3306");
     for bytes in [
         br#"{"url":{"$secret":9}}"#.as_slice(),
         br#"{"url":99}"#,

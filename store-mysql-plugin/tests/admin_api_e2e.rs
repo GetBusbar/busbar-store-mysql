@@ -8,7 +8,7 @@
 pub mod common;
 
 use base64::Engine as _;
-use common::{build_real_binaries, plugin_path, E2E_RELEASE_PRIVKEY, E2E_RELEASE_PUBKEY};
+use common::{plugin_path, real_binaries, E2E_RELEASE_PRIVKEY, E2E_RELEASE_PUBKEY};
 use mysql::prelude::*;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -171,7 +171,7 @@ fn install_over_admin_api_then_mint_a_key_and_verify_mysql_directly() {
     // Locked host builds can outlast the fixture relay's idle-stream limit.
     // Finish them before opening either the scratch owner or schema observer.
     let so_path = plugin_path();
-    let (busbar_bin, pack_bin) = build_real_binaries();
+    let (busbar_bin, pack_bin) = real_binaries();
 
     let database = common::ScratchDb::new(&server_url);
     let url = database.url.clone();
