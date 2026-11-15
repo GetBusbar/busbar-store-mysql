@@ -6,6 +6,7 @@
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fmt;
+use std::fmt::Write as _;
 use std::future::Future;
 use std::hash::BuildHasher as _;
 use std::pin::Pin;
