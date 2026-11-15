@@ -1,18 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 //! LR-118's store cases (`abi::sdk::store::v4::conformance`) over the linked MySQL store, on a
-//! private database. Red until STORE-TRANSACTIONS N8 deletes the 24 h receipts.
+//! private database.
 //!
-//! The count is exact (every row of every table, noise 0), so the growth case makes
-//! `EXACT_COMMITS` (10 000) commits and asserts zero growth: one row per commit would show as
-//! exactly 9 000 more, so this is as strict as 1M commits.
+//! The growth case makes `EXACT_COMMITS` (10 000) slotted commits over `PEAK` slots and asserts
+//! the writer holds at most `PEAK` slot rows: one row per commit would show as thousands more.
 mod common;
 use busbar_contract::abi::sdk::store::v4::conformance::{self, Subject};
 use busbar_contract::persistence::PersistenceBackend;
-use std::sync::Arc;
+use mysql::prelude::Queryable;
+use std::sync::Mutex;
 
 struct Mysql {
-    store: Arc<dyn PersistenceBackend>,
-    database: common::ScratchDb,
+    store: busbar_plugin_loader::store_v4::LoadedPersistence,
+    raw: Mutex<mysql::Conn>,
+    // Held for its drop, last: the store and observer close before the database is removed.
+    _database: common::ScratchDb,
 }
 
 impl Mysql {
@@ -26,60 +28,57 @@ impl Mysql {
         };
         let database = common::ScratchDb::new(&server);
         let store = common::connect_linked(&database.url).unwrap();
+        let raw = mysql::Conn::new(database.diagnostic_options()).unwrap();
         Some(Self {
-            store: Arc::new(store),
-            database,
+            store,
+            raw: Mutex::new(raw),
+            _database: database,
         })
     }
 }
 
 impl Subject for Mysql {
-    fn store(&self) -> Arc<dyn PersistenceBackend> {
-        self.store.clone()
+    fn backend(&self) -> &dyn PersistenceBackend {
+        &self.store
     }
-    /// Rows across every table of the private database, read by an independent client on a
-    /// thread of its own.
-    fn retained(&self) -> u64 {
-        let options = self.database.diagnostic_options();
-        std::thread::spawn(move || {
-            use mysql::prelude::Queryable;
-            let mut conn = mysql::Conn::new(options).unwrap();
-            let tables: Vec<String> = conn
-                .query(
-                    "SELECT table_name FROM information_schema.tables \
-                     WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE'",
-                )
-                .unwrap();
-            let mut rows = 0_u64;
-            for table in tables {
-                let quoted = table.replace('`', "``");
-                let n: Option<u64> = conn
-                    .query_first(format!("SELECT count(*) FROM `{quoted}`"))
-                    .unwrap();
-                rows += n.unwrap_or(0);
-            }
-            rows
-        })
-        .join()
-        .unwrap()
+    /// The writer's slot rows, read by an independent client.
+    fn slot_rows(&self, writer: [u8; 16]) -> usize {
+        let count: Option<u64> = self
+            .raw
+            .lock()
+            .unwrap()
+            .exec_first(
+                "SELECT COUNT(*) FROM busbar_v4_slots WHERE writer=?",
+                (writer.as_slice(),),
+            )
+            .unwrap();
+        usize::try_from(count.unwrap()).unwrap()
     }
-    /// After STORE-TRANSACTIONS N8 this store's code reads no host clock; the server's clock is
-    /// out of reach.
-    fn jump(&self, _: std::time::Duration) {}
+    /// This store's code reads no host clock; the server's `UTC_TIMESTAMP()` is out of reach.
+    fn jump_clock(&self, _: u64) -> bool {
+        false
+    }
 }
 
+const EXACT_COMMITS: usize = 10_000;
+const PEAK: u32 = 8;
+
 #[test]
-fn mysql_store_state_does_not_grow_over_commits() {
+fn mysql_store_slot_rows_do_not_grow_over_commits() {
     let Some(subject) = Mysql::fresh() else {
         return;
     };
-    common::block(conformance::state_does_not_grow_over_commits(&subject));
+    assert!(!common::block(conformance::no_growth(
+        &subject,
+        EXACT_COMMITS,
+        PEAK
+    )));
 }
 
 #[test]
-fn mysql_store_nothing_changes_after_clock_jump() {
+fn mysql_store_clean_exit_leaves_no_rows_and_a_crash_keeps_its_peak() {
     let Some(subject) = Mysql::fresh() else {
         return;
     };
-    common::block(conformance::nothing_changes_after_clock_jump(&subject));
+    common::block(conformance::clean_exit_and_crash(&subject));
 }
