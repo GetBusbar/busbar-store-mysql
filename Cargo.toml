@@ -59,6 +59,7 @@ busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "dfc5e2b7
 busbar-plugin-loader = { git = "https://github.com/GetBusbar/busbar", rev = "dfc5e2b7ab9b89e01f53f3c2f0f99cc7077659da" }
 busbar-kernel = { git = "https://github.com/GetBusbar/busbar", rev = "dfc5e2b7ab9b89e01f53f3c2f0f99cc7077659da" }
 "busbar-core-connector" = { "git" = "https://github.com/GetBusbar/busbar", "rev" = "b37d81c133056fe60a129c5cb165b00024139e8d" }
+busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "dfc5e2b7ab9b89e01f53f3c2f0f99cc7077659da" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"

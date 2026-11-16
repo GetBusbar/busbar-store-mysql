@@ -566,6 +566,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "busbar-plugin-test"
+version = "1.6.0"
+source = "git+https://github.com/GetBusbar/busbar?rev=d990ab7a5b35d2262391aca620a6abba92cefc3d#d990ab7a5b35d2262391aca620a6abba92cefc3d"
+dependencies = [
+ "busbar-contract",
+ "busbar-plugin-loader",
+]
+
+[[package]]
 name = "busbar-store-mysql"
 version = "1.6.0"
 dependencies = [
@@ -602,6 +611,7 @@ dependencies = [
  "busbar-core-connector",
  "busbar-kernel",
  "busbar-plugin-loader",
+ "busbar-plugin-test",
  "busbar-store-mysql",
  "foldhash",
  "mysql",

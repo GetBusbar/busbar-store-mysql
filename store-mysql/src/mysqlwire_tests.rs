@@ -576,8 +576,10 @@ fn guarded_rows_parse_text_and_binary_and_reject_partial_secret_rows() {
 
 /// Exercise the selected production dependency, so a manifest heal cannot silently
 /// restore the unwiped registry codec while the isolated vendor harness still passes.
+/// The memory proof reads the process's own memory (Q24: `/proc/self/mem`, safe std), so it
+/// runs on Linux, where CI runs it.
+#[cfg(target_os = "linux")]
 #[test]
-#[allow(unsafe_code)]
 fn production_codec_consumed_plaintext_is_erased() {
     let secret = test_secret("codec");
     let secret = secret.as_bytes();
@@ -586,20 +588,33 @@ fn production_codec_consumed_plaintext_is_erased() {
     source.extend_from_slice(secret);
     let tail = [1, 0, 0, 1, b'!'];
     source.extend_from_slice(&tail);
-    let pointer = source.as_ptr();
+    let address = source.as_ptr() as u64;
     let consumed = 4 + secret.len();
     let mut decoded = Vec::new();
     let mut codec = mysql_common::proto::codec::PacketCodec::default();
     assert!(codec.decode(&mut source, &mut decoded).unwrap());
     assert_eq!(decoded, secret);
     assert_eq!(&source[..], &tail);
-    // SAFETY: the untouched tail keeps the original allocation alive. The entire
-    // consumed prefix was initialized before decoding; no freed memory is read.
-    let consumed = unsafe { std::slice::from_raw_parts(pointer, consumed) };
+    // The untouched tail keeps the original allocation alive, so the consumed prefix is still
+    // that allocation's: read it back through the process's memory file, not through a pointer.
+    let consumed = process_memory(address, consumed);
     assert!(
         consumed.iter().all(|&byte| byte == 0),
         "the selected production codec must erase consumed plaintext"
     );
+}
+
+/// `len` bytes of this process's memory at `address`, copied through `/proc/self/mem` (Q24).
+#[cfg(target_os = "linux")]
+fn process_memory(address: u64, len: usize) -> Vec<u8> {
+    use std::os::unix::fs::FileExt;
+    let memory = std::fs::File::open("/proc/self/mem").expect("open /proc/self/mem");
+    // Not zero, so a read that copied nothing cannot pass for erased bytes.
+    let mut bytes = vec![0xa5; len];
+    memory
+        .read_exact_at(&mut bytes, address)
+        .expect("read this process's memory at the consumed prefix");
+    bytes
 }
 
 fn expect_query(stream: &mut TcpStream, expected: &str) {

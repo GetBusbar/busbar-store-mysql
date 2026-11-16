@@ -43,6 +43,10 @@ busbar-contract = { workspace = true, features = ["test-seal"] }
 # The kernel's store kit (`store_kit`, `test-support`): Startup conformance at the pinned core.
 busbar-kernel = { workspace = true, features = ["test-support"] }
 async-trait = { workspace = true }
+# The plugin test facade (SDK-SAFE-TEST-HOST): R131's scan (`tests/abi_scan.rs`) and, as the tests move
+# onto it, the safe host. The loader, connector, kernel and contract test-seal rows above stay until the
+# facade serves what their tests use (a typed store handle, the real connector, the kernel store kit).
+busbar-plugin-test = { workspace = true }
 
 [package.metadata.busbar.test-artifacts]
 cdylib = ["BUSBAR_TEST_MYSQL_CDYLIB"]
