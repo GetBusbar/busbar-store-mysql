@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 #
-# RENDERED by `busbar-release plugin heal busbar-store-mysql` from example-private/busbar-release template/ and
-# GetBusbar/busbar's dependency policy; a hand edit is overwritten by the next sync.
+# RENDERED by `busbar-release plugin heal`, in part: only the block between the BEGIN and END RENDERED
+# markers in [patch.crates-io]. That block is core's root [patch.crates-io] (GetBusbar/busbar Cargo.toml
+# at the `.busbar-ref` revision), the rows this Cargo.lock reaches; heal rewrites it on repin, so a hand
+# edit inside it is overwritten. Everything else in this file is this repository's own.
 #
 # One repo per plugin, every repo a twin: this workspace is exactly two crates, the logic (the rlib a
 # busbar build links) and the thin cdylib that packages it as a droppable `kind: store` plugin
@@ -170,21 +172,22 @@ ulid = "1"
 busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "5781ab52ba6f35e913944d202cd23adb81cb3b6a" }
 
 [patch.crates-io]
-# Dependency patches are effective only at the consuming workspace root; the same forks busbar's root patches in.
+# BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar c2533b0df330e761dfb752d743282644b994e379 Cargo.toml [patch.crates-io], the rows this Cargo.lock reaches; a hand edit inside is overwritten
+# Dependency patches are effective only at the consuming workspace root.
 aws-lc-sys = { git = "https://github.com/MattJackson/aws-lc-sys", rev = "3469edb189e0cc2fab40e88f551713a828a5d867" }
 jobserver = { git = "https://github.com/MattJackson/jobserver-rs", rev = "fbe3efc1acc11add04854cc093f97876e439e129" }
 dunce = { git = "https://github.com/MattJackson/dunce", rev = "bb4757b8dffd9bdc619ce1fda1a147bd53e7b29d" }
 fs_extra = { git = "https://github.com/MattJackson/fs_extra", rev = "70f47864db8ae763979f47cde6785449cd790dad" }
-h2 = { git = "https://github.com/MattJackson/h2", rev = "d6146a5c425e55653cdfebc5660e52d87430c588" }
-mysql_common = { git = "https://github.com/MattJackson/rust_mysql_common", rev = "f8e1d4f6dbb61ed46e0cae1f1c451f9ffadded39" }
-# YAML: busbar-contract needs serde-saphyr and granit-parser with busbar's opt-in serde_yaml-compatibility
-# options (null_scalars_as_text, lowercase_radix_prefixes_only, bom_inside_document_as_content); the
-# same forks busbar's root patches in at the pin (patches apply only at the consuming workspace root).
+# YAML: serde-saphyr and granit-parser carry busbar's opt-in serde_yaml-compatibility options
+# (null_scalars_as_text, lowercase_radix_prefixes_only, bom_inside_document_as_content), offered
+# upstream; forks of the exact published versions plus those commits.
 serde-saphyr = { git = "https://github.com/MattJackson/serde-saphyr", rev = "a94d2da01a448d348b5d14945e29192e511b8452" }
 granit-parser = { git = "https://github.com/MattJackson/granit-parser", rev = "d31e9292a0be49de7d3a85ee07555bb9d0afce20" }
 # JSON (SERDE-NUMBERS r17 P0-P3): sonic-rs 0.5.11 plus exact numbers through foreign deserializers
 # (serde buffering, YAML) and an authenticated Value hand-off, offered upstream (cloudwego/sonic-rs).
 sonic-rs = { git = "https://github.com/MattJackson/sonic-rs", rev = "10b80cdcbfb07c0edc6535df28f7b248dc4f5223" }
 # Canonical JSON: olpc-cjson 0.1.4 with serde_json optional and a sonic-rs Formatter, offered upstream
-# (awslabs/tough). Default features keep today's serde_json formatter until release_trust moves over.
+# (awslabs/tough). busbar's workspace row turns its default (serde_json) off and takes the sonic-rs formatter.
 olpc-cjson = { git = "https://github.com/MattJackson/olpc-cjson", rev = "0a96a65b1122a2bbb93fd36cae3b36dd2b045c7e" }
+# END RENDERED by `busbar-release plugin heal`
+mysql_common = { git = "https://github.com/MattJackson/rust_mysql_common", rev = "f8e1d4f6dbb61ed46e0cae1f1c451f9ffadded39" }
