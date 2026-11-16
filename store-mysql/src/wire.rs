@@ -1320,4 +1320,39 @@ mod tests {
         let b = scramble_sha2(&Echo, b"pw2", &nonce).unwrap();
         assert_ne!(a.as_slice(), b.as_slice());
     }
+
+    /// TRANSPORT-SECURITY-POLICY 5 and 8 mysql P arm, declined TLS: a server whose handshake lacks CLIENT_SSL fails the
+    /// TLS-in-band step with the policy text, and nothing at all reaches the server (no SSLRequest, no login in
+    /// clear).
+    #[test]
+    fn a_server_that_does_not_offer_tls_is_refused_and_nothing_is_sent() {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let opts = Opts::parse(&format!("mysql://u:p@127.0.0.1:{}/d", addr.port())).unwrap();
+        assert!(opts.tls, "no ssl-mode asks for TLS");
+        let stream = std::net::TcpStream::connect(addr).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        let mut conn = Conn::new(Io::Tcp(stream), Session::new(&opts), 0);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let refused = runtime.block_on(conn.secure(&opts, CapabilityFlags::CLIENT_PROTOCOL_41));
+        match refused {
+            Err(Error::Config(text)) => assert_eq!(text, DECLINED_TLS),
+            _ => panic!("a server without CLIENT_SSL must be refused with the policy text"),
+        }
+        assert!(conn.broken, "the connection is dead after the refusal");
+        drop(conn);
+        server
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let mut received = Vec::new();
+        server.read_to_end(&mut received).unwrap();
+        assert!(
+            received.is_empty(),
+            "nothing is sent in clear: {received:?}"
+        );
+    }
 }
