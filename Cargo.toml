@@ -60,9 +60,9 @@ large_futures = "deny"
 [workspace.dependencies]
 # The sanctioned fast map hasher (ruling 311).
 foldhash = "0.2"
-busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "6cfc67635513b6eac44c92e254b53a5ef3f3b91f" }
+busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "5781ab52ba6f35e913944d202cd23adb81cb3b6a" }
 # The plugin test facade (SDK-SAFE-TEST-HOST): the members one busbar test dependency, dev-only.
-busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "6cfc67635513b6eac44c92e254b53a5ef3f3b91f" }
+busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "5781ab52ba6f35e913944d202cd23adb81cb3b6a" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"
@@ -167,7 +167,7 @@ ulid = "1"
 # F8), upstream PRs pending.
 # The one crypto backend busbar-crypto names by URL, taken from the same core commit as the pin.
 [patch.'https://github.com/GetBusbar/busbar']
-busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "6cfc67635513b6eac44c92e254b53a5ef3f3b91f" }
+busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "5781ab52ba6f35e913944d202cd23adb81cb3b6a" }
 
 [patch.crates-io]
 # Dependency patches are effective only at the consuming workspace root; the same forks busbar's root patches in.
