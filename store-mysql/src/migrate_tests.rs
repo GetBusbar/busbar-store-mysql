@@ -8,14 +8,12 @@
 //! busbar v1.5.5 + store-mysql v1.0.6 run (`tests/fixtures/1.5.5`, MANIFEST.tsv), loaded as
 //! recorded; the one credential row a case adds goes in through v1.0.6's own CHECKs.
 
-use super::{data, verdict, Arm, Done, Settings, INPUT_BUDGET, POISON, SKIP, STOP, TAMPER};
-use crate::mysqlwire::{Conn, Opts, NATIVE_INIT};
-use busbar_contract::abi::sdk::migrate::{Migrate, Migrated};
-use busbar_contract::abi::sdk::store::v4::{metadata, slot};
-use busbar_contract::persistence::{BackendInfo, DatasetId, Durability};
+use super::{data, verdict, Arm, Done, POISON, SKIP, STOP, TAMPER};
+use crate::opts::Opts;
+use crate::schema::{self, Facts};
+use crate::wire::Conn;
 use mysql::prelude::Queryable;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
 
 #[path = "tests/schema_fixtures.rs"]
 mod schema_fixtures;
@@ -37,55 +35,22 @@ fn run<F: std::future::Future>(future: F) -> F::Output {
         .block_on(future)
 }
 
-fn bag(json: &str) -> serde_json::Value {
-    busbar_contract::json::parse_foreign(json.as_bytes()).unwrap()
-}
+// ---- The host crypto, in this crate's tests ----
 
-// ---- Settings (1): the bag rule ----
-
-/// (1) A 1.5.5 bag keeps `url` exactly, drops every other key with one report line naming it,
-/// and gains `input_budget`.
-#[test]
-fn a_1_5_5_bag_keeps_url_drops_the_rest_and_gains_the_input_budget() {
-    let got = Settings::migrate(
-        bag(r#"{"url":{"file":"/run/secrets/mysql-url"},"pool_size":8,"license_key":"x"}"#),
-        "1.5.5",
-    );
-    let want = Migrated::new(
-        bag(&format!(
-            r#"{{"url":{{"file":"/run/secrets/mysql-url"}},"input_budget":{INPUT_BUDGET}}}"#
-        )),
-        vec![
-            "removed settings.license_key: busbar 1.5.5's mysql store never read it".to_owned(),
-            "removed settings.pool_size: busbar 1.5.5's mysql store never read it".to_owned(),
-            format!("added settings.input_budget: {INPUT_BUDGET} (1.6.0 requires an explicit input budget)"),
-        ],
-        Vec::new(),
-    );
-    assert_eq!(got, want);
-    assert_eq!(INPUT_BUDGET, 67_108_864);
-}
-
-/// (1) A current bag is echoed byte-identical, with nothing to report.
-#[test]
-fn a_current_bag_is_echoed_unchanged() {
-    let current = r#"{"url":"mysql://u:p@127.0.0.1/db","input_budget":1048576}"#;
-    assert_eq!(
-        Settings::migrate(bag(current), "1.6.0"),
-        Migrated::unchanged(bag(current))
-    );
-}
+#[path = "tests/local_crypto.rs"]
+mod local_crypto;
+use local_crypto::LocalCrypto;
 
 // ---- The marker verdict (3)-(5) ----
 
 fn facts(physical_version: u32) -> Vec<u8> {
-    metadata::encode(BackendInfo {
-        dataset: DatasetId([7; 16]),
+    Facts {
+        dataset: [7; 16],
         atomic_domain: [8; 16],
         clock_authority: [9; 16],
         physical_version,
-        durability: Durability::Local,
-    })
+    }
+    .encode()
     .unwrap()
     .to_vec()
 }
@@ -94,7 +59,7 @@ fn facts(physical_version: u32) -> Vec<u8> {
 /// an older (pre-release) one is UNSUPPORTED; an unreadable one is UNKNOWN; none is absent.
 #[test]
 fn the_marker_verdict_answers_current_newer_unsupported_unknown_and_absent() {
-    let p = slot::PHYSICAL_VERSION;
+    let p = schema::PHYSICAL_VERSION;
     assert_eq!(verdict(&[(facts(p), vec![1])]), Ok(true));
     assert_eq!(verdict(&[]), Ok(false));
     let newer = verdict(&[(facts(p + 1), vec![1])]).unwrap_err();
@@ -103,7 +68,7 @@ fn the_marker_verdict_answers_current_newer_unsupported_unknown_and_absent() {
         newer.contains(&format!("store format {}", p + 1)),
         "{newer}"
     );
-    let older = verdict(&[(facts(slot::RECEIPT_ERA_VERSION), vec![1])]).unwrap_err();
+    let older = verdict(&[(facts(1), vec![1])]).unwrap_err();
     assert!(older.starts_with("UNSUPPORTED: "), "{older}");
     let unknown = verdict(&[(vec![0xEE; 64], vec![1])]).unwrap_err();
     assert!(unknown.starts_with("UNKNOWN: "), "{unknown}");
@@ -211,15 +176,15 @@ fn store_1_5_5(url: &str, tag: &str, extra: &[&str]) -> String {
 }
 
 fn conn(url: &str) -> Conn {
-    let opts = Opts::from_url(url).unwrap_or_else(|_| panic!("the test URL parses"));
-    run(Conn::open_tcp(&Arc::new(opts), NATIVE_INIT)).unwrap()
+    let opts = Opts::parse(url).unwrap_or_else(|_| panic!("the test URL parses"));
+    run(Conn::open_tcp(&LocalCrypto, &opts)).unwrap()
 }
 
 /// One boot's data step, on its own connection (a crash drops the connection, so the server
 /// rolls back and releases the lock, as for a killed process).
 fn step(url: &str, gate: &(dyn Fn(u64) -> Result<(), String> + Sync)) -> Result<Done, String> {
     let mut c = conn(url);
-    run(data(&mut c, gate))
+    run(data(&mut c, &LocalCrypto, gate))
 }
 
 fn admit(_: u64) -> Result<(), String> {
@@ -381,6 +346,7 @@ fn an_empty_database_becomes_a_fresh_native_store_behind_the_stub() {
     assert_eq!(
         tables(&mut raw),
         [
+            "busbar_v4_locks",
             "busbar_v4_meta",
             "busbar_v4_records",
             "busbar_v4_slots",
