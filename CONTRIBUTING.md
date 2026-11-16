@@ -22,11 +22,11 @@ at the pin); change them there, not here.
 ## This repo tests itself against busbar
 
 Internal CI tests against the commit in `.busbar-ref`. It runs formatting,
-strict Clippy, dependency checks and this repository's ordinary Rust tests. The tests load the
-actual linked door and the freshly built library through the public plugin loader. CI exports the
+strict Clippy, dependency checks and this repository's ordinary Rust tests. The tests drive the plugin through the safe test host (`busbar-plugin-test`, the only busbar dev-dependency): the linked
+static and the freshly built library through admit. CI exports the
 absolute library path as `BUSBAR_PLUGIN_CDYLIB`; a missing library fails the tests.
 
-Keep product assertions in this repository. Exercise both actual loading paths and retain negative
+Keep product assertions in this repository. Exercise both loading paths and retain negative
 cases that distinguish a refused input or failed operation from success. There is no shared kind
 script or generated host adapter. Configure any real service backends and existing test-only
 features in this repository's registry entry; test-image features do not change production builds.

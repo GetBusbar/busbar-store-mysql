@@ -5,61 +5,41 @@ version = "1.6.0"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-description = "The MySQL/MariaDB backend for busbar's durable governance store — the shared, multi-node db plugin. Serves the native primitive store door over the host's connector (no socket of its own): the MySQL client protocol over kept connections."
+description = "The MySQL/MariaDB backend for busbar's kind:store plugin family, on the MIN-3 SDK: neutral read, scan and commit primitives over kept host connections speaking the MySQL client protocol."
 license.workspace = true
 
 [lints]
 workspace = true
 
-[[bench]]
-name = "packet_codec"
-harness = false
-
 [lib]
-# rlib: native primitives and their v4 door (`door`, the row a
-# busbar build that links this crate registers). The sibling `busbar-store-mysql-plugin` cdylib
-# exports the same `door` as the dropped-in door. One source, both doors (DECISIONS #2 rule (1)).
+# rlib only: the logic and `PLUGIN`. A build that LINKS this crate registers `&PLUGIN` as its row (no symbol is
+# exported from here); the dropped-in cdylib is `busbar-store-mysql-plugin` (same repo), which exports the same
+# header as `busbar_plugin` (`export!`).
 crate-type = ["rlib"]
 
+# DEPENDENCY POLICY. A plugin's busbar closure is busbar-plugin-abi (the MIN-3 SDK) and nothing else;
+# third-party crates come from the workspace table (`{ workspace = true }`).
 [dependencies]
-# The ONE busbar crate a plugin names (#40: contract only; DECISIONS #84 merged the plugin SDK into it
-# as `busbar_contract::abi::sdk`). Pinned by git rev to the busbar commit in `.busbar-ref`.
-busbar-contract = { workspace = true }
-foldhash = { workspace = true }
-zeroize = { workspace = true }
-tracing = { workspace = true }
-# THE MYSQL CLIENT PROTOCOL WITHOUT A SOCKET (busbar THE DESIGN, the connections section: the store
-# reaches its server only over the host's connector, ARCHITECT rulings 2026-10-03 on Q-L14-1 /
-# Q-L16-2): `mysql_common` is the sans-IO core the 1.5.5 `mysql` driver is built on (packets, the
-# handshake, mysql_native_password / caching_sha2_password, `Value`/`Row`/`FromRow`, `params!`), so
-# every parameter and column converts exactly as it did over the driver. `src/mysqlwire.rs` is the
-# driver's connection logic, every byte over the op's wire.
+busbar-plugin-abi = { workspace = true }
+# THE MYSQL CLIENT PROTOCOL WITHOUT A SOCKET: `mysql_common` is the sans-IO core the 1.5.5 `mysql` driver is
+# built on (the handshake packet, column definitions, `Value`/`Row`/`FromRow`/`Params`); `src/wire.rs` is the
+# connection logic, every byte over the host's connection Needs.
 mysql_common = { workspace = true }
-flate2 = { workspace = true }
-bytes = { workspace = true }
-# The 1.5.5 driver's URL reading (`mysql://...`): pure parsing, no socket.
+# The `mysql://` URL reading: pure parsing, no socket.
 url = { workspace = true }
 percent-encoding = { workspace = true }
+base64 = { workspace = true }
 serde_json = { workspace = true }
-# Typed settings capture seals the DSN while the SDK reads it.
-serde = { workspace = true }
-sha2 = { workspace = true }
-getrandom = { workspace = true }
+# Held credentials and stored values are wiped when they are dropped.
+zeroize = { workspace = true }
 
 [dev-dependencies]
-# SMALL-DEP-WINS F.5: the compressed packet codec bench (`benches/packet_codec.rs`).
-criterion = { workspace = true }
-# Protocol recipe regression vectors transferred from the shared SDK.
-base64 = { workspace = true }
-hex = { workspace = true }
-num-bigint = { workspace = true }
 jsonschema = { workspace = true }
-# The live tests open the store the way the host does: its door through the REAL loader on a
-# dispatcher (`load_linked`, `LoadedPersistence`) and the actual connector/TCP carrier. The 1.5.5 `mysql` driver verifies what landed INDEPENDENTLY of the
-# store (tests only; never in the shipped image).
-busbar-plugin-loader = { workspace = true , features = ["test-support"] }
+# The live tests drive the client over a plain TCP stream with no host: SHA-256 for their crypto stand-in.
+sha2 = { workspace = true }
+# The safe test host (rule 1b: the only busbar dev-dependency).
+busbar-plugin-test = { workspace = true }
+# The live tests verify what landed INDEPENDENTLY of the store, with the 1.5.5 `mysql` driver (tests only; never
+# in the shipped image).
 mysql = { workspace = true }
-
-busbar-core-connector = { workspace = true }
-tokio = { workspace = true, features = ["rt", "net", "time"] }
-busbar-contract = { workspace = true, features = ["test-seal"] }
+tokio = { workspace = true, features = ["rt"] }

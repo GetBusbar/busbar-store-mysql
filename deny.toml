@@ -5,6 +5,9 @@
 # dependency-policy exceptions listed below.
 [graph]
 all-features = false
+# IF §15.0: dev-only crates are outside the judged graph; rule 11 proves separately that nothing
+# dev-only reaches the shipped artifact.
+exclude-dev = true
 
 [advisories]
 version = 2

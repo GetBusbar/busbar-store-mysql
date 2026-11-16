@@ -12,69 +12,16 @@
 //! boundary converges on the next boot to the uninterrupted result (§A9 item 6 (33)). The 1.5.5
 //! tables are renamed to `busbar155_*`, never dropped: they are the rollback source.
 
-use crate::mysqlwire::{Conn, Error as Wire, Params, Row, Value};
-use busbar_contract::abi::sdk::conn::Host;
-use busbar_contract::abi::sdk::migrate::{Migrate, Migrated};
-use busbar_contract::abi::sdk::store::cells::{self, table, Cell, IMPORT_NS};
-use busbar_contract::abi::sdk::store::v4::{metadata, slot};
-use busbar_contract::crypto::{sha256_parts, Sha256};
-use busbar_contract::persistence::{BackendInfo, DatasetId, Durability};
-use busbar_contract::plugin::markers::StoreKind;
+use crate::cells::{self, table, Cell};
+use crate::schema::{self, Facts};
+use crate::wire::{Conn, Crypto, Error as Wire, Params, Row, Value};
+use busbar_plugin_abi::fail::{failed, refused, Fail};
+use busbar_plugin_abi::host::Hash;
+use busbar_plugin_abi::store::IMPORT_NS;
 use std::fmt::Write as _;
 
 /// The recoverable gate (§5): `Ok` when core can seal `n` recoverable credentials, else its text.
 pub(crate) type Gate<'a> = &'a (dyn Fn(u64) -> Result<(), String> + Sync);
-
-/// The gate on today's ABI: the host's `migrate.admit` through the SDK wrapper. With no host
-/// (a validate-only instance) only "nothing to seal" is admitted: fail closed.
-pub(crate) fn admit(host: Option<&Host<StoreKind>>, n: u64) -> Result<(), String> {
-    match host {
-        Some(host) => busbar_contract::abi::sdk::store::admit_recoverable(host, n)
-            .map_err(|refusal| refusal.to_string()),
-        None if n == 0 => Ok(()),
-        None => Err(format!(
-            "CONFIG: this store holds {n} recoverable credentials and no host admitted them for \
-             sealing; nothing was written"
-        )),
-    }
-}
-
-/// The 1.5.5 settings bag rule (§A5 settings): bag' keeps `url`, the one key 1.5.5 read; every
-/// other key is dropped with a report line; `input_budget` is added. A current bag is echoed.
-pub(crate) struct Settings;
-
-/// The input budget a 1.5.5 bag gains (64 MiB).
-pub(crate) const INPUT_BUDGET: u64 = 67_108_864;
-
-impl Migrate for Settings {
-    type Kind = StoreKind;
-    fn migrate(settings: serde_json::Value, from: &str) -> Migrated {
-        if from != "1.5.5" {
-            return Migrated::unchanged(settings);
-        }
-        let mut kept = serde_json::Map::new();
-        let mut dropped = Vec::new();
-        if let serde_json::Value::Object(bag) = settings {
-            for (key, value) in bag {
-                if key == "url" {
-                    kept.insert(key, value);
-                } else {
-                    dropped.push(key);
-                }
-            }
-        }
-        dropped.sort();
-        let mut report: Vec<String> = dropped
-            .iter()
-            .map(|key| format!("removed settings.{key}: busbar 1.5.5's mysql store never read it"))
-            .collect();
-        kept.insert("input_budget".into(), INPUT_BUDGET.into());
-        report.push(format!(
-            "added settings.input_budget: {INPUT_BUDGET} (1.6.0 requires an explicit input budget)"
-        ));
-        Migrated::new(serde_json::Value::Object(kept), report, Vec::new())
-    }
-}
 
 /// The eight 1.5.5 tables (v1.0.6), `store_meta` first.
 pub(crate) const OLD: [&str; 8] = [
@@ -87,7 +34,12 @@ pub(crate) const OLD: [&str; 8] = [
     "audit_log",
     "denylist",
 ];
-const NATIVE: [&str; 3] = ["busbar_v4_meta", "busbar_v4_records", "busbar_v4_slots"];
+const NATIVE: [&str; 4] = [
+    "busbar_v4_meta",
+    "busbar_v4_records",
+    "busbar_v4_slots",
+    "busbar_v4_locks",
+];
 /// The renamed 1.5.5 tables' prefix (the rollback source).
 pub(crate) const SAVED: &str = "busbar155_";
 const ORPHAN: &str = "busbar16_orphan_";
@@ -200,20 +152,13 @@ fn lost(error: Wire) -> String {
     }
 }
 
-/// The open's first act on today's ABI (§4): the data step, gated by the host's `migrate.admit`.
-/// A converting or creating arm logs its report (34); a refusal's text is the open's refusal.
-pub(crate) async fn on_open(c: &mut Conn, host: Option<&Host<StoreKind>>) -> Result<(), String> {
-    let gate = |n: u64| admit(host, n);
-    let done = data(c, &gate).await?;
-    if done.arm != Arm::Current {
-        tracing::info!("{}", done.report());
-    }
-    Ok(())
-}
-
 /// THE DATA STEP (§5): the first thing this store's open does. A current store costs the one
 /// marker read. Every refusal starts with its word and leaves the store as a later boot resumes it.
-pub(crate) async fn data(c: &mut Conn, gate: Gate<'_>) -> Result<Done, String> {
+pub(crate) async fn data(
+    c: &mut Conn,
+    crypto: &dyn Crypto,
+    gate: Gate<'_>,
+) -> Result<Done, String> {
     if marker(c).await? {
         return Ok(Done::bare(Arm::Current));
     }
@@ -230,7 +175,7 @@ pub(crate) async fn data(c: &mut Conn, gate: Gate<'_>) -> Result<Done, String> {
                 .into(),
         );
     }
-    let done = locked(c, gate).await;
+    let done = locked(c, crypto, gate).await;
     let _ = c.query_drop(UNLOCK).await;
     done
 }
@@ -248,7 +193,7 @@ async fn marker(c: &mut Conn) -> Result<bool, String> {
     }
 }
 
-/// The marker's answers (`P_FORMAT` = [`slot::PHYSICAL_VERSION`]); no row = absent.
+/// The marker's answers (`P_FORMAT` = [`schema::PHYSICAL_VERSION`]); no row = absent.
 pub(crate) fn verdict(rows: &[(Vec<u8>, Vec<u8>)]) -> Result<bool, String> {
     let [(facts, ready)] = rows else {
         return match rows {
@@ -260,26 +205,21 @@ pub(crate) fn verdict(rows: &[(Vec<u8>, Vec<u8>)]) -> Result<bool, String> {
             ),
         };
     };
-    let p = slot::PHYSICAL_VERSION;
-    match metadata::decode(facts).map(|info| info.physical_version) {
-        Ok(n) if n > p => Err(format!(
+    let p = schema::PHYSICAL_VERSION;
+    match Facts::decode(facts).map(|f| f.physical_version) {
+        Some(n) if n > p => Err(format!(
             "NEWER: this store was written by a newer busbar (store format {n}, this build \
              reads {p}); start that busbar, or restore the backup taken before it"
         )),
-        Ok(n) if n == slot::RECEIPT_ERA_VERSION => {
-            Err(format!("UNSUPPORTED: {}", slot::RECEIPT_ERA_REFUSAL))
-        }
-        Ok(n) if n < p => Err(format!(
-            "UNSUPPORTED: store format {n} is from a pre-release busbar 1.6 build; restore the \
-             1.5.5 backup and upgrade again"
-        )),
-        Ok(_) if ready.as_slice() != [1] => Err(
+        Some(1) => Err(format!("UNSUPPORTED: {}", schema::RECEIPT_ERA_REFUSAL)),
+        Some(n) if n < p => Err(format!("UNSUPPORTED: {}", schema::PRE_RELEASE_REFUSAL)),
+        Some(_) if ready.as_slice() != [1] => Err(
             "UNKNOWN: the native marker busbar_v4_meta is not complete; restore the backup \
              taken before the upgrade"
                 .into(),
         ),
-        Ok(_) => Ok(true),
-        Err(_) => Err(
+        Some(_) => Ok(true),
+        None => Err(
             "UNKNOWN: the native marker busbar_v4_meta cannot be read; restore the backup taken \
              before the upgrade"
                 .into(),
@@ -307,7 +247,8 @@ async fn detect(c: &mut Conn) -> Result<Arm, String> {
     }
     // Native tables before the marker are this step's own leftovers: created empty, and filled
     // only in the transaction that writes the marker.
-    for t in NATIVE[1..].iter().filter(|t| has(t)) {
+    // (The lock rows are not records: they exist only once a namespace has been read or written.)
+    for t in NATIVE[1..3].iter().filter(|t| has(t)) {
         let rows: Option<u64> = c
             .query_first(format!("SELECT COUNT(*) FROM {t}"))
             .await
@@ -376,7 +317,7 @@ thread_local! {
 }
 
 /// Every arm under the lock: re-detect (a peer may have finished), then the arm's steps.
-async fn locked(c: &mut Conn, gate: Gate<'_>) -> Result<Done, String> {
+async fn locked(c: &mut Conn, crypto: &dyn Crypto, gate: Gate<'_>) -> Result<Done, String> {
     if marker(c).await? {
         return Ok(Done::bare(Arm::Current));
     }
@@ -397,7 +338,7 @@ async fn locked(c: &mut Conn, gate: Gate<'_>) -> Result<Done, String> {
             boundary("rename")?;
         }
         Arm::Migrate => {
-            preflight(c, gate).await?;
+            preflight(c, crypto, gate).await?;
             boundary("preflight")?;
             native(c).await?;
             stub(c).await?;
@@ -417,10 +358,10 @@ async fn locked(c: &mut Conn, gate: Gate<'_>) -> Result<Done, String> {
     native(c).await?;
     boundary("native")?;
     if matches!(arm, Arm::Fresh | Arm::FreshResume) {
-        c.exec_drop(MARK, (facts()?,)).await.map_err(lost)?;
+        c.exec_drop(MARK, (facts(crypto)?,)).await.map_err(lost)?;
         return Ok(Done::bare(arm));
     }
-    let (emitted, source) = convert(c).await?;
+    let (emitted, source) = convert(c, crypto).await?;
     Ok(Done {
         arm,
         emitted,
@@ -467,9 +408,9 @@ async fn count_recoverable(c: &mut Conn, prefix: &str) -> Result<u64, String> {
 
 /// The preflight (§A5): the whole conversion read-only in one snapshot, so every refusal the
 /// data can cause fires with the source untouched; then the recoverable gate, before any write.
-async fn preflight(c: &mut Conn, gate: Gate<'_>) -> Result<(), String> {
+async fn preflight(c: &mut Conn, crypto: &dyn Crypto, gate: Gate<'_>) -> Result<(), String> {
     let mut snapshot = c.start_snapshot().await.map_err(lost)?;
-    let mut pass = Pass::new(false);
+    let mut pass = Pass::new(crypto, false);
     for spec in &SPECS {
         pass.table(&mut snapshot, "", spec).await?;
     }
@@ -481,7 +422,7 @@ async fn preflight(c: &mut Conn, gate: Gate<'_>) -> Result<(), String> {
 
 /// The native tables, empty and idempotent (the DDL the open admits).
 async fn native(c: &mut Conn) -> Result<(), String> {
-    for ddl in crate::v4::NATIVE_DDL {
+    for ddl in schema::NATIVE_DDL {
         c.query_drop(ddl).await.map_err(lost)?;
     }
     Ok(())
@@ -602,25 +543,28 @@ async fn quarantine(c: &mut Conn) -> Result<(), String> {
 }
 
 /// The native marker's facts: a new dataset identity, this build's format, durable.
-fn facts() -> Result<Vec<u8>, String> {
+fn facts(crypto: &dyn Crypto) -> Result<Vec<u8>, String> {
     let mut ids = [0u8; 48];
-    getrandom::fill(&mut ids)
-        .map_err(|_| "the mysql store could not draw a dataset identity".to_owned())?;
+    let drawn =
+        |ids: &mut [u8; 48]| crypto.random(ids).is_ok() && ids.chunks(16).all(|id| id != [0; 16]);
+    if !drawn(&mut ids) {
+        return Err("the mysql store could not draw a dataset identity".to_owned());
+    }
     let part = |at: usize| -> [u8; 16] {
         let mut out = [0; 16];
         out.copy_from_slice(&ids[at..at + 16]);
         out
     };
-    let info = BackendInfo {
-        dataset: DatasetId(part(0)),
+    let facts = Facts {
+        dataset: part(0),
         atomic_domain: part(16),
         clock_authority: part(32),
-        physical_version: slot::PHYSICAL_VERSION,
-        durability: Durability::Local,
+        physical_version: schema::PHYSICAL_VERSION,
     };
-    metadata::encode(info)
+    facts
+        .encode()
         .map(|b| b.to_vec())
-        .map_err(|_| "the mysql store drew an invalid dataset identity".into())
+        .ok_or_else(|| "the mysql store drew an invalid dataset identity".into())
 }
 
 /// One R0 table read from a 1.5.5 table (§A4): `order` is its primary key (keyset pages; the
@@ -715,22 +659,25 @@ fn param(cell: Cell<'_>) -> Value {
 type UsageRow = (Vec<u8>, u64, u64, u64, u64, u64, u64);
 
 /// One conversion pass: what it emitted and folded per tag, the usage heads and the digest.
-struct Pass {
+struct Pass<'a> {
+    crypto: &'a dyn Crypto,
     write: bool,
     emitted: [u64; 8],
     fold: [u64; 8],
     heads: [u64; 2],
-    digest: Sha256,
+    /// The running source digest: each row folds into it, `SHA-256(previous || len(key) || key || len(value) || value)`.
+    digest: Vec<u8>,
 }
 
-impl Pass {
-    fn new(write: bool) -> Self {
-        Self {
+impl Pass<'_> {
+    fn new(crypto: &dyn Crypto, write: bool) -> Pass<'_> {
+        Pass {
+            crypto,
             write,
             emitted: [0; 8],
             fold: [0; 8],
             heads: [0; 2],
-            digest: Sha256::new(),
+            digest: vec![0; 32],
         }
     }
 
@@ -748,15 +695,17 @@ impl Pass {
         let tag = usize::from(key[0]);
         self.emitted[tag] += 1;
         self.fold[tag] += fold;
+        let mut row = std::mem::take(&mut self.digest);
         for part in [&key, &value] {
-            self.digest.update(&(part.len() as u64).to_le_bytes());
-            self.digest.update(part);
+            row.extend_from_slice(&(part.len() as u64).to_le_bytes());
+            row.extend_from_slice(part);
         }
+        self.digest = self
+            .crypto
+            .digest(Hash::Sha256, &row)
+            .map_err(|_| digest_lost())?;
         if self.write {
-            let hash = sha256_parts(&[IMPORT_NS.0.as_slice(), key.as_slice()]);
-            c.exec_drop(PUT, (IMPORT_NS.0.to_vec(), hash.to_vec(), key, value))
-                .await
-                .map_err(lost)?;
+            put_import(c, self.crypto, key, value).await?;
         }
         Ok(())
     }
@@ -915,15 +864,15 @@ async fn usage_cell(
 
 /// The one InnoDB transaction (§A5 resume): leftover IMPORT rows go, every `busbar155_*` row
 /// becomes its R0 row, both directions are verified, then SUMMARY and the native marker; COMMIT.
-async fn convert(c: &mut Conn) -> Result<([u64; 8], [u64; 8]), String> {
+async fn convert(c: &mut Conn, crypto: &dyn Crypto) -> Result<([u64; 8], [u64; 8]), String> {
     let mut tx = c.start_transaction().await.map_err(lost)?;
     tx.exec_drop(
         "DELETE FROM busbar_v4_records WHERE namespace = ?",
-        (IMPORT_NS.0.to_vec(),),
+        (IMPORT_NS.to_vec(),),
     )
     .await
     .map_err(lost)?;
-    let mut pass = Pass::new(true);
+    let mut pass = Pass::new(crypto, true);
     for spec in &SPECS {
         pass.table(&mut tx, SAVED, spec).await?;
     }
@@ -939,8 +888,8 @@ async fn convert(c: &mut Conn) -> Result<([u64; 8], [u64; 8]), String> {
             .await;
     }
     let source = verify(&mut tx, &pass).await?;
-    let digest = pass.digest.finish();
-    let mut summary = vec![Cell::Int(3), Cell::Int(i64::from(slot::PHYSICAL_VERSION))];
+    let digest = std::mem::take(&mut pass.digest);
+    let mut summary = vec![Cell::Int(3), Cell::Int(i64::from(schema::PHYSICAL_VERSION))];
     let int = |v: u64| Cell::Int(i64::try_from(v).unwrap_or(i64::MAX));
     for tag in 1..=usize::from(table::LAST) {
         summary.extend([int(source[tag]), int(pass.emitted[tag]), Cell::Int(0)]);
@@ -949,11 +898,8 @@ async fn convert(c: &mut Conn) -> Result<([u64; 8], [u64; 8]), String> {
     let value = cells::value(&summary);
     drop(summary);
     let key = cells::key(table::SUMMARY, &[]);
-    let hash = sha256_parts(&[IMPORT_NS.0.as_slice(), key.as_slice()]);
-    tx.exec_drop(PUT, (IMPORT_NS.0.to_vec(), hash.to_vec(), key, value))
-        .await
-        .map_err(lost)?;
-    tx.exec_drop(MARK, (facts()?,)).await.map_err(lost)?;
+    put_import(&mut tx, crypto, key, value).await?;
+    tx.exec_drop(MARK, (facts(crypto)?,)).await.map_err(lost)?;
     boundary("commit")?;
     tx.commit().await.map_err(lost)?;
     Ok((pass.emitted, source))
@@ -1000,7 +946,7 @@ async fn verify(c: &mut Conn, pass: &Pass) -> Result<[u64; 8], String> {
     let mut after: Option<Vec<u8>> = None;
     let mut seen = 0u64;
     loop {
-        let ns = Value::Bytes(IMPORT_NS.0.to_vec());
+        let ns = Value::Bytes(IMPORT_NS.to_vec());
         let (filter, params) = match after.take() {
             None => ("", Params::Positional(vec![ns])),
             Some(last) => (
@@ -1082,6 +1028,45 @@ async fn derive(c: &mut Conn, key: &[u8]) -> Result<Option<Vec<u8>>, String> {
     match rows.into_iter().next() {
         Some(row) => Ok(Some(encode(spec, &row.unwrap())?.1)),
         None => Ok(None),
+    }
+}
+
+/// The digest the step folds its rows into could not be computed (the host refused the hash).
+fn digest_lost() -> String {
+    "the mysql store's upgrade could not compute its source digest; every completed step is kept and \
+     the next start resumes from it"
+        .to_owned()
+}
+
+/// One row under IMPORT: its address hash is SHA-256 of the namespace then the key, as every record's is.
+async fn put_import(
+    c: &mut Conn,
+    crypto: &dyn Crypto,
+    key: Vec<u8>,
+    value: Vec<u8>,
+) -> Result<(), String> {
+    let mut address = IMPORT_NS.to_vec();
+    address.extend_from_slice(&key);
+    let hash = crypto
+        .digest(Hash::Sha256, &address)
+        .map_err(|_| digest_lost())?;
+    c.exec_drop(PUT, (IMPORT_NS.to_vec(), hash, key, value))
+        .await
+        .map_err(lost)
+}
+
+/// A refusal of the data step as the plugin answer it is (IF §7.2): its word says which. A lost server is a
+/// FAILED fact; a live writer is a conflict; CONFIG is the operator's to fix; every other word (NEWER,
+/// UNSUPPORTED, UNKNOWN, VERIFY) is a data version this build does not convert.
+pub(crate) fn fail_of(text: String) -> Fail {
+    if text.starts_with("the mysql store") {
+        Fail::failed_because(failed::F_UNAVAILABLE, text)
+    } else if text.starts_with("LIVE_WRITER") {
+        Fail::refused_because(refused::R_CONFLICT, text)
+    } else if text.starts_with("CONFIG") {
+        Fail::refused_because(refused::R_CONFIG, text)
+    } else {
+        Fail::refused_because(refused::R_VERSION, text)
     }
 }
 

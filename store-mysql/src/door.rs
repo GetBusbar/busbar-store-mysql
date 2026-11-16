@@ -1,0 +1,190 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! THE KIND IMPL: the MySQL store on the store kind (`busbar_plugin_abi::Store`, IF §8.1). Every method decodes
+//! its request to owned values, takes one host connection (`need::open`), runs the [`engine`] on it and gives the
+//! connection back to the host's pool. `open` is the store's migration (§7.2, round 31): it settles an older
+//! settings bag, then runs the data step (`crate::migrate`: a 1.5.5 database is converted in place, an empty one
+//! created, a current one costs one marker read) before it answers INSTANCE.
+
+use busbar_plugin_abi::fail::{refused, Fail};
+use busbar_plugin_abi::host::{level, Host, HostExt};
+use busbar_plugin_abi::need::need_flag;
+use busbar_plugin_abi::need::{egress, ChainBytes};
+use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
+use busbar_plugin_abi::records::{settled, Full, Out, Reply};
+use busbar_plugin_abi::{store, Store};
+use zeroize::Zeroizing;
+
+use crate::engine::{self, CommitReq, ReadReq, ScanReq};
+use crate::migrate::{self, Arm};
+use crate::opts::Opts;
+use crate::schema::{self, Facts};
+use crate::settings::{self, SETTINGS_SCHEMA};
+use crate::wire::{Conn, Crypto, Kept};
+
+/// The answer's own bound: one `read` or `scan` page may carry up to the store ceiling (16 MiB).
+const OUT_MAX: u64 = 16 << 20;
+
+/// One instance: the URL's options, the kept sessions of its pooled connections, the dataset it opened.
+pub struct MysqlStore {
+    opts: Opts,
+    kept: Kept,
+    facts: Facts,
+    /// The most request bytes one entry accepts (`input_budget`).
+    budget: usize,
+    /// The canonical bag `open` converted an older one to; `settled` states it back to core.
+    canonical: Option<Zeroizing<Vec<u8>>>,
+}
+
+fn opts_of(url: &str) -> Result<Opts, Fail> {
+    Opts::parse(url).map_err(|e| Fail::refused_because(refused::R_CONFIG, e.0))
+}
+
+/// The gate's text when core cannot seal the store's recoverable credentials.
+fn not_admitted(n: u64) -> String {
+    format!(
+        "CONFIG: this store holds {n} recoverable credentials and core could not admit sealing them; nothing \
+         was written"
+    )
+}
+
+impl MysqlStore {
+    /// One connection for one entry.
+    async fn connect(&self, h: &'static Host) -> Result<Conn, Fail> {
+        Conn::open(h, &self.opts, &self.kept)
+            .await
+            .map_err(crate::wire::Error::into_fail)
+    }
+}
+
+impl Open for MysqlStore {
+    async fn open(h: &'static Host, config: ChainBytes) -> Result<Self, Fail> {
+        let settled = config.with(settings::settle)?;
+        for line in &settled.report {
+            h.log(level::WARN, line);
+        }
+        let opts = opts_of(&settled.url)?;
+        let kept = Kept::new();
+        let mut conn = Conn::open(h, &opts, &kept)
+            .await
+            .map_err(crate::wire::Error::into_fail)?;
+        let facts = start(&mut conn, h).await;
+        conn.release(&kept).await;
+        Ok(MysqlStore {
+            opts,
+            kept,
+            facts: facts?,
+            budget: settled.budget,
+            canonical: settled.canonical,
+        })
+    }
+
+    fn settled(&self, w: &mut Out<'_>) -> Result<(), Full> {
+        match &self.canonical {
+            Some(bag) => settled::config(w, bag),
+            None => Ok(()),
+        }
+    }
+
+    fn check(_h: &Host, config: &[u8], ends: &mut Endpoints<'_>) -> Result<(), Fail> {
+        let settled = settings::settle(config)?;
+        let opts = opts_of(&settled.url)?;
+        // The one endpoint this config will OPEN, exactly as the OPEN states it.
+        let tls = if opts.tls {
+            need_flag::TLS_INBAND
+        } else {
+            need_flag::TLS_NONE
+        };
+        ends.open(&opts.dial, tls, egress::OPERATOR_INFRASTRUCTURE);
+        Ok(())
+    }
+
+    fn describe(d: &mut Describe<'_>) {
+        // The URL carries the login: the operator may write it as a secret reference (core hands `open` the
+        // resolved text). No fact bits: a network store is neither ephemeral nor blocking.
+        d.schema(SETTINGS_SCHEMA).ref_path("/url").max_out(OUT_MAX);
+    }
+}
+
+/// The open's work on its one connection: the server posture, the data step (gated by the host's
+/// `migrate_admit`), then the native tables and the marker as the step left them.
+async fn start(conn: &mut Conn, h: &'static Host) -> Result<Facts, Fail> {
+    schema::posture(conn)
+        .await
+        .map_err(crate::wire::Error::into_fail)?;
+    let crypto: &dyn Crypto = h;
+    let gate = |n: u64| h.migrate_admit(n).map_err(|_| not_admitted(n));
+    let done = migrate::data(conn, crypto, &gate)
+        .await
+        .map_err(migrate::fail_of)?;
+    if done.arm != Arm::Current {
+        h.log(level::INFO, &done.report());
+    }
+    schema::inspect_current(conn)
+        .await
+        .map_err(crate::wire::Error::into_fail)
+}
+
+impl Store for MysqlStore {
+    async fn read(&self, h: &'static Host, req: ChainBytes) -> Result<Reply, Fail> {
+        let request = req.with(|bytes| ReadReq::decode(bytes, self.budget))?;
+        let mut reply = Reply::new();
+        let mut conn = self.connect(h).await?;
+        let done = engine::read(&mut conn, h, &self.facts, &request, &mut reply).await;
+        conn.release(&self.kept).await;
+        done.map(|()| reply)
+    }
+
+    async fn scan(&self, h: &'static Host, req: ChainBytes) -> Result<Reply, Fail> {
+        let request = req.with(|bytes| ScanReq::decode(bytes, self.budget))?;
+        let mut reply = Reply::new();
+        let mut conn = self.connect(h).await?;
+        let done = engine::scan(&mut conn, h, &self.facts, &request, &mut reply).await;
+        conn.release(&self.kept).await;
+        done.map(|()| reply)
+    }
+
+    async fn commit(&self, h: &'static Host, cand: ChainBytes) -> Result<Reply, Fail> {
+        // The candidate's fingerprint: the digest of exactly what core sent. A retry of the same candidate is the
+        // same bytes, so an equal sequence with an equal fingerprint replays its recorded verdict.
+        let request = cand.with(|bytes| {
+            let digest = h
+                .digest(busbar_plugin_abi::host::Hash::Sha256, bytes)
+                .map_err(Fail::from)?;
+            let fp = <[u8; 32]>::try_from(digest.as_slice()).map_err(|_| {
+                Fail::failed_because(
+                    busbar_plugin_abi::fail::failed::F_INTERNAL,
+                    "the host's SHA-256 is not 32 bytes",
+                )
+            })?;
+            CommitReq::decode(bytes, fp, self.budget)
+        })?;
+        let mut reply = Reply::new();
+        let mut conn = self.connect(h).await?;
+        let done = engine::commit(&mut conn, h, &self.facts, &request, &mut reply).await;
+        conn.release(&self.kept).await;
+        done.map(|()| reply)
+    }
+
+    async fn clock(&self, h: &'static Host, dataset: ChainBytes) -> Result<Reply, Fail> {
+        let dataset = dataset.with(|bytes| engine::decode_dataset(bytes, self.budget))?;
+        let mut reply = Reply::new();
+        let mut conn = self.connect(h).await?;
+        let done = engine::clock(&mut conn, &self.facts, dataset, &mut reply).await;
+        conn.release(&self.kept).await;
+        done.map(|()| reply)
+    }
+
+    fn info(&self, _h: &Host, out: &mut Out<'_>) -> Result<(), Fail> {
+        use busbar_plugin_abi::records::Writer as _;
+        out.put_pod(store::tag::INFO, &self.facts.info_rec())?;
+        Ok(())
+    }
+}
+
+busbar_plugin_abi::plugin!(
+    Store,
+    MysqlStore,
+    former_names: "mysql,busbar-store-mysql-plugin"
+);

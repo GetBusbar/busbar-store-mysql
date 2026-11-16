@@ -54,18 +54,14 @@ verifies the server against its trust store (`advanced.tls`: a private CA under
 `verify: pin`). A server that does not offer TLS fails the connect (BUSBAR-3142), which prints the
 line that would accept plaintext; nothing, the login included, is sent in clear first.
 `ssl-mode=DISABLED` is plaintext, which busbar's host decides on (busbar 1.6.0 admits it only with
-the instance's explicit `insecure_transport: { accept: plaintext, reason: "..." }`); until core
-judges this store's dials, the store itself keeps a plaintext login off a host that is not loopback
-(BUSBAR-3146). `ssl-mode=PREFERRED` is refused as opportunistic (BUSBAR-3142). A unix socket
+the instance's explicit `insecure_transport: { accept: plaintext, reason: "..." }`); core's transport verdict judges this store's dials, so the store keeps no plaintext rule of its own (`check` states the one endpoint it will open and whether it asks for TLS in band). `ssl-mode=PREFERRED` is refused as opportunistic (BUSBAR-3142). A unix socket
 (`socket=`) carries no TLS: it is plaintext, and a verifying `ssl-mode` on it is refused. Over TLS
-or a socket, `caching_sha2_password` full authentication sends the password as is. The SDK
-captures the DSN password before public URL parsing
-and constructs complete sealed authentication packets. With `caching_sha2_password`, full
+or a socket, `caching_sha2_password` full authentication sends the password as is. The URL arrives resolved from core (the `url` position is a reference position) and its password is held only in a wiped buffer; the scrambles are the host's SHA-1 and SHA-256, and the RSA step is the host's. With `caching_sha2_password`, full
 authentication over plaintext TCP requires `server_public_key_sha256=<64 hex digits>`, the SHA-256
 of the server public key's DER. A mismatched key is refused before the encrypted response is sent.
 An operator-selected `socket=` URL permits full authentication over that local connection.
 `mysql_native_password` and fast `caching_sha2_password` authentication keep their scramble responses;
-`mysql_old_password` and `mysql_clear_password` retain their explicit operator switches.
+`mysql_clear_password` keeps its explicit operator switch (`enable_cleartext_plugin=true`, and only over TLS or a socket). `mysql_old_password` is gone: `secure_auth=false` is refused.
 
 ### Design notes
 
@@ -203,18 +199,14 @@ Configured under the `mysql` module name. Every settings refusal starts
 |---|---|---|---|
 | `url` | string | none (required) | `mysql://user:pass@host:3306/db`, or `socket=` for a unix socket; accepts `{env:}`/`{file:}` references |
 
-Any other key is refused; a settings value that is not a JSON object, or a `url` that is not a
-string, is refused naming the field or JSON type, without quoting its value. Host-lent secret
-markers are captured through the SDK settings parser, as are literal DSNs. A server that cannot be reached fails the load as `mysql store: failed to connect: ...`.
+`input_budget` (integer, optional, default 67108864) is the most request bytes one call accepts. `open` accepts a 1.5.5 bag too: every key other than `url` is dropped with one report line naming it, `input_budget` is added, and the converted bag is stated back to core (`settled`); a bag that is already current settles to nothing. A settings value that is not a JSON object, or a `url` that is not a string, is refused as config naming the field or JSON type, without quoting its value. A server that cannot be reached fails the open (FAILED, unavailable).
 
-URL parameters honoured: `user`, `password`, `host`, `port`, `socket`, `db_name`, `compress`,
-`secure_auth`, `enable_cleartext_plugin`, `server_public_key_sha256`, `ssl-mode` (`REQUIRED`, `VERIFY_CA`, `VERIFY_IDENTITY`, `DISABLED`; absent = verified TLS), `tcp_connect_timeout_ms`,
-`max_allowed_packet`. A DSN may name its password once, in userinfo or `password=`.
+URL parameters honoured: `user`, `host`, `port`, `socket`, `db_name`, `enable_cleartext_plugin`, `server_public_key_sha256`, `ssl-mode` (`REQUIRED`, `VERIFY_CA`, `VERIFY_IDENTITY`, `DISABLED`; absent = verified TLS), `max_allowed_packet`. The password goes in userinfo (percent-encoded).
 
 URL parameters REFUSED (never silently ignored), each naming the parameter as "is not supported":
-`pool_min`, `pool_max` (the store keeps 8 connections over the host's connector), `prefer_socket`,
+`pool_min`, `pool_max` (the host's connector owns the pool), `prefer_socket`,
 `reset_connection`, `check_health`, `tcp_keepalive_time_ms`, `tcp_keepalive_probe_interval_secs`,
-`tcp_keepalive_probe_count`, `tcp_user_timeout_ms`, `stmt_cache_size`, and every TLS parameter
+`tcp_keepalive_probe_count`, `tcp_user_timeout_ms`, `tcp_connect_timeout_ms`, `stmt_cache_size`, `compress`, `secure_auth=false`, and every TLS parameter
 other than `ssl-mode` (`ssl`, `tls*`, `require_ssl`, `verify_ca`, `verify_identity`, ...): TLS is set with `ssl-mode` alone.
 A URL error never echoes the password; a database stamped with a newer schema than this build is
 refused at open.
@@ -243,7 +235,7 @@ account (`BUSBAR_TEST_MYSQL_ROOT_PASSWORD`, default `busbar`).
 
 ### Status
 
-Built against busbar 1.6.0's `Store` interface (the neutral `PlaneRecord` verbs). MariaDB compatibility is
+Built on the MIN-3 SDK (`busbar-plugin-abi`): the store kind's neutral `read`, `scan`, `commit`, `clock` and `info` primitives (ABI-MIN3-INTERFACE §8.1, STORE-TRANSACTIONS §2.5 M1). MariaDB compatibility is
 validated by schema/query design (standard SQL, no MySQL-8-only syntax used) but not yet exercised
 against a live MariaDB container in this repo's test suite — flagged as a follow-up, not a
 guarantee. MySQL 8 is the fully tested target.
