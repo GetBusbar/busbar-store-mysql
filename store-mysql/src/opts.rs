@@ -285,6 +285,50 @@ mod tests {
         assert!(e.0.contains("TLS is not supported over a unix socket"));
     }
 
+    /// TRANSPORT-SECURITY-POLICY 5 and 8 mysql P arm: the ssl-mode to ENDPOINT table `check` declares. No ssl-mode and
+    /// the verifying modes are TLS_INBAND for every host, loopback included; DISABLED is TLS_NONE; `socket=` is a
+    /// `unix:` dest with TLS_NONE.
+    #[test]
+    fn the_ssl_mode_table_states_each_endpoint_mode() {
+        use busbar_plugin_abi::need::need_flag::{TLS_INBAND, TLS_NONE};
+        for (url, dial, tls) in [
+            ("mysql://u:p@db.internal/d", "db.internal:3306", TLS_INBAND),
+            (
+                "mysql://u:p@db.internal/d?ssl-mode=REQUIRED",
+                "db.internal:3306",
+                TLS_INBAND,
+            ),
+            (
+                "mysql://u:p@db.internal/d?ssl-mode=VERIFY_CA",
+                "db.internal:3306",
+                TLS_INBAND,
+            ),
+            (
+                "mysql://u:p@db.internal/d?ssl_mode=verify_identity",
+                "db.internal:3306",
+                TLS_INBAND,
+            ),
+            ("mysql://u:p@127.0.0.1/d", "127.0.0.1:3306", TLS_INBAND),
+            (
+                "mysql://u:p@db.internal/d?ssl-mode=DISABLED",
+                "db.internal:3306",
+                TLS_NONE,
+            ),
+            (
+                "mysql://u:p@h/d?socket=/run/mysqld.sock",
+                "unix:/run/mysqld.sock",
+                TLS_NONE,
+            ),
+        ] {
+            let o = Opts::parse(url).unwrap_or_else(|e| panic!("{url}: {e}"));
+            assert_eq!(
+                (o.dial.as_str(), crate::door::tls_of(&o)),
+                (dial, tls),
+                "{url}"
+            );
+        }
+    }
+
     #[test]
     fn a_refusal_never_quotes_the_url() {
         for url in [

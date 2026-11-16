@@ -91,11 +91,7 @@ impl Open for MysqlStore {
         let settled = settings::settle(config)?;
         let opts = opts_of(&settled.url)?;
         // The one endpoint this config will OPEN, exactly as the OPEN states it.
-        let tls = if opts.tls {
-            need_flag::TLS_INBAND
-        } else {
-            need_flag::TLS_NONE
-        };
+        let tls = tls_of(&opts);
         ends.open(&opts.dial, tls, egress::OPERATOR_INFRASTRUCTURE);
         Ok(())
     }
@@ -124,6 +120,17 @@ async fn start(conn: &mut Conn, h: &'static Host) -> Result<Facts, Fail> {
     schema::inspect_current(conn)
         .await
         .map_err(crate::wire::Error::into_fail)
+}
+
+/// The TLS mode the OPEN states: in band (the SSL-request packet, then the host's verified upgrade) for no `ssl-mode`
+/// and for REQUIRED, VERIFY_CA and VERIFY_IDENTITY; none for DISABLED and for a `socket=` (`unix:` dest). Core judges
+/// each; the store keeps no loopback, unix or plaintext rule.
+pub(crate) fn tls_of(opts: &Opts) -> u32 {
+    if opts.tls {
+        need_flag::TLS_INBAND
+    } else {
+        need_flag::TLS_NONE
+    }
 }
 
 impl Store for MysqlStore {
