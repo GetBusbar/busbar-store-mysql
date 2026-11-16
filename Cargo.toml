@@ -60,9 +60,9 @@ large_futures = "deny"
 [workspace.dependencies]
 # The sanctioned fast map hasher (ruling 311).
 foldhash = "0.2"
-busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "91c94d029793b15ed41bb2316ba291be21505fe3" }
+busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "f03d03fbccf3c410eb296ec2381a52abd00a66cf" }
 # The plugin test facade (SDK-SAFE-TEST-HOST): the members one busbar test dependency, dev-only.
-busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "91c94d029793b15ed41bb2316ba291be21505fe3" }
+busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "f03d03fbccf3c410eb296ec2381a52abd00a66cf" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"
@@ -165,6 +165,10 @@ ulid = "1"
 # mysql_common 0.35.5 plus the codec buffer-wiping patch, caller-owned codec buffers (CodecSource/
 # CodecSink, so packets live in SecureVec) and the hash_323 exports (DEPENDENCY-LADDER
 # F8), upstream PRs pending.
+# The one crypto backend busbar-crypto names by URL, taken from the same core commit as the pin.
+[patch.'https://github.com/GetBusbar/busbar']
+busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "f03d03fbccf3c410eb296ec2381a52abd00a66cf" }
+
 [patch.crates-io]
 # Dependency patches are effective only at the consuming workspace root; the same forks busbar's root patches in.
 aws-lc-sys = { git = "https://github.com/MattJackson/aws-lc-sys", rev = "3469edb189e0cc2fab40e88f551713a828a5d867" }
