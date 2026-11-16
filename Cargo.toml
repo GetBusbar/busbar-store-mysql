@@ -60,9 +60,9 @@ large_futures = "deny"
 [workspace.dependencies]
 # The sanctioned fast map hasher (ruling 311).
 foldhash = "0.2"
-busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "263c05ea64afdf2e3168727951e5a54727612a48" }
+busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "cd493ba1bf99c9bbad9bd7975f79e1fd946d55e3" }
 # The plugin test facade (SDK-SAFE-TEST-HOST): the members one busbar test dependency, dev-only.
-busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "263c05ea64afdf2e3168727951e5a54727612a48" }
+busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "cd493ba1bf99c9bbad9bd7975f79e1fd946d55e3" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"
