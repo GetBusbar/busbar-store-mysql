@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Normal native primitive persistence. Opening never invokes the legacy migrator.
+//! Normal native primitive persistence. Opening runs the store's own data step first
+//! (`crate::migrate`): a 1.5.5 store is converted in place, an empty one created behind the stub.
 
 // busbar:request-path
 #[cfg_attr(
@@ -35,25 +36,9 @@ mod bootstrap;
         clippy::allow_attributes_without_reason
     )
 )]
-mod empty_origin;
-// busbar:request-path
-#[cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
 mod native;
 mod schema;
+pub(crate) use schema::NATIVE_DDL;
 
 use busbar_contract::abi::host::conn::connector::{
     Need, DIRECTION_OUTBOUND, EGRESS_OPERATOR_INFRASTRUCTURE, KEEP_NAMED,
@@ -102,10 +87,9 @@ busbar_contract::store_v4_door!(
     needs: NEEDS,
     extensions: EXTENSIONS,
     settings_schema: busbar_contract::abi::mechanism::call::Blob::json(include_bytes!("settings.schema.json")),
+    migrate: busbar_contract::abi::sdk::migrate::Migrator<crate::migrate::Settings>,
     former_names: &["busbar-store-mysql-plugin"],
 );
 
-#[cfg(test)]
-mod bootstrap_native_tests;
 #[cfg(test)]
 mod native_tests;

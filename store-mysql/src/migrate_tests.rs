@@ -549,7 +549,10 @@ fn a_resume_whose_key_was_removed_is_refused_and_completes_once_it_is_back() {
     STOP.with(|s| s.set(None));
     assert_eq!(crashed.unwrap_err(), "test crash at rename");
     let left = image(&db);
-    let refused = step(&db, &|_| Err("CONFIG: the key is gone".to_owned())).unwrap_err();
+    let refused = step(&db, &|_: u64| -> Result<(), String> {
+        Err("CONFIG: the key is gone".to_owned())
+    })
+    .unwrap_err();
     assert_eq!(refused, "CONFIG: the key is gone");
     assert_eq!(image(&db), left);
     let done = step(&db, &admit).unwrap();

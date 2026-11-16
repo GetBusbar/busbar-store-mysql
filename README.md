@@ -132,54 +132,54 @@ the column and never the value. Widths are in bytes for `VARBINARY`/`TEXT` and c
 ## Versioning
 
 This is v1.6.0, built against busbar 1.6.0 (pinned in `.busbar-ref`). The crates
-`busbar-store-mysql` and `busbar-store-mysql-plugin` carry the same version, and the database schema
-version this build creates is **7** (`store_meta.schema_version`).
+`busbar-store-mysql` and `busbar-store-mysql-plugin` carry the same version, and the native store
+format this build writes is **2** (the marker in `busbar_v4_meta`).
 
-## Upgrading an existing database
+## Upgrading from busbar 1.5.5
 
-Upgrades are IN PLACE on boot, under a server-wide `GET_LOCK` named for the database: exactly one
-connection migrates, every other open waits (30 s) and is then refused naming the holder rather than
-serve a half-migrated schema. A migration marker (`store_meta.migrating_to`) makes a crashed migration
-resume on the next open. A database stamped with a NEWER schema than this build is refused.
+The store upgrades itself in place, as the first thing its open does (MIGRATE-ON-BOOT §5,
+`store-mysql/src/migrate.rs`). A current store costs one read of its native marker
+(`busbar_v4_meta`) and nothing else. A marker from a newer busbar is refused (NEWER), an older
+pre-release one is refused (UNSUPPORTED), and an unreadable one is refused (UNKNOWN).
 
-The released schema versions 1, 2 and 3 upgrade directly to **7**. The v1 billable-request
-backfill and v2 group-collation repair run before the common upgrade. Development schema 6 and schemas above v7 are refused.
+Without a marker the store reads its database once and takes one arm:
 
-The upgrade adds five nullable key columns, `usage_metering.priced_from_ms`, and the neutral
-record tables. It makes keys byte-exact, permits revoked credentials to hold no secret, scrubs
-already-revoked secrets with a published revision, and removes the metering-to-key foreign key.
-It preserves each metering cell's recorded attribution, widens pricing versions to 256 bytes
-and model names to 1088 bytes, and resumes interrupted DDL. Unrelated application tables,
-including tables named `tasks`, are preserved. The largest complete primary key is 2812 bytes,
-within the supported InnoDB 3072-byte limit.
+- **fresh** (an empty database): the 1.5.5 stub goes in under `store_meta`, then the native tables
+  and the marker.
+- **migrate** (`store_meta.schema_version` 3, the eight v1.0.6 tables): under
+  `GET_LOCK('busbar.migrate:<database hash>', 10)` it checks for live 1.5.5 connections (any other
+  connection on the database, idle or not, under the same user; grant `PROCESS` to see other
+  users), preflights the whole conversion read-only, asks core to admit any recoverable SigV4
+  secrets, checks again, and in one atomic `RENAME TABLE` moves the eight tables to
+  `busbar155_*` and puts the stub in as `store_meta`. One InnoDB transaction then writes the R0
+  rows under the import namespace, verifies them both ways against `busbar155_*`, and writes the
+  marker.
+- **resume** / **fresh-resume**: a run stopped after its RENAME finishes from there on the next
+  start. A run stopped before it starts again. Either way the result is the same.
 
-Schema v7 widens the ten quantity columns to `DECIMAL(39,0)` with nonnegative i128
-bounds. Parameters and results use exact integer decimal bytes; no floating-point conversion
-is involved. Existing schema-v5 quantities already contain micro-units and remain unchanged.
-Versions 0–4 contain whole units: after widening, the migration multiplies only their
-quantities by 1,000,000. Every released `u64` whole-unit quantity fits the new range. The
-whole-unit ceiling is 170,141,183,460,469,231,731,687,303,715,884; larger values refuse startup.
-Request and billable-request counters remain unscaled. Quantity preflight, conversion,
-`store_meta.quantity_format=i128-scale6-v1`, and the v7 stamp commit together; interrupted
-DDL resumes and failed conversions leave quantities unchanged. A v7 database missing the
-format marker is refused. Do not lower version markers or manually reinterpret micro-units
-as whole units. Keep a pre-upgrade backup; rollback needs that backup and its matching binary.
+A schema below 3 is refused: start busbar 1.5.5 once on the database, stop it, then start 1.6.0.
+Tables a 1.5.5 node recreates after the RENAME are quarantined as `busbar16_orphan_<t>_<ts>`. If
+one holds a row, every start is refused until you reconcile it and drop it.
 
-The plugin attests `busbar.store.count-scale=6` and `busbar.store.count-range=i128`.
-Quantity JSON uses exact numeric tokens. New writes use scale 6; scale-0 inputs are checked
-and normalized. Ordinary signed usage refunds floor at zero, including the most negative
-i128 delta. Explicit corrections accept only nonnegative replacement totals and apply their
-expected-value checks transactionally; an invalid correction leaves no effect or receipt.
+The stub (`store_meta` with the CHECK `busbar_migrated_to_1_6`) makes 1.5.5's own open fail
+before it writes anything. The server must enforce CHECK constraints (MySQL 8.0.16+, MariaDB
+10.2.1+).
 
-The one-time `store_meta.usage_request_totals_v1=1` migration also runs on existing v5
-stores. In one transaction it consolidates each window's historical request/billable totals
-into the empty-model total row, saturating each aggregate at `u64::MAX`, and clears those
-counter fields on other model rows. It preserves every model quantity and open-unit count,
-including quantities whose model name is empty. This makes subsequent signed refunds and
-saturation operate on the same total returned by reads. The marker commits with the
-conversion; interrupted attempts roll back and retry on the next open. The existing ledger
-lock serializes conversion with current writers and other booters. Older processes must be
-stopped because they do not enforce this representation or migration marker.
+**Rollback to 1.5.5.** Stop every 1.6.0 node, then, in this order:
+
+```sql
+DROP TABLE busbar_v4_meta;          -- the native marker first, or the store is served as current
+DROP TABLE busbar_v4_records, busbar_v4_slots;
+DROP TABLE store_meta;              -- the stub
+RENAME TABLE busbar155_store_meta TO store_meta, busbar155_store_sequence TO store_sequence,
+  busbar155_api_keys TO api_keys, busbar155_credentials TO credentials,
+  busbar155_usage_windows TO usage_windows, busbar155_usage_metering TO usage_metering,
+  busbar155_audit_log TO audit_log, busbar155_denylist TO denylist;
+```
+
+Writes made under 1.6.0 are not carried back. The next 1.6.0 start migrates the database again.
+**If the marker is not dropped first, 1.6.0 serves the store as current and never reads what
+1.5.5 wrote after the rollback.**
 
 ## Config
 
