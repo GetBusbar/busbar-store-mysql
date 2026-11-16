@@ -28,4 +28,7 @@ mod sql;
 /// The MySQL client over the host's connection Needs.
 mod wire;
 
+/// The package name the data-step report names.
+pub(crate) const NAME: &str = "busbar-store-mysql";
+
 pub use door::{MysqlStore, PLUGIN};

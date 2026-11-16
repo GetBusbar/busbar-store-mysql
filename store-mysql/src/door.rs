@@ -149,8 +149,7 @@ impl Store for MysqlStore {
         // The candidate's fingerprint: the digest of exactly what core sent. A retry of the same candidate is the
         // same bytes, so an equal sequence with an equal fingerprint replays its recorded verdict.
         let request = cand.with(|bytes| {
-            let digest = h
-                .digest(busbar_plugin_abi::host::Hash::Sha256, bytes)
+            let digest = HostExt::digest(h, busbar_plugin_abi::host::Hash::Sha256, bytes)
                 .map_err(Fail::from)?;
             let fp = <[u8; 32]>::try_from(digest.as_slice()).map_err(|_| {
                 Fail::failed_because(

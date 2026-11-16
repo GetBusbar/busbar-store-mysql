@@ -908,7 +908,7 @@ async fn convert(c: &mut Conn, crypto: &dyn Crypto) -> Result<([u64; 8], [u64; 8
 /// VERIFY both ways (§A5): (i) nothing invented, every IMPORT row re-derived from its source row
 /// by a keyed point query, byte for byte; (ii) nothing dropped, per tag the folds equal the
 /// source's own count, and the usage heads equal its sums. Returns `source_rows` per tag.
-async fn verify(c: &mut Conn, pass: &Pass) -> Result<[u64; 8], String> {
+async fn verify(c: &mut Conn, pass: &Pass<'_>) -> Result<[u64; 8], String> {
     let refuse = |what: String| {
         format!("VERIFY: {what}; the upgrade was rolled back, and the next start converts again")
     };

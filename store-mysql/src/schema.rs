@@ -126,7 +126,7 @@ pub(crate) async fn posture(conn: &mut Conn) -> Result<()> {
             "SELECT @@SESSION.sql_mode, @@GLOBAL.innodb_flush_log_at_trx_commit, @@GLOBAL.log_bin, \
              @@GLOBAL.sync_binlog, @@SESSION.binlog_format",
         )
-        .await
+        .await?
         .ok_or(Error::Protocol("the server answered no posture row"))?;
     if !mode.split(',').any(|m| m == "STRICT_ALL_TABLES") {
         return Err(refuse(
