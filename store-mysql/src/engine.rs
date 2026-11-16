@@ -1,0 +1,923 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! THE ENGINE: `read`, `scan`, `commit` and `clock` over InnoDB (IF §8.1). A store is a driver: it runs M1
+//! (STORE-TRANSACTIONS §2.5) and reports facts. It decodes no control record and knows no writer, epoch or
+//! closure; core fences, judges and retries. Each request is decoded to owned values first (nothing borrowed from
+//! the request crosses a Need), then run on one connection.
+//!
+//! Locking (§2.6 mysql): every transaction of `read` and `commit` runs under READ COMMITTED (so there are no gap
+//! locks) and starts with M1 step 0: the namespaces it touches, once each in byte order, locked through their row
+//! in `busbar_v4_locks`, shared for a reader or a condition, exclusive for a writer. A namespace's first use
+//! inserts its lock row; a shared lock that finds no row takes the exclusive one (a locking read of a missing key
+//! locks nothing under READ COMMITTED). Slot rows (G1) live in `busbar_v4_slots`, never in the records, so a read
+//! or scan of `SLOT_NS` sees an ordinary empty namespace. Generation records (G2) are records of
+//! `GENERATION_NS`, written only here and never by a mutation. A `scan` is one consistent-snapshot read-only
+//! transaction, so its generation and its rows agree.
+
+use std::collections::{BTreeSet, HashMap};
+
+use busbar_plugin_abi::fail::{failed, refused, Fail};
+use busbar_plugin_abi::kinds::store::plumbing::{
+    self as slot, CommitErr, CommitSlot, Judgement, SlotRow, Use, Verdict,
+};
+use busbar_plugin_abi::records::{tag, Rec, RecErr, Records, Reply, Writer};
+use busbar_plugin_abi::store as wire;
+use zeroize::Zeroizing;
+
+use crate::schema::Facts;
+use crate::wire::{Conn, Crypto, Error, Params, Value};
+
+type Result<T, E = Fail> = std::result::Result<T, E>;
+
+/// The key batch a `scan` and a range delete walk a namespace in.
+const FETCH_ROWS: usize = 128;
+/// The most keys one value statement asks for.
+const VALUE_BATCH: usize = 64;
+/// The byte target of one key batch (only changes batching: a larger first key is still fetched).
+const BATCH_BYTES: u64 = 8 * 1024 * 1024;
+
+const READ_COMMITTED: &str = "SET TRANSACTION ISOLATION LEVEL READ COMMITTED";
+const LOCK_X: &str = "INSERT INTO busbar_v4_locks VALUES(?) ON DUPLICATE KEY UPDATE ns=ns";
+const LOCK_S: &str = "SELECT ns FROM busbar_v4_locks WHERE ns=? LOCK IN SHARE MODE";
+const GET: &str =
+    "SELECT raw_key,value FROM busbar_v4_records WHERE namespace=? AND address_hash=?";
+const PUT: &str = "INSERT INTO busbar_v4_records(namespace,address_hash,raw_key,value) VALUES(?,?,?,?) ON DUPLICATE KEY UPDATE value=VALUES(value)";
+const DELETE: &str = "DELETE FROM busbar_v4_records WHERE namespace=? AND address_hash=?";
+const SLOT_FIRST_USE: &str =
+    "INSERT INTO busbar_v4_slots VALUES(?,?,0,REPEAT(0x00,32),0,0) ON DUPLICATE KEY UPDATE seq=seq";
+const SLOT_LOCK: &str =
+    "SELECT seq,fp,verdict,observed FROM busbar_v4_slots WHERE writer=? AND slot=? FOR UPDATE";
+const SLOT_RECORD: &str =
+    "UPDATE busbar_v4_slots SET seq=?,fp=?,verdict=?,observed=? WHERE writer=? AND slot=?";
+const SLOT_CLOSE: &str = "DELETE FROM busbar_v4_slots WHERE writer=?";
+const CLOCK: &str = "SELECT TIMESTAMPDIFF(SECOND,'1970-01-01 00:00:00',UTC_TIMESTAMP())";
+const LENGTHS: [&str; 2] = [
+    "SELECT address_hash,OCTET_LENGTH(raw_key) FROM busbar_v4_records WHERE namespace=? ORDER BY address_hash LIMIT ?",
+    "SELECT address_hash,OCTET_LENGTH(raw_key) FROM busbar_v4_records WHERE namespace=? AND address_hash>? ORDER BY address_hash LIMIT ?",
+];
+const KEYS: [&str; 2] = [
+    "SELECT address_hash,raw_key FROM busbar_v4_records WHERE namespace=? ORDER BY address_hash LIMIT ?",
+    "SELECT address_hash,raw_key FROM busbar_v4_records WHERE namespace=? AND address_hash>? ORDER BY address_hash LIMIT ?",
+];
+
+fn db(e: Error) -> Fail {
+    e.into_fail()
+}
+
+fn invalid(text: &'static str) -> Fail {
+    Fail::refused_because(refused::R_INVALID, text)
+}
+
+fn limit() -> Fail {
+    Fail::failed(failed::F_LIMIT)
+}
+
+fn corrupt() -> Fail {
+    Fail::failed_because(
+        failed::F_INTERNAL,
+        "the mysql store's state is inconsistent",
+    )
+}
+
+// ---- decoding ----
+
+/// The next record, skipping the generic `METRIC` records any request may carry.
+fn next<'a>(recs: &mut Records<'a>) -> Result<Option<Rec<'a>>> {
+    loop {
+        match recs.next_rec() {
+            None => return Ok(None),
+            Some(Err(e)) => return Err(e.into()),
+            Some(Ok(rec)) if rec.tag == tag::METRIC => {}
+            Some(Ok(rec)) => return Ok(Some(rec)),
+        }
+    }
+}
+
+/// The next record, which must carry `want`.
+fn one<'a>(recs: &mut Records<'a>, want: u16) -> Result<Rec<'a>> {
+    let rec = next(recs)?.ok_or(RecErr::Truncated)?;
+    if rec.tag == want {
+        Ok(rec)
+    } else {
+        Err(RecErr::Unknown(rec.tag).into())
+    }
+}
+
+/// Nothing may follow.
+fn end(recs: &mut Records<'_>) -> Result<()> {
+    match next(recs)? {
+        None => Ok(()),
+        Some(rec) => Err(RecErr::Unknown(rec.tag).into()),
+    }
+}
+
+fn admit(request: &[u8], budget: usize) -> Result<()> {
+    if request.len() > budget {
+        return Err(invalid("request exceeds the configured input_budget"));
+    }
+    Ok(())
+}
+
+/// Whether the observation satisfies the guard; flags outside the two bounds are a malformed request.
+fn permits(guard: &wire::TimeGuard, now: u64) -> Result<bool> {
+    if guard.flags & !(wire::TIME_NOT_BEFORE | wire::TIME_BEFORE) != 0 {
+        return Err(RecErr::Size.into());
+    }
+    let lower = guard.flags & wire::TIME_NOT_BEFORE == 0 || now >= guard.not_before;
+    let upper = guard.flags & wire::TIME_BEFORE == 0 || now < guard.before;
+    Ok(lower && upper)
+}
+
+fn bind(facts: &Facts, dataset: [u8; 16]) -> Result<()> {
+    if dataset == facts.dataset {
+        Ok(())
+    } else {
+        Err(invalid(
+            "request names a dataset this instance did not open",
+        ))
+    }
+}
+
+/// A `read` request, owned.
+pub(crate) struct ReadReq {
+    dataset: [u8; 16],
+    guard: wire::TimeGuard,
+    addresses: Vec<([u8; 16], Vec<u8>)>,
+}
+
+impl ReadReq {
+    pub(crate) fn decode(req: &[u8], budget: usize) -> Result<Self> {
+        admit(req, budget)?;
+        let mut recs = Records::new(req);
+        let head = one(&mut recs, wire::tag::READ_HEAD)?.pod::<wire::ReadHead>()?;
+        let mut addresses = Vec::new();
+        while let Some(rec) = next(&mut recs)? {
+            if rec.tag != wire::tag::ADDRESS {
+                return Err(RecErr::Unknown(rec.tag).into());
+            }
+            let (address, key) = rec.pod_tail::<wire::AddressRec>()?;
+            addresses.push((address.namespace, key.to_vec()));
+        }
+        Ok(ReadReq {
+            dataset: head.dataset,
+            guard: head.guard,
+            addresses,
+        })
+    }
+}
+
+/// A `scan` request, owned.
+pub(crate) struct ScanReq {
+    dataset: [u8; 16],
+    namespace: [u8; 16],
+    max_rows: usize,
+    max_bytes: usize,
+    generation: u64,
+    allow_change: bool,
+    pinned: bool,
+    prefix: Vec<u8>,
+    after: Option<Vec<u8>>,
+}
+
+impl ScanReq {
+    pub(crate) fn decode(req: &[u8], budget: usize) -> Result<Self> {
+        admit(req, budget)?;
+        let mut recs = Records::new(req);
+        let head = one(&mut recs, wire::tag::SCAN_HEAD)?.pod::<wire::ScanHead>()?;
+        let prefix = one(&mut recs, wire::tag::SCAN_PREFIX)?.body.to_vec();
+        let after = if head.flags & wire::SCAN_FLAG_AFTER != 0 {
+            Some(one(&mut recs, wire::tag::SCAN_AFTER)?.body.to_vec())
+        } else {
+            None
+        };
+        end(&mut recs)?;
+        if head.flags
+            & !(wire::SCAN_FLAG_AFTER | wire::SCAN_FLAG_GENERATION | wire::SCAN_FLAG_ALLOW_CHANGE)
+            != 0
+        {
+            return Err(RecErr::Size.into());
+        }
+        let allow_change = head.flags & wire::SCAN_FLAG_ALLOW_CHANGE != 0;
+        let pinned = head.flags & wire::SCAN_FLAG_GENERATION != 0;
+        let max_rows = usize::try_from(head.max_rows).unwrap_or(usize::MAX);
+        let max_bytes = usize::try_from(head.max_bytes).unwrap_or(usize::MAX);
+        if max_rows == 0 || max_bytes == 0 || (!allow_change && after.is_some() && !pinned) {
+            return Err(invalid(
+                "a scan needs a nonzero page and, when continued, the generation it started at",
+            ));
+        }
+        Ok(ScanReq {
+            dataset: head.dataset,
+            namespace: head.namespace,
+            max_rows,
+            max_bytes,
+            generation: head.generation,
+            allow_change,
+            pinned,
+            prefix,
+            after,
+        })
+    }
+}
+
+/// One decoded FENCE or PREDICATE.
+pub(crate) struct Cond {
+    ns: [u8; 16],
+    tag: u32,
+    key: Vec<u8>,
+    expected: Zeroizing<Vec<u8>>,
+}
+
+/// One decoded MUTATION.
+pub(crate) struct Mutn {
+    ns: [u8; 16],
+    tag: u32,
+    key: Vec<u8>,
+    value: Zeroizing<Vec<u8>>,
+    exact_length: u64,
+}
+
+/// A `commit` candidate, owned.
+pub(crate) struct CommitReq {
+    dataset: [u8; 16],
+    writer: [u8; 16],
+    guard: wire::TimeGuard,
+    slot: CommitSlot,
+    fences: Vec<Cond>,
+    predicates: Vec<Cond>,
+    mutations: Vec<Mutn>,
+    /// The candidate's fingerprint: the digest of exactly what core sent.
+    fp: [u8; 32],
+}
+
+impl CommitReq {
+    pub(crate) fn decode(req: &[u8], fp: [u8; 32], budget: usize) -> Result<Self> {
+        admit(req, budget)?;
+        let c = slot::decode_commit(Records::new(req)).map_err(|e| match e {
+            CommitErr::Fault(e) => Fail::from(e),
+            CommitErr::Refused => invalid(
+                "a commit names a slot below 65,536 with a sequence of 1 or more, or the self-fenced slot with 0",
+            ),
+        })?;
+        let cond = |c: &slot::Cond<'_>| Cond {
+            ns: c.namespace,
+            tag: c.tag,
+            key: c.key.to_vec(),
+            expected: Zeroizing::new(c.expected.to_vec()),
+        };
+        Ok(CommitReq {
+            dataset: c.head.id.dataset,
+            writer: c.head.id.writer,
+            guard: c.head.guard,
+            slot: c.head.slot,
+            fences: c.head.fences.iter().map(cond).collect(),
+            predicates: c.predicates.iter().map(cond).collect(),
+            mutations: c
+                .mutations
+                .iter()
+                .map(|m| Mutn {
+                    ns: m.namespace,
+                    tag: m.tag,
+                    key: m.key.to_vec(),
+                    value: Zeroizing::new(m.value.to_vec()),
+                    exact_length: m.exact_length,
+                })
+                .collect(),
+            fp,
+        })
+    }
+}
+
+/// A `clock` request: the dataset, 16 bytes.
+pub(crate) fn decode_dataset(req: &[u8], budget: usize) -> Result<[u8; 16]> {
+    admit(req, budget)?;
+    req.try_into().map_err(|_| invalid("a dataset is 16 bytes"))
+}
+
+// ---- statements ----
+
+fn hash_parts(crypto: &dyn Crypto, namespace: &[u8; 16], key: &[u8]) -> Result<[u8; 32]> {
+    let mut cat = Vec::with_capacity(16 + key.len());
+    cat.extend_from_slice(namespace);
+    cat.extend_from_slice(key);
+    let digest = crypto
+        .digest(busbar_plugin_abi::host::Hash::Sha256, &cat)
+        .map_err(db)?;
+    <[u8; 32]>::try_from(digest.as_slice())
+        .map_err(|_| Fail::failed_because(failed::F_INTERNAL, "the host's SHA-256 is not 32 bytes"))
+}
+
+fn check_key(crypto: &dyn Crypto, namespace: &[u8; 16], digest: &[u8], key: &[u8]) -> Result<()> {
+    if hash_parts(crypto, namespace, key)?.as_slice() != digest {
+        return Err(corrupt());
+    }
+    Ok(())
+}
+
+/// M1 step 0: take each namespace's lock row, in the order given (byte order, each once).
+async fn lock_namespaces(conn: &mut Conn, order: &[([u8; 16], bool)]) -> Result<()> {
+    for (ns, exclusive) in order {
+        let taken = if *exclusive {
+            false
+        } else {
+            let held: Option<Vec<u8>> = conn
+                .exec_first(LOCK_S, (ns.as_slice(),))
+                .await
+                .map_err(db)?;
+            held.is_some()
+        };
+        if !taken {
+            conn.exec_drop(LOCK_X, (ns.as_slice(),)).await.map_err(db)?;
+        }
+    }
+    Ok(())
+}
+
+async fn get(
+    conn: &mut Conn,
+    crypto: &dyn Crypto,
+    namespace: &[u8; 16],
+    key: &[u8],
+) -> Result<Option<Zeroizing<Vec<u8>>>> {
+    let hash = hash_parts(crypto, namespace, key)?;
+    let row: Option<(Vec<u8>, Vec<u8>)> = conn
+        .exec_first(GET, (namespace.as_slice(), hash.as_slice()))
+        .await
+        .map_err(db)?;
+    match row {
+        None => Ok(None),
+        Some((stored, value)) => {
+            let value = Zeroizing::new(value);
+            if stored != key {
+                return Err(corrupt());
+            }
+            Ok(Some(value))
+        }
+    }
+}
+
+async fn put(
+    conn: &mut Conn,
+    crypto: &dyn Crypto,
+    namespace: &[u8; 16],
+    key: &[u8],
+    value: &[u8],
+) -> Result<()> {
+    let hash = hash_parts(crypto, namespace, key)?;
+    conn.exec_drop(PUT, (namespace.as_slice(), hash.as_slice(), key, value))
+        .await
+        .map_err(db)
+}
+
+async fn delete(
+    conn: &mut Conn,
+    crypto: &dyn Crypto,
+    namespace: &[u8; 16],
+    key: &[u8],
+) -> Result<()> {
+    let hash = hash_parts(crypto, namespace, key)?;
+    conn.exec_drop(DELETE, (namespace.as_slice(), hash.as_slice()))
+        .await
+        .map_err(db)
+}
+
+async fn clock_now(conn: &mut Conn) -> Result<u64> {
+    // UTC_TIMESTAMP is statement-time; no caller wall clock enters the decision.
+    let now: Option<u64> = conn.query_first(CLOCK).await.map_err(db)?;
+    now.ok_or_else(corrupt)
+}
+
+/// The generation of `namespace`: the nonzero record `commit` keeps for it, or 0 when it was never mutated.
+async fn generation(conn: &mut Conn, crypto: &dyn Crypto, namespace: &[u8; 16]) -> Result<u64> {
+    match get(conn, crypto, &wire::GENERATION_NS, namespace).await? {
+        None => Ok(0),
+        Some(bytes) => {
+            let bytes: [u8; 8] = bytes.as_slice().try_into().map_err(|_| corrupt())?;
+            match u64::from_le_bytes(bytes) {
+                0 => Err(corrupt()),
+                n => Ok(n),
+            }
+        }
+    }
+}
+
+/// One condition against the state as it is now (a condition on `GENERATION_NS` names the namespace whose
+/// generation record it reads: the plain lookup, since the record sits in that namespace).
+async fn condition_holds(conn: &mut Conn, crypto: &dyn Crypto, c: &Cond) -> Result<bool> {
+    let current = get(conn, crypto, &c.ns, &c.key).await?;
+    Ok(slot::holds(
+        c.tag,
+        &c.expected,
+        current.as_deref().map(Vec::as_slice),
+    ))
+}
+
+/// The next batch of a namespace's keys after the hash `after`, in hash order.
+async fn key_batch(
+    conn: &mut Conn,
+    namespace: &[u8; 16],
+    after: Option<&[u8]>,
+) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    let at = usize::from(after.is_some());
+    let params = |rows: usize| -> Params {
+        let mut values = vec![Value::Bytes(namespace.to_vec())];
+        if let Some(cursor) = after {
+            values.push(Value::Bytes(cursor.to_vec()));
+        }
+        values.push(Value::UInt(rows as u64));
+        Params::Positional(values)
+    };
+    // Inspect only fixed-size hashes and key lengths first, so a batch of individually legal large keys never
+    // overflows the response budget. The byte target only changes batching: even a larger first key is fetched.
+    let lengths: Vec<(Vec<u8>, u64)> = conn
+        .exec(LENGTHS[at], params(FETCH_ROWS))
+        .await
+        .map_err(db)?;
+    if lengths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (mut fetch, mut size) = (0usize, 0u64);
+    for (_, length) in lengths {
+        let next = size.saturating_add(length).saturating_add(256);
+        if fetch != 0 && next > BATCH_BYTES {
+            break;
+        }
+        fetch += 1;
+        size = next;
+    }
+    conn.exec(KEYS[at], params(fetch)).await.map_err(db)
+}
+
+// ---- the four methods ----
+
+/// `clock`: the authoritative UTC for the dataset, as one CLOCK record.
+pub(crate) async fn clock(
+    conn: &mut Conn,
+    facts: &Facts,
+    dataset: [u8; 16],
+    out: &mut Reply,
+) -> Result<()> {
+    bind(facts, dataset)?;
+    let observed_at = clock_now(conn).await?;
+    out.put_pod(
+        wire::tag::CLOCK,
+        &wire::ClockRec {
+            observed_at,
+            authority: facts.clock_authority,
+        },
+    )?;
+    Ok(())
+}
+
+/// `read`: READ_DONE, then one VALUE per ADDRESS in order (none when the time guard fails).
+pub(crate) async fn read(
+    conn: &mut Conn,
+    crypto: &dyn Crypto,
+    facts: &Facts,
+    req: &ReadReq,
+    out: &mut Reply,
+) -> Result<()> {
+    bind(facts, req.dataset)?;
+    let order = slot::prelude_order(
+        req.addresses
+            .iter()
+            .map(|(ns, key)| (ns, key.as_slice(), Use::Read)),
+    );
+    conn.query_drop(READ_COMMITTED).await.map_err(db)?;
+    let mut tx = conn.start_transaction().await.map_err(db)?;
+    lock_namespaces(&mut tx, &order).await?;
+    let mut values = Vec::with_capacity(req.addresses.len());
+    for (ns, key) in &req.addresses {
+        values.push(get(&mut tx, crypto, ns, key).await?);
+    }
+    let observed_at = clock_now(&mut tx).await?;
+    tx.commit().await.map_err(db)?;
+    let done = |code| wire::ReadDone {
+        code,
+        _r: 0,
+        observed_at,
+        authority: facts.clock_authority,
+    };
+    if !permits(&req.guard, observed_at)? {
+        out.put_pod(wire::tag::READ_DONE, &done(wire::READ_TIME_GUARD_FAILED))?;
+        return Ok(());
+    }
+    out.put_pod(wire::tag::READ_DONE, &done(wire::READ_VALUES))?;
+    for value in &values {
+        match value {
+            Some(value) => {
+                out.put_pod_tail(wire::tag::VALUE, &wire::ValueRec { found: 1, _r: 0 }, value)?
+            }
+            None => out.put_pod(wire::tag::VALUE, &wire::ValueRec { found: 0, _r: 0 })?,
+        }
+    }
+    Ok(())
+}
+
+fn select_key(selected: &mut BTreeSet<Vec<u8>>, key: Vec<u8>, req: &ScanReq, keep: usize) {
+    if key.starts_with(&req.prefix)
+        && req
+            .after
+            .as_deref()
+            .is_none_or(|after| key.as_slice() > after)
+    {
+        selected.insert(key);
+        if selected.len() > keep {
+            selected.pop_last();
+        }
+    }
+}
+
+/// `scan`: SCAN_DONE, ROW* (at most `max_rows`, at most `max_bytes` of key plus value), NEXT when more remain.
+///
+/// The hash index is independent of raw-key order: the page is chosen by visiting the whole namespace in one
+/// snapshot and keeping only the lowest `max_rows + 1` matching keys.
+pub(crate) async fn scan(
+    conn: &mut Conn,
+    crypto: &dyn Crypto,
+    facts: &Facts,
+    req: &ScanReq,
+    out: &mut Reply,
+) -> Result<()> {
+    bind(facts, req.dataset)?;
+    let keep = req.max_rows.checked_add(1).ok_or_else(limit)?;
+    let mut tx = conn.start_snapshot().await.map_err(db)?;
+    let current = generation(&mut tx, crypto, &req.namespace).await?;
+    if !req.allow_change && req.pinned && req.generation != current {
+        tx.rollback().await.map_err(db)?;
+        out.put_pod(
+            wire::tag::SCAN_DONE,
+            &wire::ScanDone {
+                code: wire::SCAN_STALE,
+                continuation: wire::SCAN_EXHAUSTED,
+                generation: current,
+            },
+        )?;
+        return Ok(());
+    }
+    let mut selected = BTreeSet::new();
+    let mut cursor: Option<Vec<u8>> = None;
+    loop {
+        let batch = key_batch(&mut tx, &req.namespace, cursor.as_deref()).await?;
+        if batch.is_empty() {
+            break;
+        }
+        for (digest, key) in batch {
+            check_key(crypto, &req.namespace, &digest, &key)?;
+            cursor = Some(digest);
+            select_key(&mut selected, key, req, keep);
+        }
+    }
+    let keys: Vec<Vec<u8>> = selected.into_iter().collect();
+    let fetch = keys.len().min(req.max_rows);
+    let mut more = keys.len() > fetch;
+    let mut page: Vec<(Vec<u8>, Zeroizing<Vec<u8>>)> = Vec::with_capacity(fetch);
+    let mut used = 0usize;
+    'page: for chunk in keys[..fetch].chunks(VALUE_BATCH) {
+        let mut hashes = Vec::with_capacity(chunk.len());
+        let mut marks = String::new();
+        let mut params = vec![Value::Bytes(req.namespace.to_vec())];
+        for key in chunk {
+            let hash = hash_parts(crypto, &req.namespace, key)?;
+            params.push(Value::Bytes(hash.to_vec()));
+            hashes.push(hash);
+            marks.push_str(if marks.is_empty() { "?" } else { ",?" });
+        }
+        let sql = format!(
+            "SELECT raw_key,value FROM busbar_v4_records WHERE namespace=? AND address_hash IN ({marks})"
+        );
+        let rows: Vec<(Vec<u8>, Vec<u8>)> =
+            tx.exec(sql, Params::Positional(params)).await.map_err(db)?;
+        let mut values: HashMap<Vec<u8>, Zeroizing<Vec<u8>>> = HashMap::with_capacity(rows.len());
+        for (key, value) in rows {
+            values.insert(key, Zeroizing::new(value));
+        }
+        for key in chunk {
+            let value = values.remove(key).ok_or_else(corrupt)?;
+            let size = key.len().checked_add(value.len()).ok_or_else(limit)?;
+            if size > req.max_bytes - used {
+                more = true;
+                break 'page;
+            }
+            used += size;
+            page.push((key.clone(), value));
+        }
+    }
+    if more && page.is_empty() {
+        return Err(invalid(
+            "one row is larger than the scan's max_bytes, so no page can hold it",
+        ));
+    }
+    tx.commit().await.map_err(db)?;
+    out.put_pod(
+        wire::tag::SCAN_DONE,
+        &wire::ScanDone {
+            code: wire::SCAN_PAGE,
+            continuation: if more {
+                wire::SCAN_CONTINUE
+            } else {
+                wire::SCAN_EXHAUSTED
+            },
+            generation: current,
+        },
+    )?;
+    for (key, value) in &page {
+        let head = wire::RowRec {
+            key_len: u32::try_from(key.len()).map_err(|_| limit())?,
+            _r: 0,
+        };
+        let mut tail = Zeroizing::new(Vec::with_capacity(key.len() + value.len()));
+        tail.extend_from_slice(key);
+        tail.extend_from_slice(value);
+        out.put_pod_tail(wire::tag::ROW, &head, &tail)?;
+    }
+    if more {
+        if let Some((last, _)) = page.last() {
+            out.put(wire::tag::NEXT, last)?;
+        }
+    }
+    Ok(())
+}
+
+async fn lock_slot(conn: &mut Conn, writer: &[u8; 16], index: u32) -> Result<Option<SlotRow>> {
+    let row: Option<(u64, Vec<u8>, u8, i64)> = conn
+        .exec_first(SLOT_LOCK, (writer.as_slice(), index))
+        .await
+        .map_err(db)?;
+    // A seq-0 first-use placeholder has no verdict and reads as a never-used slot; a corrupt row is never
+    // treated as absent.
+    row.map(|(seq, fp, verdict, observed)| {
+        if seq == 0 {
+            return Ok(None);
+        }
+        Ok(Some(SlotRow {
+            seq,
+            fp: fp.as_slice().try_into().map_err(|_| corrupt())?,
+            verdict: Verdict::from_u8(verdict).map_err(|_| corrupt())?,
+            observed: u64::try_from(observed).map_err(|_| corrupt())?,
+        }))
+    })
+    .transpose()
+    .map(Option::flatten)
+}
+
+async fn record_slot(
+    conn: &mut Conn,
+    writer: &[u8; 16],
+    index: u32,
+    seq: u64,
+    fp: &[u8; 32],
+    verdict: Verdict,
+    observed: u64,
+) -> Result<()> {
+    let observed = i64::try_from(observed).map_err(|_| corrupt())?;
+    conn.exec_drop(
+        SLOT_RECORD,
+        (
+            seq,
+            fp.as_slice(),
+            verdict.to_u8(),
+            observed,
+            writer.as_slice(),
+            index,
+        ),
+    )
+    .await
+    .map_err(db)
+}
+
+/// `commit`: STORE-TRANSACTIONS §2.5 M1, one InnoDB transaction.
+pub(crate) async fn commit(
+    conn: &mut Conn,
+    crypto: &dyn Crypto,
+    facts: &Facts,
+    req: &CommitReq,
+    out: &mut Reply,
+) -> Result<()> {
+    // Step 1: bind to the opened dataset (the slot fields were validated by the decode).
+    bind(facts, req.dataset)?;
+    let answer = |code: u32, observed_at: u64| wire::Committed {
+        code,
+        _r: 0,
+        observed_at,
+        authority: facts.clock_authority,
+    };
+    conn.query_drop(READ_COMMITTED).await.map_err(db)?;
+    let mut tx = conn.start_transaction().await.map_err(db)?;
+    // Step 0: the lock set, then the slot record if slotted.
+    let order = slot::prelude_order(
+        req.fences
+            .iter()
+            .chain(&req.predicates)
+            .map(|c| (&c.ns, c.key.as_slice(), Use::Condition))
+            .chain(
+                req.mutations
+                    .iter()
+                    .map(|m| (&m.ns, m.key.as_slice(), Use::Mutation)),
+            ),
+    );
+    lock_namespaces(&mut tx, &order).await?;
+    let slotted = match req.slot {
+        CommitSlot::Slotted { slot: index, seq } => Some((index, seq)),
+        CommitSlot::SelfFenced => None,
+    };
+    if let Some((index, seq)) = slotted {
+        tx.exec_drop(SLOT_FIRST_USE, (req.writer.as_slice(), index))
+            .await
+            .map_err(db)?;
+        // Step 2: replay, STALE and OPID_CONFLICT each write nothing.
+        let row = lock_slot(&mut tx, &req.writer, index).await?;
+        let early = match slot::judge(row.as_ref(), seq, &req.fp) {
+            Judgement::Fresh => None,
+            Judgement::Stale => Some(answer(wire::COMMIT_STALE, clock_now(&mut tx).await?)),
+            Judgement::OpIdConflict => Some(answer(
+                wire::COMMIT_OPID_CONFLICT,
+                clock_now(&mut tx).await?,
+            )),
+            Judgement::Replay => Some(row.ok_or_else(corrupt)?.replay(facts.clock_authority)),
+        };
+        if let Some(committed) = early {
+            tx.rollback().await.map_err(db)?;
+            out.put_pod(wire::tag::COMMITTED, &committed)?;
+            return Ok(());
+        }
+    }
+    let now = clock_now(&mut tx).await?;
+    // Step 3: fences. Any failure answers FENCED and writes nothing, not even the slot record.
+    for fence in &req.fences {
+        if !condition_holds(&mut tx, crypto, fence).await? {
+            tx.rollback().await.map_err(db)?;
+            out.put_pod(wire::tag::COMMITTED, &answer(wire::COMMIT_FENCED, now))?;
+            return Ok(());
+        }
+    }
+    // Step 4: the time guard, then the predicates, are the verdict. Every evaluated verdict is recorded.
+    let mut verdict = if permits(&req.guard, now)? {
+        None
+    } else {
+        Some(Verdict::TimeGuard)
+    };
+    if verdict.is_none() {
+        for predicate in &req.predicates {
+            if !condition_holds(&mut tx, crypto, predicate).await? {
+                verdict = Some(Verdict::Conflict);
+                break;
+            }
+        }
+    }
+    if let Some(verdict) = verdict {
+        if let Some((index, seq)) = slotted {
+            record_slot(&mut tx, &req.writer, index, seq, &req.fp, verdict, now).await?;
+        }
+        tx.commit().await.map_err(db)?;
+        out.put_pod(wire::tag::COMMITTED, &answer(verdict.code(), now))?;
+        return Ok(());
+    }
+    // Step 5: apply the mutations in order (a SLOT_NS DeleteRange is G1's per-writer delete), bump each mutated
+    // namespace's generation, write the slot record.
+    let mut mutated: BTreeSet<[u8; 16]> = BTreeSet::new();
+    for m in &req.mutations {
+        mutated.insert(m.ns);
+        match m.tag {
+            wire::MUTATION_PUT => put(&mut tx, crypto, &m.ns, &m.key, &m.value).await?,
+            wire::MUTATION_DELETE => delete(&mut tx, crypto, &m.ns, &m.key).await?,
+            wire::MUTATION_DELETE_RANGE if m.ns == wire::SLOT_NS => {
+                // The decode guarantees a 16-byte writer prefix (G2).
+                let writer: [u8; 16] = m.key.as_slice().try_into().map_err(|_| corrupt())?;
+                tx.exec_drop(SLOT_CLOSE, (writer.as_slice(),))
+                    .await
+                    .map_err(db)?;
+            }
+            wire::MUTATION_DELETE_RANGE => delete_range(&mut tx, crypto, m).await?,
+            _ => return Err(corrupt()),
+        }
+    }
+    for ns in &mutated {
+        let next = generation(&mut tx, crypto, ns)
+            .await?
+            .checked_add(1)
+            .ok_or_else(|| invalid("a namespace's generation counter is exhausted"))?;
+        put(
+            &mut tx,
+            crypto,
+            &wire::GENERATION_NS,
+            ns,
+            &next.to_le_bytes(),
+        )
+        .await?;
+    }
+    if let Some((index, seq)) = slotted {
+        record_slot(
+            &mut tx,
+            &req.writer,
+            index,
+            seq,
+            &req.fp,
+            Verdict::Applied,
+            now,
+        )
+        .await?;
+    }
+    tx.commit().await.map_err(db)?;
+    out.put_pod(wire::tag::COMMITTED, &answer(wire::COMMIT_APPLIED, now))?;
+    Ok(())
+}
+
+/// A `DeleteRange`: every record of the namespace whose key starts with `m.key` and is `exact_length` long.
+async fn delete_range(conn: &mut Conn, crypto: &dyn Crypto, m: &Mutn) -> Result<()> {
+    let mut cursor: Option<Vec<u8>> = None;
+    loop {
+        let batch = key_batch(conn, &m.ns, cursor.as_deref()).await?;
+        if batch.is_empty() {
+            return Ok(());
+        }
+        for (digest, key) in batch {
+            check_key(crypto, &m.ns, &digest, &key)?;
+            if key.starts_with(&m.key) && key.len() as u64 == m.exact_length {
+                conn.exec_drop(DELETE, (m.ns.as_slice(), digest.as_slice()))
+                    .await
+                    .map_err(db)?;
+            }
+            cursor = Some(digest);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read_request(budget: usize, with_address: bool) -> Result<ReadReq> {
+        let mut buf = Reply::new();
+        buf.put_pod(
+            wire::tag::READ_HEAD,
+            &wire::ReadHead {
+                dataset: [1; 16],
+                guard: wire::TimeGuard {
+                    flags: 0,
+                    _r: 0,
+                    not_before: 0,
+                    before: 0,
+                },
+            },
+        )
+        .unwrap();
+        if with_address {
+            buf.put_pod_tail(
+                wire::tag::ADDRESS,
+                &wire::AddressRec { namespace: [2; 16] },
+                b"key",
+            )
+            .unwrap();
+        }
+        ReadReq::decode(buf.as_bytes(), budget)
+    }
+
+    #[test]
+    fn a_read_decodes_to_owned_addresses_and_the_budget_refuses_a_large_request() {
+        let req = read_request(usize::MAX, true).unwrap();
+        assert_eq!(req.dataset, [1; 16]);
+        assert_eq!(req.addresses, vec![([2; 16], b"key".to_vec())]);
+        let e = read_request(8, true).err().unwrap();
+        assert_eq!(e.code(), refused::R_INVALID);
+    }
+
+    #[test]
+    fn a_request_for_another_dataset_is_refused() {
+        let facts = Facts {
+            dataset: [9; 16],
+            atomic_domain: [2; 16],
+            clock_authority: [3; 16],
+            physical_version: 3,
+        };
+        assert_eq!(
+            bind(&facts, [1; 16]).unwrap_err().code(),
+            refused::R_INVALID
+        );
+        assert!(bind(&facts, [9; 16]).is_ok());
+    }
+
+    #[test]
+    fn a_time_guard_bounds_are_half_open_and_unknown_flags_are_malformed() {
+        let guard = |flags, not_before, before| wire::TimeGuard {
+            flags,
+            _r: 0,
+            not_before,
+            before,
+        };
+        let both = guard(wire::TIME_NOT_BEFORE | wire::TIME_BEFORE, 10, 20);
+        assert_eq!(
+            [9, 10, 19, 20].map(|now| permits(&both, now).unwrap()),
+            [false, true, true, false]
+        );
+        assert!(permits(&guard(0, 0, 0), 0).unwrap());
+        assert!(permits(&guard(8, 0, 0), 0).is_err());
+    }
+
+    #[test]
+    fn a_dataset_is_exactly_sixteen_bytes() {
+        assert!(decode_dataset(&[0; 16], usize::MAX).is_ok());
+        assert!(decode_dataset(&[0; 15], usize::MAX).is_err());
+    }
+}

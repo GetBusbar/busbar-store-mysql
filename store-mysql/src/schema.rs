@@ -1,0 +1,354 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! THE NATIVE TABLES, their marker and their admission (STORE-TRANSACTIONS §2.6, physical_version 3). The
+//! store's own data step (`crate::migrate`) creates them, idempotently, before the open admits them here.
+//!
+//! `busbar_v4_meta` holds the marker: one row whose `facts` are this dataset's identity (dataset,
+//! atomic domain, clock authority), its physical version and its durability, written last, in the transaction
+//! that completes the data step. `busbar_v4_records` holds the records (the address is hashed to a fixed-size
+//! primary key; the raw key rides beside it), `busbar_v4_slots` the per-(writer, slot) rows (G1), and
+//! `busbar_v4_locks` one row per namespace: the lock a namespace's readers (shared) and writers (exclusive) take
+//! under READ COMMITTED, so there are no gap locks (M1 step 0).
+
+use busbar_plugin_abi::fail::{refused, Fail};
+use busbar_plugin_abi::store as wire;
+
+use crate::wire::{Conn, Error, Result};
+
+/// `InfoRec.physical_version` of this build's datasets (r39: 3; 1 is the receipt era and 2 the r7 slot era).
+pub(crate) const PHYSICAL_VERSION: u32 = 3;
+/// The receipt-era refusal (`physical_version` 1), the one text every store gives for it.
+pub(crate) const RECEIPT_ERA_REFUSAL: &str =
+    "pre-release receipt-era dataset; recreate it or re-run the 1.5.5 migration";
+/// Any earlier 1.6.0 store format (2: the r7 slot era, without epoch rows).
+pub(crate) const PRE_RELEASE_REFUSAL: &str =
+    "pre-release dataset from an earlier 1.6.0 store format; recreate it or re-run the 1.5.5 migration";
+
+pub(crate) const META: &str = "busbar_v4_meta";
+pub(crate) const RECORDS: &str = "busbar_v4_records";
+pub(crate) const SLOTS: &str = "busbar_v4_slots";
+pub(crate) const LOCKS: &str = "busbar_v4_locks";
+
+/// The native tables, created empty and idempotently (MySQL DDL commits on its own): the data step's fresh,
+/// migrate and resume arms all run them; the marker row is written last.
+pub(crate) const NATIVE_DDL: [&str; 4] = [
+    "CREATE TABLE IF NOT EXISTS busbar_v4_meta (k BINARY(1) NOT NULL PRIMARY KEY, facts BINARY(64) NOT NULL, ready BINARY(1) NOT NULL) ENGINE=InnoDB",
+    "CREATE TABLE IF NOT EXISTS busbar_v4_records (namespace BINARY(16) NOT NULL, address_hash BINARY(32) NOT NULL, raw_key LONGBLOB NOT NULL, value LONGBLOB NOT NULL, PRIMARY KEY(namespace,address_hash)) ENGINE=InnoDB",
+    "CREATE TABLE IF NOT EXISTS busbar_v4_slots(writer BINARY(16) NOT NULL, slot INT UNSIGNED NOT NULL, seq BIGINT UNSIGNED NOT NULL, fp BINARY(32) NOT NULL, verdict TINYINT UNSIGNED NOT NULL, observed BIGINT NOT NULL, PRIMARY KEY(writer, slot)) ENGINE=InnoDB",
+    "CREATE TABLE IF NOT EXISTS busbar_v4_locks(ns BINARY(16) NOT NULL PRIMARY KEY) ENGINE=InnoDB",
+];
+
+// ---- the marker's facts ----
+
+/// What the marker states about this dataset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Facts {
+    pub(crate) dataset: [u8; 16],
+    pub(crate) atomic_domain: [u8; 16],
+    pub(crate) clock_authority: [u8; 16],
+    pub(crate) physical_version: u32,
+}
+
+/// The fixed size of the encoded facts (the `facts BINARY(64)` column).
+pub(crate) const FACTS_SIZE: usize = 64;
+const PREFIX: [u8; 8] = [b'B', b'S', b'P', b'4', 1, 0, 0, 0];
+/// The durability byte: acknowledged on authoritative local storage (`DUR_LOCAL`).
+const DURABLE_LOCAL: u8 = 1;
+
+impl Facts {
+    /// `prefix(8) | dataset(16) | atomic_domain(16) | clock_authority(16) | physical_version u32 LE | durability
+    /// u8 | 3 zero bytes`. Identities are never all zero (a zero identity reads as absent).
+    pub(crate) fn encode(&self) -> Option<[u8; FACTS_SIZE]> {
+        if self.dataset == [0; 16]
+            || self.atomic_domain == [0; 16]
+            || self.clock_authority == [0; 16]
+            || self.physical_version == 0
+        {
+            return None;
+        }
+        let mut bytes = [0; FACTS_SIZE];
+        bytes[..8].copy_from_slice(&PREFIX);
+        bytes[8..24].copy_from_slice(&self.dataset);
+        bytes[24..40].copy_from_slice(&self.atomic_domain);
+        bytes[40..56].copy_from_slice(&self.clock_authority);
+        bytes[56..60].copy_from_slice(&self.physical_version.to_le_bytes());
+        bytes[60] = DURABLE_LOCAL;
+        Some(bytes)
+    }
+
+    /// Strict: any other length, prefix, durability or padding is `None`.
+    pub(crate) fn decode(bytes: &[u8]) -> Option<Facts> {
+        let bytes: &[u8; FACTS_SIZE] = bytes.try_into().ok()?;
+        if bytes[..8] != PREFIX || bytes[60] != DURABLE_LOCAL || bytes[61..] != [0; 3] {
+            return None;
+        }
+        let id = |at: usize| -> [u8; 16] {
+            let mut out = [0; 16];
+            out.copy_from_slice(&bytes[at..at + 16]);
+            out
+        };
+        let facts = Facts {
+            dataset: id(8),
+            atomic_domain: id(24),
+            clock_authority: id(40),
+            physical_version: u32::from_le_bytes([bytes[56], bytes[57], bytes[58], bytes[59]]),
+        };
+        (facts.dataset != [0; 16]
+            && facts.atomic_domain != [0; 16]
+            && facts.clock_authority != [0; 16]
+            && facts.physical_version != 0)
+            .then_some(facts)
+    }
+
+    /// The `info` answer's record.
+    pub(crate) fn info_rec(&self) -> wire::InfoRec {
+        wire::InfoRec {
+            dataset: self.dataset,
+            atomic_domain: self.atomic_domain,
+            clock_authority: self.clock_authority,
+            physical_version: self.physical_version,
+            durability: wire::DUR_LOCAL,
+        }
+    }
+}
+
+fn refuse(text: &'static str) -> Error {
+    Error::Verdict(Fail::refused_because(refused::R_CONFIG, text))
+}
+
+/// The server posture the store's durability claim rests on (STORE-TRANSACTIONS §2.6 mysql, §8 item 20): strict
+/// mode, a durable redo log flush, a synced binlog, and (READ COMMITTED commits) a binlog format InnoDB accepts
+/// under it.
+pub(crate) async fn posture(conn: &mut Conn) -> Result<()> {
+    let (mode, flush, binlog, sync, format): (String, u64, u64, u64, Option<String>) = conn
+        .query_first(
+            "SELECT @@SESSION.sql_mode, @@GLOBAL.innodb_flush_log_at_trx_commit, @@GLOBAL.log_bin, \
+             @@GLOBAL.sync_binlog, @@SESSION.binlog_format",
+        )
+        .await
+        .ok_or(Error::Protocol("the server answered no posture row"))?;
+    if !mode.split(',').any(|m| m == "STRICT_ALL_TABLES") {
+        return Err(refuse(
+            "the mysql server is not in a strict sql_mode: busbar sets STRICT_ALL_TABLES per session, \
+             so a server that refuses it cannot hold the store",
+        ));
+    }
+    if flush != 1 {
+        return Err(refuse(
+            "the mysql server does not flush its redo log on every commit: set \
+             innodb_flush_log_at_trx_commit=1",
+        ));
+    }
+    if binlog != 0 && sync != 1 {
+        return Err(refuse(
+            "the mysql server's binary log is not synced on every commit: set sync_binlog=1",
+        ));
+    }
+    if binlog != 0
+        && format
+            .as_deref()
+            .is_some_and(|f| f.eq_ignore_ascii_case("STATEMENT"))
+    {
+        return Err(refuse(
+            "the mysql server logs statements (binlog_format=STATEMENT), which InnoDB refuses under READ \
+             COMMITTED: use ROW or MIXED",
+        ));
+    }
+    Ok(())
+}
+
+/// The ordinary open, after the data step left a current native store: the native tables and the marker exactly
+/// as created.
+pub(crate) async fn inspect_current(conn: &mut Conn) -> Result<Facts> {
+    for table in [META, RECORDS, SLOTS, LOCKS] {
+        verify(conn, table).await?;
+    }
+    let rows: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = conn
+        .query("SELECT k,facts,ready FROM busbar_v4_meta LIMIT 2")
+        .await?;
+    let [(key, facts, ready)] = rows.as_slice() else {
+        return Err(refuse(
+            "the native marker busbar_v4_meta does not hold exactly one row",
+        ));
+    };
+    if key != &[1] || ready != &[1] {
+        return Err(refuse("the native marker busbar_v4_meta is not complete"));
+    }
+    let facts = Facts::decode(facts)
+        .ok_or_else(|| refuse("the native marker busbar_v4_meta cannot be read"))?;
+    if facts.physical_version != PHYSICAL_VERSION {
+        return Err(refuse(
+            "the native marker's physical version is not this build's",
+        ));
+    }
+    Ok(facts)
+}
+
+/// One native table is the table this store created, column for column and index for index.
+pub(crate) async fn verify(conn: &mut Conn, table: &str) -> Result<()> {
+    let engine: Option<String> = conn
+        .exec_first(
+            "SELECT ENGINE FROM information_schema.tables WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND TABLE_TYPE='BASE TABLE'",
+            (table,),
+        )
+        .await?;
+    if engine.as_deref() != Some("InnoDB") {
+        return Err(refuse("a native table is missing or is not InnoDB"));
+    }
+    let constraints: Vec<(String, String)> = conn
+        .exec(
+            "SELECT CONSTRAINT_NAME,CONSTRAINT_TYPE FROM information_schema.table_constraints WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?",
+            (table,),
+        )
+        .await?;
+    if constraints != vec![("PRIMARY".to_owned(), "PRIMARY KEY".to_owned())] {
+        return Err(refuse(
+            "a native table carries a constraint this store did not create",
+        ));
+    }
+    let columns: Vec<(String, String, String, String, Option<String>, String)> = conn
+        .exec(
+            "SELECT COLUMN_NAME,COLUMN_TYPE,IS_NULLABLE,COLUMN_KEY,COLUMN_DEFAULT,EXTRA FROM information_schema.columns WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? ORDER BY ORDINAL_POSITION",
+            (table,),
+        )
+        .await?;
+    let expected: Vec<(&str, &str, &str)> = match table {
+        META => vec![
+            ("k", "binary(1)", "PRI"),
+            ("facts", "binary(64)", ""),
+            ("ready", "binary(1)", ""),
+        ],
+        RECORDS => vec![
+            ("namespace", "binary(16)", "PRI"),
+            ("address_hash", "binary(32)", "PRI"),
+            ("raw_key", "longblob", ""),
+            ("value", "longblob", ""),
+        ],
+        SLOTS => vec![
+            ("writer", "binary(16)", "PRI"),
+            ("slot", "int unsigned", "PRI"),
+            ("seq", "bigint unsigned", ""),
+            ("fp", "binary(32)", ""),
+            ("verdict", "tinyint unsigned", ""),
+            ("observed", "bigint", ""),
+        ],
+        LOCKS => vec![("ns", "binary(16)", "PRI")],
+        _ => return Err(refuse("an unknown native table")),
+    };
+    if columns.len() != expected.len()
+        || columns
+            .iter()
+            .zip(expected)
+            .any(|((name, ty, null, key, default, extra), (n, t, k))| {
+                name != n
+                    || integer_type(ty) != t
+                    || null != "NO"
+                    || key != k
+                    || default.is_some()
+                    || !extra.is_empty()
+            })
+    {
+        return Err(refuse(
+            "a native table's columns are not the ones this store created",
+        ));
+    }
+    let indexes: Vec<(String, u64, u64, String, Option<u64>, String)> = conn
+        .exec(
+            "SELECT INDEX_NAME,NON_UNIQUE,SEQ_IN_INDEX,COLUMN_NAME,SUB_PART,INDEX_TYPE FROM information_schema.statistics WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? ORDER BY INDEX_NAME,SEQ_IN_INDEX",
+            (table,),
+        )
+        .await?;
+    let pk: Vec<&str> = match table {
+        META => vec!["k"],
+        RECORDS => vec!["namespace", "address_hash"],
+        LOCKS => vec!["ns"],
+        _ => vec!["writer", "slot"],
+    };
+    if indexes.len() != pk.len()
+        || indexes.iter().zip(pk).enumerate().any(
+            |(i, ((name, nonunique, seq, col, partial, kind), expected))| {
+                name != "PRIMARY"
+                    || *nonunique != 0
+                    || *seq != i as u64 + 1
+                    || col != expected
+                    || partial.is_some()
+                    || kind != "BTREE"
+            },
+        )
+    {
+        return Err(refuse(
+            "a native table's indexes are not the ones this store created",
+        ));
+    }
+    Ok(())
+}
+
+/// MySQL before 8.0.19 and MariaDB report integer display widths (`int(10) unsigned`); the width is not part of
+/// the type.
+fn integer_type(column_type: &str) -> String {
+    match (column_type.find('('), column_type.find(')')) {
+        (Some(open), Some(close)) if open < close && column_type[..open].ends_with("int") => {
+            format!("{}{}", &column_type[..open], &column_type[close + 1..])
+        }
+        _ => column_type.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn integer_display_widths_are_not_part_of_the_slot_types() {
+        assert_eq!(integer_type("int(10) unsigned"), "int unsigned");
+        assert_eq!(integer_type("bigint(20)"), "bigint");
+        assert_eq!(integer_type("tinyint unsigned"), "tinyint unsigned");
+        assert_eq!(integer_type("binary(16)"), "binary(16)");
+    }
+
+    #[test]
+    fn the_marker_facts_round_trip_and_are_strict() {
+        let facts = Facts {
+            dataset: [1; 16],
+            atomic_domain: [2; 16],
+            clock_authority: [3; 16],
+            physical_version: PHYSICAL_VERSION,
+        };
+        let bytes = facts.encode().unwrap();
+        assert_eq!(Facts::decode(&bytes), Some(facts));
+        assert_eq!(bytes.len(), 64);
+        for at in [0usize, 60, 61, 63] {
+            let mut bad = bytes;
+            bad[at] ^= 1;
+            assert_eq!(Facts::decode(&bad), None, "byte {at}");
+        }
+        assert_eq!(Facts::decode(&bytes[..63]), None);
+        let zero = Facts {
+            dataset: [0; 16],
+            ..facts
+        };
+        assert_eq!(zero.encode(), None);
+    }
+
+    #[test]
+    fn the_info_record_states_local_durability_and_the_marker_ids() {
+        let facts = Facts {
+            dataset: [1; 16],
+            atomic_domain: [2; 16],
+            clock_authority: [3; 16],
+            physical_version: 3,
+        };
+        let rec = facts.info_rec();
+        assert_eq!(rec.durability, wire::DUR_LOCAL);
+        assert_eq!(
+            (
+                rec.dataset,
+                rec.atomic_domain,
+                rec.clock_authority,
+                rec.physical_version
+            ),
+            ([1; 16], [2; 16], [3; 16], 3)
+        );
+    }
+}

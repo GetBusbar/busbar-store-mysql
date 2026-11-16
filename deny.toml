@@ -5,6 +5,9 @@
 # dependency-policy exceptions listed below.
 [graph]
 all-features = false
+# IF §15.0: dev-only crates are outside the judged graph; rule 11 proves separately that nothing
+# dev-only reaches the shipped artifact.
+exclude-dev = true
 
 [advisories]
 version = 2
@@ -245,4 +248,4 @@ skip = [
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-allow-git = ["https://github.com/GetBusbar/busbar", "https://github.com/MattJackson/aws-lc-sys", "https://github.com/MattJackson/jobserver-rs", "https://github.com/MattJackson/dunce", "https://github.com/MattJackson/fs_extra", "https://github.com/MattJackson/h2", "https://github.com/MattJackson/serde-saphyr", "https://github.com/MattJackson/granit-parser", "https://github.com/MattJackson/rust_mysql_common"]
+allow-git = ["https://github.com/GetBusbar/busbar", "https://github.com/MattJackson/aws-lc-sys", "https://github.com/MattJackson/jobserver-rs", "https://github.com/MattJackson/dunce", "https://github.com/MattJackson/fs_extra", "https://github.com/MattJackson/h2", "https://github.com/MattJackson/serde-saphyr", "https://github.com/MattJackson/granit-parser", "https://github.com/MattJackson/rust_mysql_common", "https://github.com/MattJackson/sonic-rs", "https://github.com/MattJackson/olpc-cjson"]

@@ -5,44 +5,33 @@ version = "1.6.0"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-description = "First-party signed kind:store plugin cdylib: the MySQL/MariaDB backend for busbar's durable governance store, exported over the store C ABI. Drop the built library into the plugins folder and set store.module: mysql to share virtual keys, budgets, and usage across a fleet of busbar nodes."
+description = "First-party signed kind:store plugin cdylib: the MySQL/MariaDB backend for busbar's durable governance store, packaged as a droppable busbar plugin. Drop the signed tarball into plugins/ and set store.module: mysql to share virtual keys, budgets, and usage across a fleet of busbar nodes."
 license.workspace = true
 
 [lints]
 workspace = true
 
 [lib]
-# cdylib for the C ABI delivery (all the SQL/logic lives in busbar-store-mysql); rlib matches the
-# sibling plugins' convention (store-postgres-plugin, auth-oidc-plugin, webrequest-hook) and is
-# REQUIRED for `cargo test` to actually emit the cdylib artifact at all — with cdylib-only, `cargo
-# test --workspace` builds a trivial "0 tests" harness for this package but never produces the
-# .so/.dylib, so an e2e test's own dlopen of its "real built cdylib" silently finds nothing (the
-# exact bug store-postgres-plugin's own Cargo.toml documents hitting and fixing the same way).
+# cdylib: the DROPPED-IN image, exporting `busbar_plugin`. rlib: what the tests link, and REQUIRED for the test
+# build to emit the cdylib artifact at all (with cdylib-only, the workspace test run builds a trivial "0 tests"
+# harness but never produces the .so/.dylib an e2e test dlopens).
 crate-type = ["cdylib", "rlib"]
 
+[features]
+# THE DROPPED-IN EXPORT: `export!` emits the one C symbol `busbar_plugin`, and ONLY the dropped-in cdylib may export
+# it (compiled in = dropped in, one table: a busbar build that links this crate as a row must carry no export
+# symbol). OFF by default; the dropped-in artifact is the release lib of this package with `--features dropped-in`,
+# produced in its own CI step with no dev units (IF §14, §15.11).
+dropped-in = []
+
 [dependencies]
-# THE STORE, same repo. Its native v4 door is the store's door; this crate only exports that door
-# as a loadable library.
+# THE LOGIC, same repo: its `PLUGIN` is the header this image exports.
 busbar-store-mysql = { path = "../store-mysql" }
-# `export_door!`. Same pinned rev as the logic crate's, so one busbar source resolves.
-busbar-contract = { workspace = true }
+busbar-plugin-abi = { workspace = true }
 
 [dev-dependencies]
-# The conformance and end-to-end tests load the built cdylib over the REAL loader (sign, pack, scan,
-# open) and the linked row through the same registry — dev-only, never in the shipped artifact. Same
-# pinned rev as the logic crate's busbar-contract, so one busbar source resolves.
-busbar-plugin-loader = { workspace = true , features = ["test-support"] }
-serde_json = { workspace = true }
-# Drives native primitive calls; the kernel store kit runs on a multi-thread runtime.
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time"] }
-mysql = { workspace = true }
-# The actual connector and TCP carrier for the live MySQL door tests. Dev-only.
-busbar-core-connector = { workspace = true }
-foldhash = { workspace = true }
-busbar-contract = { workspace = true, features = ["test-seal"] }
-# The kernel's store kit (`store_kit`, `test-support`): Startup conformance at the pinned core.
-busbar-kernel = { workspace = true, features = ["test-support"] }
-async-trait = { workspace = true }
+# The conformance suites (IF §14) and the R131 scan: the only busbar dev-dependency (rule 1b).
+busbar-plugin-test = { workspace = true }
 
 [package.metadata.busbar.test-artifacts]
-cdylib = ["BUSBAR_TEST_MYSQL_CDYLIB"]
+cdylib = ["BUSBAR_PLUGIN_CDYLIB"]

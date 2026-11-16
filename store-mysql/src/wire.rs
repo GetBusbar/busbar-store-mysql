@@ -1,0 +1,1323 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! THE MYSQL CLIENT over the host's connection Needs (IF §6.3). One [`Conn`] is one server session on one host
+//! connection (`need::open`), scoped to the chain that opened it. The host pools the socket; what the server
+//! tied to it (the handshake's facts) lives here, in [`Kept`], keyed by the pooled-conn id (§6.1, round 19): a
+//! reused connection comes back with its session, one the store does not hold is closed and dialled again.
+//!
+//! The protocol is the text protocol: statements go out as `COM_QUERY` with every parameter a hex literal
+//! ([`crate::sql`]), results come back as text rows typed by their column definitions (`mysql_common`). There is
+//! no prepared statement, so there is no per-connection statement state to keep.
+//!
+//! Every credential-bearing byte goes through `Zeroizing` buffers, and the scrambles are the host's SHA-1 and
+//! SHA-256 (the one crypto backend, §5.2); the RSA step of `caching_sha2_password` is the host's
+//! `rsa_oaep_sha1_encrypt`.
+
+use std::collections::VecDeque;
+use std::fmt;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use base64::Engine as _;
+use busbar_plugin_abi::fail::{fact, failed, refused, Fail};
+use busbar_plugin_abi::host::{CryptoErr, Hash, Host, HostExt, Key};
+use busbar_plugin_abi::need::need as nd;
+use busbar_plugin_abi::need::{egress, TrustHandle};
+use mysql_common::constants::{CapabilityFlags, ColumnFlags, ColumnType, StatusFlags};
+use mysql_common::io::ParseBuf;
+use mysql_common::packets::{AuthPlugin, Column, HandshakePacket};
+use mysql_common::row::convert::{from_row_opt, FromRow};
+use mysql_common::value::{TextValue, ValueDeserializer};
+use zeroize::{Zeroize, Zeroizing};
+
+pub(crate) use mysql_common::params::Params;
+pub(crate) use mysql_common::row::Row;
+pub(crate) use mysql_common::value::Value;
+
+use crate::opts::Opts;
+
+/// MySQL duplicate-key error.
+pub(crate) const ER_DUP_ENTRY: u16 = 1062;
+/// ER_LOCK_WAIT_TIMEOUT and ER_LOCK_DEADLOCK: the server asks for a retry; nothing was applied.
+const ER_LOCK_WAIT_TIMEOUT: u16 = 1205;
+const ER_LOCK_DEADLOCK: u16 = 1213;
+
+/// Admission posture, also restored after every connection reset.
+pub(crate) const INIT: [&str; 3] = [
+    "SET SESSION sql_mode = CONCAT(@@sql_mode, ',STRICT_ALL_TABLES')",
+    "SET SESSION time_zone = '+00:00'",
+    "SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ",
+];
+/// The same three in one statement; older dialects and managed SQL filters can reject the combined spelling.
+const INIT_BATCH: &str = "SET SESSION sql_mode = CONCAT(@@sql_mode, ',STRICT_ALL_TABLES'), time_zone = '+00:00', transaction_isolation = 'REPEATABLE-READ'";
+
+const MAX_COLUMNS: usize = 4096;
+const MAX_RESULT_ROWS: usize = 1_000_000;
+const MAX_RESULT_BYTES: usize = 256 * 1024 * 1024;
+const MAX_PAYLOAD: usize = 256 * 1024 * 1024;
+const MAX_PROGRESS_PACKETS: usize = 1024;
+const READ_CHUNK: u32 = 16 * 1024;
+const DEFAULT_MAX_PACKET: u32 = 64 * 1024 * 1024;
+/// Session states kept for pooled connections the host may hand back (§6.1: at least the pooled count; 64 is the
+/// template default).
+const KEPT_MAX: usize = 64;
+/// How many times an open dials again for a pooled connection whose session this store does not hold.
+const REDIAL: usize = 4;
+
+const COM_QUERY: u8 = 0x03;
+const COM_PING: u8 = 0x0e;
+const COM_RESET_CONNECTION: u8 = 0x1f;
+
+const DECLINED_TLS: &str = "BUSBAR-3142: the mysql server does not offer TLS, and busbar connects only over \
+     verified TLS. Turn on TLS on the server, or set ssl-mode=DISABLED and add this line to this instance's \
+     block: insecure_transport: { accept: plaintext, reason: \"<why this is acceptable>\" }";
+
+// ---- errors ----
+
+/// A server-side failure (an ERR packet).
+#[derive(Eq, PartialEq, Clone)]
+pub(crate) struct MySqlError {
+    pub(crate) state: [u8; 5],
+    pub(crate) message: String,
+    pub(crate) code: u16,
+}
+
+impl MySqlError {
+    /// The server's text with any stored or offered VALUE left out: a duplicate entry names the key it hit, an
+    /// incorrect-value error the column.
+    fn write_rendered(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.code {
+            ER_DUP_ENTRY => match self
+                .message
+                .strip_suffix('\'')
+                .and_then(|m| m.rfind('\'').map(|at| &m[at + 1..]))
+            {
+                Some(key) => write!(f, "duplicate {key}"),
+                None => f.write_str("duplicate key"),
+            },
+            1292 | 1366 => match self.message.rfind(" for column ") {
+                Some(at) => {
+                    let column = &self.message[at + " for column ".len()..];
+                    let column = column.split(" at row ").next().unwrap_or(column);
+                    write!(f, "invalid value for column {column}")
+                }
+                None => f.write_str("invalid value"),
+            },
+            _ => f.write_str(&self.message),
+        }
+    }
+}
+
+impl fmt::Display for MySqlError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "ERROR {} ({}): ",
+            self.code,
+            String::from_utf8_lossy(&self.state)
+        )?;
+        self.write_rendered(f)
+    }
+}
+
+impl fmt::Debug for MySqlError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+/// What a statement or a connection can fail with.
+pub(crate) enum Error {
+    /// The host's connection Need failed.
+    Need(nd::NeedErr),
+    /// The byte stream failed or ended.
+    Io(&'static str),
+    /// The server answered with an error.
+    MySql(MySqlError),
+    /// The server spoke something this client cannot parse.
+    Protocol(&'static str),
+    /// A refusal of the operator's configuration, in fixed words.
+    Config(&'static str),
+    /// A verdict already worded as the plugin answer it is (a refused open, a marker verdict).
+    Verdict(Fail),
+    /// A value did not convert to the type asked for (its type name, never the value).
+    Row(&'static str),
+    /// A statement and its parameters do not fit (the statement's shape, never a value).
+    Sql(String),
+    /// The host's crypto answered with an error.
+    Crypto(CryptoErr),
+}
+
+impl Error {
+    /// This error as the plugin answer it is: a FAILED fact, or a REFUSED config verdict.
+    pub(crate) fn into_fail(self) -> Fail {
+        match self {
+            Error::Need(e) => Fail::from(e),
+            Error::Io(text) => Fail::failed_because(failed::F_UNAVAILABLE, text),
+            Error::MySql(e) if e.code == ER_LOCK_WAIT_TIMEOUT || e.code == ER_LOCK_DEADLOCK => {
+                Fail::failed_because(failed::F_BUSY, e.to_string())
+                    .with_fact(fact::FACT_BACKEND_STATUS, u64::from(e.code))
+            }
+            Error::MySql(e) => Fail::failed_because(failed::F_UPSTREAM, e.to_string())
+                .with_fact(fact::FACT_BACKEND_STATUS, u64::from(e.code)),
+            Error::Protocol(text) => Fail::failed_because(failed::F_PROTOCOL, text),
+            Error::Config(text) => Fail::refused_because(refused::R_CONFIG, text),
+            Error::Verdict(fail) => fail,
+            Error::Row(ty) => Fail::failed_because(
+                failed::F_PROTOCOL,
+                format!("a row value does not convert to type `{ty}`"),
+            ),
+            Error::Sql(text) => Fail::failed_because(failed::F_INTERNAL, text),
+            Error::Crypto(e) => Fail::from(e),
+        }
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Need(e) => write!(f, "NeedError {{ {e:?} }}"),
+            Error::Io(text) => write!(f, "IoError {{ {text} }}"),
+            Error::MySql(e) => write!(f, "MySqlError {{ {e} }}"),
+            Error::Protocol(text) => write!(f, "ProtocolError {{ {text} }}"),
+            Error::Config(text) => f.write_str(text),
+            Error::Verdict(fail) => f.write_str(fail.text()),
+            Error::Row(ty) => write!(f, "a row value does not convert to type `{ty}`"),
+            Error::Sql(text) => f.write_str(text),
+            Error::Crypto(e) => write!(f, "CryptoError {{ {e:?} }}"),
+        }
+    }
+}
+
+impl fmt::Debug for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+impl From<CryptoErr> for Error {
+    fn from(e: CryptoErr) -> Self {
+        Error::Crypto(e)
+    }
+}
+
+pub(crate) type Result<T, E = Error> = std::result::Result<T, E>;
+
+// ---- crypto ----
+
+/// The digests and the RSA step the handshake needs. The host's backend in production ([`Host`]); a test host
+/// supplies its own.
+pub(crate) trait Crypto: Sync {
+    fn digest(&self, hash: Hash, data: &[u8]) -> Result<Vec<u8>>;
+    fn rsa_oaep_sha1(&self, spki_der: &[u8], plain: &[u8]) -> Result<Vec<u8>>;
+    /// Fill `buf` with random bytes (dataset identities).
+    fn random(&self, buf: &mut [u8]) -> Result<()>;
+}
+
+impl Crypto for Host {
+    fn digest(&self, hash: Hash, data: &[u8]) -> Result<Vec<u8>> {
+        Ok(HostExt::digest(self, hash, data)?.as_slice().to_vec())
+    }
+    fn rsa_oaep_sha1(&self, spki_der: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
+        Ok(HostExt::rsa_oaep_sha1_encrypt(
+            self,
+            Key::SpkiDer(spki_der),
+            plain,
+        )?)
+    }
+    fn random(&self, buf: &mut [u8]) -> Result<()> {
+        Ok(HostExt::random_into(self, buf)?)
+    }
+}
+
+fn xor(a: &[u8], b: &[u8]) -> Zeroizing<Vec<u8>> {
+    Zeroizing::new(a.iter().zip(b).map(|(x, y)| x ^ y).collect())
+}
+
+/// `mysql_native_password`: SHA1(password) XOR SHA1(nonce ++ SHA1(SHA1(password))).
+fn scramble_native(c: &dyn Crypto, password: &[u8], nonce: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    if password.is_empty() {
+        return Ok(Zeroizing::new(Vec::new()));
+    }
+    let s1 = Zeroizing::new(c.digest(Hash::Sha1, password)?);
+    let s2 = Zeroizing::new(c.digest(Hash::Sha1, &s1)?);
+    let mut cat = Zeroizing::new(nonce.to_vec());
+    cat.extend_from_slice(&s2);
+    let s3 = Zeroizing::new(c.digest(Hash::Sha1, &cat)?);
+    Ok(xor(&s1, &s3))
+}
+
+/// `caching_sha2_password`: SHA256(password) XOR SHA256(SHA256(SHA256(password)) ++ nonce).
+fn scramble_sha2(c: &dyn Crypto, password: &[u8], nonce: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    if password.is_empty() {
+        return Ok(Zeroizing::new(Vec::new()));
+    }
+    let s1 = Zeroizing::new(c.digest(Hash::Sha256, password)?);
+    let s2 = Zeroizing::new(c.digest(Hash::Sha256, &s1)?);
+    let mut cat = Zeroizing::new(s2.to_vec());
+    cat.extend_from_slice(nonce);
+    let s3 = Zeroizing::new(c.digest(Hash::Sha256, &cat)?);
+    Ok(xor(&s1, &s3))
+}
+
+/// The DER SubjectPublicKeyInfo inside a PEM `PUBLIC KEY` block.
+fn pem_der(pem: &[u8]) -> Option<Vec<u8>> {
+    let text = std::str::from_utf8(pem).ok()?;
+    let body: String = text
+        .lines()
+        .filter(|line| !line.starts_with("-----"))
+        .map(str::trim)
+        .collect();
+    base64::engine::general_purpose::STANDARD.decode(body).ok()
+}
+
+// ---- session state kept per pooled connection ----
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Plug {
+    Native,
+    Sha2,
+    Clear,
+}
+
+/// What the server tied to one socket (the handshake's facts), kept with its pooled-conn id.
+#[derive(Clone)]
+struct Session {
+    caps: CapabilityFlags,
+    status: StatusFlags,
+    server_version: Option<(u16, u16, u16)>,
+    mariadb_version: Option<(u16, u16, u16)>,
+    nonce: Vec<u8>,
+    plugin: Plug,
+    tls: bool,
+    socket: bool,
+}
+
+impl Session {
+    fn new(opts: &Opts) -> Self {
+        Session {
+            caps: CapabilityFlags::empty(),
+            status: StatusFlags::empty(),
+            server_version: None,
+            mariadb_version: None,
+            nonce: Vec::new(),
+            plugin: Plug::Native,
+            tls: false,
+            socket: opts.socket,
+        }
+    }
+
+    /// Whether `COM_RESET_CONNECTION` exists (MySQL 5.7.3+, MariaDB 10.2.7+).
+    fn can_reset(&self) -> bool {
+        match (self.server_version, self.mariadb_version) {
+            (Some(v), _) if v >= (5, 7, 3) => true,
+            (_, Some(v)) if v >= (10, 2, 7) => true,
+            _ => false,
+        }
+    }
+}
+
+/// The per-instance map of kept sessions, by pooled-conn id. A pooled connection is held by one chain at a time,
+/// so a chain takes its entry out on OPEN and puts it back just before CLOSE(REUSABLE).
+pub(crate) struct Kept {
+    map: Mutex<VecDeque<(u64, Session)>>,
+}
+
+impl Kept {
+    pub(crate) fn new() -> Self {
+        Kept {
+            map: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    fn take(&self, id: u64) -> Option<Session> {
+        let mut map = self.map.lock().unwrap_or_else(PoisonError::into_inner);
+        let at = map.iter().position(|(k, _)| *k == id)?;
+        map.remove(at).map(|(_, s)| s)
+    }
+
+    fn put(&self, id: u64, session: Session) {
+        let mut map = self.map.lock().unwrap_or_else(PoisonError::into_inner);
+        map.push_back((id, session));
+        while map.len() > KEPT_MAX {
+            map.pop_front();
+        }
+    }
+}
+
+// ---- framing helpers ----
+
+/// A length-encoded integer at the start of `b`: its value and its encoded length.
+fn lenenc(b: &[u8]) -> Option<(u64, usize)> {
+    let first = *b.first()?;
+    let le = |n: usize| -> Option<u64> {
+        let bytes = b.get(1..1 + n)?;
+        let mut word = [0u8; 8];
+        word[..n].copy_from_slice(bytes);
+        Some(u64::from_le_bytes(word))
+    };
+    match first {
+        0..=0xfa => Some((u64::from(first), 1)),
+        0xfc => le(2).map(|v| (v, 3)),
+        0xfd => le(3).map(|v| (v, 4)),
+        0xfe => le(8).map(|v| (v, 9)),
+        _ => None,
+    }
+}
+
+fn put_lenenc(out: &mut Vec<u8>, n: usize) {
+    if n < 251 {
+        out.push(u8::try_from(n).unwrap_or(250));
+    } else if n < 1 << 16 {
+        out.push(0xfc);
+        out.extend_from_slice(&u16::try_from(n).unwrap_or(u16::MAX).to_le_bytes());
+    } else if n < 1 << 24 {
+        out.push(0xfd);
+        out.extend_from_slice(&u32::try_from(n).unwrap_or(0xff_ffff).to_le_bytes()[..3]);
+    } else {
+        out.push(0xfe);
+        out.extend_from_slice(&(n as u64).to_le_bytes());
+    }
+}
+
+fn put_lenenc_str(out: &mut Vec<u8>, s: &[u8]) {
+    put_lenenc(out, s.len());
+    out.extend_from_slice(s);
+}
+
+/// An ERR packet's error (the packet starts `0xff`). `None` for MariaDB's progress report (code `0xffff`).
+fn parse_err(payload: &[u8]) -> Option<MySqlError> {
+    let code = u16::from_le_bytes([*payload.get(1)?, *payload.get(2)?]);
+    if code == 0xffff {
+        return None;
+    }
+    let (state, message) = match payload.get(3) {
+        Some(b'#') => {
+            let mut state = [0u8; 5];
+            state.copy_from_slice(payload.get(4..9).unwrap_or(b"HY000"));
+            (state, payload.get(9..).unwrap_or_default())
+        }
+        _ => (*b"HY000", payload.get(3..).unwrap_or_default()),
+    };
+    Some(MySqlError {
+        state,
+        message: String::from_utf8_lossy(message).into_owned(),
+        code,
+    })
+}
+
+/// An OK packet's status flags (the packet starts `0x00`).
+fn ok_status(payload: &[u8]) -> Result<StatusFlags> {
+    let bad = || Error::Protocol("a malformed OK packet");
+    let (_, a) = lenenc(payload.get(1..).ok_or_else(bad)?).ok_or_else(bad)?;
+    let (_, b) = lenenc(payload.get(1 + a..).ok_or_else(bad)?).ok_or_else(bad)?;
+    let at = 1 + a + b;
+    let bytes = payload.get(at..at + 2).ok_or_else(bad)?;
+    Ok(StatusFlags::from_bits_truncate(u16::from_le_bytes([
+        bytes[0], bytes[1],
+    ])))
+}
+
+/// An EOF packet's status flags (`0xfe`, warnings u16, status u16).
+fn eof_status(payload: &[u8]) -> StatusFlags {
+    payload.get(3..5).map_or(StatusFlags::empty(), |b| {
+        StatusFlags::from_bits_truncate(u16::from_le_bytes([b[0], b[1]]))
+    })
+}
+
+/// A text-protocol value as the binary protocol would have typed it: an integer column is an `Int` (or a `UInt`
+/// when UNSIGNED), everything else stays bytes. The data step reads 1.5.5's rows through this typing.
+fn typed(column: &Column, value: Value) -> Value {
+    let Value::Bytes(bytes) = &value else {
+        return value;
+    };
+    let integer = matches!(
+        column.column_type(),
+        ColumnType::MYSQL_TYPE_TINY
+            | ColumnType::MYSQL_TYPE_SHORT
+            | ColumnType::MYSQL_TYPE_LONG
+            | ColumnType::MYSQL_TYPE_LONGLONG
+            | ColumnType::MYSQL_TYPE_INT24
+            | ColumnType::MYSQL_TYPE_YEAR
+    );
+    if !integer {
+        return value;
+    }
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return value;
+    };
+    if column.flags().contains(ColumnFlags::UNSIGNED_FLAG) {
+        text.parse::<u64>().map_or(value, Value::UInt)
+    } else {
+        text.parse::<i64>().map_or(value, Value::Int)
+    }
+}
+
+fn parse_row(payload: &[u8], columns: Arc<[Column]>) -> Result<Row> {
+    let mut input = ParseBuf(payload);
+    let mut values = Vec::with_capacity(columns.len());
+    for column in columns.iter() {
+        let value = input
+            .parse::<ValueDeserializer<TextValue>>(())
+            .map_err(|_| Error::Protocol("a malformed result row"))?
+            .0;
+        values.push(typed(column, value));
+    }
+    Ok(mysql_common::row::new_row(values, columns))
+}
+
+/// `row` as `T`; a value that does not convert is named by type only.
+fn convert<T: FromRow>(row: Row) -> Result<T> {
+    from_row_opt(row).map_err(|_| Error::Row(std::any::type_name::<T>()))
+}
+
+// ---- the connection ----
+
+enum Io {
+    Need(nd::Conn),
+    /// This crate's live tests only: a plain TCP stream to the server, no TLS.
+    #[cfg(test)]
+    Tcp(std::net::TcpStream),
+}
+
+/// ONE SERVER SESSION on one host connection.
+pub(crate) struct Conn {
+    io: Io,
+    inbuf: Zeroizing<Vec<u8>>,
+    seq: u8,
+    sess: Session,
+    pooled: u64,
+    /// A `Transaction` was dropped uncommitted: roll it back before the next statement.
+    rollback_pending: bool,
+    /// The byte stream or the protocol failed: the connection is never kept.
+    broken: bool,
+}
+
+impl Conn {
+    fn new(io: Io, sess: Session, pooled: u64) -> Self {
+        Conn {
+            io,
+            inbuf: Zeroizing::new(Vec::new()),
+            seq: 0,
+            sess,
+            pooled,
+            rollback_pending: false,
+            broken: false,
+        }
+    }
+
+    /// THE OP'S CONNECTION: a pooled one this store holds the session of (checked with a ping), else a fresh dial
+    /// and its handshake, authentication and the `INIT` statements.
+    pub(crate) async fn open(crypto: &dyn Crypto, opts: &Opts, kept: &Kept) -> Result<Conn> {
+        for _ in 0..REDIAL {
+            let tls = if opts.tls {
+                nd::Tls::Inband {
+                    sni: &opts.sni,
+                    alpn: &[],
+                    trust: TrustHandle::NONE,
+                    cert: None,
+                }
+            } else {
+                nd::Tls::None
+            };
+            let opened = nd::open(&opts.dial, tls, egress::OPERATOR_INFRASTRUCTURE)
+                .await
+                .map_err(Error::Need)?;
+            let mut c = Conn::new(Io::Need(opened.conn), Session::new(opts), opened.pooled);
+            if !opened.reused {
+                return match c.handshake(crypto, opts).await {
+                    Ok(()) => Ok(c),
+                    Err(e) => {
+                        c.discard().await;
+                        Err(e)
+                    }
+                };
+            }
+            if let Some(sess) = kept.take(opened.pooled) {
+                c.sess = sess;
+                if c.ping().await.is_ok() {
+                    return Ok(c);
+                }
+            }
+            // A pooled connection whose session is unknown or dead: closed without REUSABLE, dial again.
+            c.discard().await;
+        }
+        Err(Error::Io("no usable connection"))
+    }
+
+    /// A connection over a plain TCP stream to the live server (this crate's tests only).
+    #[cfg(test)]
+    pub(crate) async fn open_tcp(crypto: &dyn Crypto, opts: &Opts) -> Result<Conn> {
+        let s = std::net::TcpStream::connect(&opts.dial)
+            .map_err(|_| Error::Io("could not connect to the test server"))?;
+        let _ = s.set_nodelay(true);
+        let mut c = Conn::new(Io::Tcp(s), Session::new(opts), 0);
+        c.handshake(crypto, opts).await?;
+        Ok(c)
+    }
+
+    /// The op is done with the connection: reset it for the next op (`COM_RESET_CONNECTION`, then the `INIT`
+    /// statements again), put its session back and CLOSE it REUSABLE. A connection whose stream failed, that is
+    /// in a transaction or that does not reset is closed without REUSABLE.
+    pub(crate) async fn release(mut self, kept: &Kept) {
+        let ready = !self.broken
+            && self.sess.can_reset()
+            && self.settle().await.is_ok()
+            && self.reset().await.is_ok();
+        if !ready {
+            self.discard().await;
+            return;
+        }
+        let Conn {
+            io, sess, pooled, ..
+        } = self;
+        kept.put(pooled, sess);
+        if let Io::Need(conn) = io {
+            let _ = nd::close(conn, true).await;
+        }
+    }
+
+    /// Close the connection without REUSABLE (the host drops it from its pool).
+    async fn discard(self) {
+        if let Io::Need(conn) = self.io {
+            let _ = nd::close(conn, false).await;
+        }
+    }
+
+    async fn reset(&mut self) -> Result<()> {
+        self.command(COM_RESET_CONNECTION, &[]).await?;
+        let packet = self.read_packet().await?;
+        self.sess.status = ok_status(&packet)?;
+        self.initialize().await
+    }
+
+    async fn initialize(&mut self) -> Result<()> {
+        match self.run(INIT_BATCH).await {
+            Ok(_) => return Ok(()),
+            // Older dialects and managed SQL filters can reject the combined spelling.
+            Err(Error::MySql(e)) if matches!(e.code, 1064 | 1142 | 1143 | 1193 | 1227) => {}
+            Err(e) => return Err(e),
+        }
+        for statement in INIT {
+            self.run(statement).await?;
+        }
+        Ok(())
+    }
+
+    // ---- bytes ----
+
+    /// Read more bytes onto the input buffer.
+    async fn fill(&mut self) -> Result<()> {
+        match &self.io {
+            Io::Need(c) => match nd::read_into(c, READ_CHUNK, &mut self.inbuf).await {
+                Ok(false) => Ok(()),
+                Ok(true) => {
+                    self.broken = true;
+                    Err(Error::Io("server disconnected"))
+                }
+                Err(e) => {
+                    self.broken = true;
+                    Err(Error::Need(e))
+                }
+            },
+            #[cfg(test)]
+            Io::Tcp(s) => {
+                let mut chunk = Zeroizing::new(vec![0u8; READ_CHUNK as usize]);
+                let mut stream: &std::net::TcpStream = s;
+                match std::io::Read::read(&mut stream, &mut chunk) {
+                    Ok(0) | Err(_) => {
+                        self.broken = true;
+                        Err(Error::Io("server disconnected"))
+                    }
+                    Ok(n) => {
+                        self.inbuf.extend_from_slice(&chunk[..n]);
+                        Ok(())
+                    }
+                }
+            }
+        }
+    }
+
+    /// Drop `n` bytes off the front of the input buffer, wiping what the move leaves behind.
+    fn consume(&mut self, n: usize) {
+        let len = self.inbuf.len();
+        self.inbuf.copy_within(n..len, 0);
+        let kept = len - n;
+        self.inbuf[kept..].zeroize();
+        self.inbuf.truncate(kept);
+    }
+
+    async fn write_raw(&mut self, bytes: &[u8]) -> Result<()> {
+        let written = match &self.io {
+            Io::Need(c) => nd::write(c, bytes).await.map_err(Error::Need),
+            #[cfg(test)]
+            Io::Tcp(s) => {
+                let mut stream: &std::net::TcpStream = s;
+                std::io::Write::write_all(&mut stream, bytes)
+                    .map_err(|_| Error::Io("the test server closed the connection"))
+            }
+        };
+        if written.is_err() {
+            self.broken = true;
+        }
+        written
+    }
+
+    /// One packet (or several, over 16 MiB) with the next sequence ids.
+    async fn send(&mut self, payload: &[u8]) -> Result<()> {
+        let mut out = Zeroizing::new(Vec::with_capacity(payload.len() + 8));
+        let mut rest = payload;
+        loop {
+            let n = rest.len().min(0xff_ffff);
+            let head = u32::try_from(n).unwrap_or(0xff_ffff).to_le_bytes();
+            out.extend_from_slice(&head[..3]);
+            out.push(self.seq);
+            self.seq = self.seq.wrapping_add(1);
+            out.extend_from_slice(&rest[..n]);
+            rest = &rest[n..];
+            if n < 0xff_ffff {
+                break;
+            }
+        }
+        self.write_raw(&out).await
+    }
+
+    /// One command: the sequence restarts at 0.
+    async fn command(&mut self, cmd: u8, data: &[u8]) -> Result<()> {
+        if self.broken {
+            return Err(Error::Io("connection is broken"));
+        }
+        self.seq = 0;
+        let mut payload = Zeroizing::new(Vec::with_capacity(1 + data.len()));
+        payload.push(cmd);
+        payload.extend_from_slice(data);
+        self.send(&payload).await
+    }
+
+    /// One whole packet (continuations joined). An ERR packet is the error; a MariaDB progress report is skipped.
+    async fn read_packet(&mut self) -> Result<Zeroizing<Vec<u8>>> {
+        for _ in 0..MAX_PROGRESS_PACKETS {
+            let mut payload = Zeroizing::new(Vec::new());
+            loop {
+                while self.inbuf.len() < 4 {
+                    self.fill().await?;
+                }
+                let len = usize::from(self.inbuf[0])
+                    | usize::from(self.inbuf[1]) << 8
+                    | usize::from(self.inbuf[2]) << 16;
+                let seq = self.inbuf[3];
+                if payload.len().saturating_add(len) > MAX_PAYLOAD {
+                    self.broken = true;
+                    return Err(Error::Protocol("a packet over the client's limit"));
+                }
+                while self.inbuf.len() < 4 + len {
+                    self.fill().await?;
+                }
+                if seq != self.seq {
+                    self.broken = true;
+                    return Err(Error::Protocol("a packet out of sequence"));
+                }
+                self.seq = self.seq.wrapping_add(1);
+                payload.extend_from_slice(&self.inbuf[4..4 + len]);
+                self.consume(4 + len);
+                if len < 0xff_ffff {
+                    break;
+                }
+            }
+            match payload.first() {
+                None => {
+                    self.broken = true;
+                    return Err(Error::Protocol("an empty packet"));
+                }
+                Some(0xff) => match parse_err(&payload) {
+                    Some(e) => {
+                        self.sess.status = StatusFlags::empty();
+                        return Err(Error::MySql(e));
+                    }
+                    None => continue,
+                },
+                Some(_) => return Ok(payload),
+            }
+        }
+        self.broken = true;
+        Err(Error::Protocol("too many progress packets"))
+    }
+
+    // ---- the handshake ----
+
+    fn client_flags(&self, opts: &Opts, server: CapabilityFlags) -> CapabilityFlags {
+        let mut flags = CapabilityFlags::CLIENT_PROTOCOL_41
+            | CapabilityFlags::CLIENT_SECURE_CONNECTION
+            | CapabilityFlags::CLIENT_LONG_PASSWORD
+            | CapabilityFlags::CLIENT_TRANSACTIONS
+            | CapabilityFlags::CLIENT_PLUGIN_AUTH
+            | CapabilityFlags::CLIENT_CONNECT_ATTRS
+            | (server & CapabilityFlags::CLIENT_LONG_FLAG);
+        if opts.tls {
+            flags.insert(CapabilityFlags::CLIENT_SSL);
+        }
+        if opts.db_name.as_deref().is_some_and(|d| !d.is_empty()) {
+            flags.insert(CapabilityFlags::CLIENT_CONNECT_WITH_DB);
+        }
+        flags
+    }
+
+    fn collation(&self) -> u8 {
+        if self.sess.server_version.unwrap_or((0, 0, 0)) >= (5, 5, 3) {
+            45
+        } else {
+            33
+        }
+    }
+
+    fn max_packet(opts: &Opts) -> u32 {
+        opts.max_allowed_packet
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(DEFAULT_MAX_PACKET)
+    }
+
+    async fn handshake(&mut self, crypto: &dyn Crypto, opts: &Opts) -> Result<()> {
+        self.seq = 0;
+        let payload = self.read_packet().await?;
+        let server_caps;
+        {
+            let hs = ParseBuf(&payload[..])
+                .parse::<HandshakePacket<'_>>(())
+                .map_err(|_| {
+                    self.broken = true;
+                    Error::Protocol("a malformed server greeting")
+                })?;
+            if hs.protocol_version() != 10 {
+                self.broken = true;
+                return Err(Error::Protocol("an unsupported protocol version"));
+            }
+            server_caps = hs.capabilities();
+            if !server_caps.contains(CapabilityFlags::CLIENT_PROTOCOL_41) {
+                self.broken = true;
+                return Err(Error::Protocol("the server must set CLIENT_PROTOCOL_41"));
+            }
+            self.sess.caps = server_caps & self.client_flags(opts, server_caps);
+            self.sess.status = hs.status_flags();
+            self.sess.server_version = hs.server_version_parsed();
+            self.sess.mariadb_version = hs.maria_db_server_version_parsed();
+            self.sess.nonce.clear();
+            self.sess.nonce.extend_from_slice(hs.scramble_1_ref());
+            self.sess
+                .nonce
+                .extend_from_slice(hs.scramble_2_ref().unwrap_or(&[][..]));
+            self.sess.nonce.resize(20, 0);
+            self.sess.plugin = match hs.auth_plugin() {
+                Some(AuthPlugin::CachingSha2Password) => Plug::Sha2,
+                _ => Plug::Native,
+            };
+        }
+        drop(payload);
+        if opts.tls {
+            self.secure(opts, server_caps).await?;
+        }
+        self.write_handshake_response(crypto, opts).await?;
+        self.continue_auth(crypto, opts).await?;
+        self.initialize().await
+    }
+
+    /// TLS in band (TRANSPORT-SECURITY-POLICY §5, TLS_INBAND): a server that does not offer TLS is refused with
+    /// nothing sent in clear; otherwise the SSLRequest (the handshake response's first 32 bytes), then the host's
+    /// verified upgrade. The handshake response follows over TLS.
+    async fn secure(&mut self, opts: &Opts, server_caps: CapabilityFlags) -> Result<()> {
+        if !server_caps.contains(CapabilityFlags::CLIENT_SSL) {
+            self.broken = true;
+            return Err(Error::Config(DECLINED_TLS));
+        }
+        let mut request = [0u8; 32];
+        request[..4].copy_from_slice(&self.sess.caps.bits().to_le_bytes());
+        request[4..8].copy_from_slice(&Self::max_packet(opts).to_le_bytes());
+        request[8] = self.collation();
+        self.send(&request).await?;
+        if !self.inbuf.is_empty() {
+            self.broken = true;
+            return Err(Error::Protocol(
+                "the server sent unencrypted data before the TLS upgrade",
+            ));
+        }
+        let upgraded = match &self.io {
+            Io::Need(c) => nd::starttls(
+                c,
+                nd::Tls::Required {
+                    sni: &opts.sni,
+                    alpn: &[],
+                    trust: TrustHandle::NONE,
+                },
+            )
+            .await
+            .map_err(Error::Need),
+            #[cfg(test)]
+            Io::Tcp(_) => Err(Error::Io("the test TCP stream has no TLS")),
+        };
+        if let Err(e) = upgraded {
+            self.broken = true;
+            return Err(e);
+        }
+        self.sess.tls = true;
+        Ok(())
+    }
+
+    fn auth_response(
+        &self,
+        crypto: &dyn Crypto,
+        opts: &Opts,
+        plugin: Plug,
+        nonce: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>> {
+        match plugin {
+            Plug::Native => scramble_native(crypto, &opts.password, nonce),
+            Plug::Sha2 => scramble_sha2(crypto, &opts.password, nonce),
+            Plug::Clear => {
+                if !opts.enable_cleartext_plugin {
+                    return Err(Error::Config(
+                        "the server asked for mysql_clear_password (the password in clear), which the \
+                         operator's URL does not allow: add `enable_cleartext_plugin=true` to allow it",
+                    ));
+                }
+                if !(self.sess.tls || self.sess.socket) {
+                    return Err(Error::Config(
+                        "mysql_clear_password is only sent over TLS or a unix socket",
+                    ));
+                }
+                Ok(Self::password_nul(opts))
+            }
+        }
+    }
+
+    /// The password and its NUL, as the cleartext and full-authentication packets carry it.
+    fn password_nul(opts: &Opts) -> Zeroizing<Vec<u8>> {
+        let mut out = Zeroizing::new(Vec::with_capacity(opts.password.len() + 1));
+        out.extend_from_slice(&opts.password);
+        out.push(0);
+        out
+    }
+
+    fn plugin_name(plugin: Plug) -> &'static [u8] {
+        match plugin {
+            Plug::Native => b"mysql_native_password",
+            Plug::Sha2 => b"caching_sha2_password",
+            Plug::Clear => b"mysql_clear_password",
+        }
+    }
+
+    async fn write_handshake_response(&mut self, crypto: &dyn Crypto, opts: &Opts) -> Result<()> {
+        let response = self.auth_response(crypto, opts, self.sess.plugin, &self.sess.nonce)?;
+        let mut p = Zeroizing::new(Vec::with_capacity(128 + response.len()));
+        p.extend_from_slice(&self.sess.caps.bits().to_le_bytes());
+        p.extend_from_slice(&Self::max_packet(opts).to_le_bytes());
+        p.push(self.collation());
+        p.extend_from_slice(&[0u8; 23]);
+        p.extend_from_slice(opts.user.as_deref().unwrap_or_default().as_bytes());
+        p.push(0);
+        // CLIENT_SECURE_CONNECTION: a one-byte length (a scramble is 20 or 32 bytes).
+        p.push(u8::try_from(response.len()).unwrap_or(u8::MAX));
+        p.extend_from_slice(&response);
+        if self
+            .sess
+            .caps
+            .contains(CapabilityFlags::CLIENT_CONNECT_WITH_DB)
+        {
+            p.extend_from_slice(opts.db_name.as_deref().unwrap_or_default().as_bytes());
+            p.push(0);
+        }
+        p.extend_from_slice(Self::plugin_name(self.sess.plugin));
+        p.push(0);
+        let mut attrs = Vec::new();
+        for (key, value) in [
+            ("_client_name", "busbar-store-mysql"),
+            ("_client_version", env!("CARGO_PKG_VERSION")),
+            ("program_name", "busbar"),
+        ] {
+            put_lenenc_str(&mut attrs, key.as_bytes());
+            put_lenenc_str(&mut attrs, value.as_bytes());
+        }
+        put_lenenc(&mut p, attrs.len());
+        p.extend_from_slice(&attrs);
+        self.send(&p).await
+    }
+
+    /// Read the server's answers to the handshake response until it says OK: a fast-auth success, a full
+    /// authentication request (the password over TLS or a socket, else RSA-encrypted to the server's key) and one
+    /// auth switch.
+    async fn continue_auth(&mut self, crypto: &dyn Crypto, opts: &Opts) -> Result<()> {
+        let mut switched = false;
+        loop {
+            let payload = self.read_packet().await?;
+            match (self.sess.plugin, payload[0]) {
+                (_, 0x00) => {
+                    self.sess.status = ok_status(&payload)?;
+                    return Ok(());
+                }
+                (Plug::Sha2, 0x01) => match payload.get(1) {
+                    // Fast authentication succeeded: the OK packet follows.
+                    Some(0x03) => {}
+                    Some(0x04) => self.full_auth(crypto, opts).await?,
+                    _ => {
+                        self.broken = true;
+                        return Err(Error::Protocol("an unexpected authentication packet"));
+                    }
+                },
+                (_, 0xfe) if !switched && payload.len() > 1 => {
+                    switched = true;
+                    let rest = &payload[1..];
+                    let end = rest.iter().position(|b| *b == 0).unwrap_or(rest.len());
+                    let plugin = match &rest[..end] {
+                        b"mysql_native_password" => Plug::Native,
+                        b"caching_sha2_password" => Plug::Sha2,
+                        b"mysql_clear_password" => Plug::Clear,
+                        _ => {
+                            self.broken = true;
+                            return Err(Error::Config(
+                                "the server asked for an authentication plugin this store does not \
+                                 speak (mysql_native_password, caching_sha2_password and, when \
+                                 enabled, mysql_clear_password)",
+                            ));
+                        }
+                    };
+                    let mut data = rest.get(end + 1..).unwrap_or_default().to_vec();
+                    if data.last() == Some(&0) {
+                        data.pop();
+                    }
+                    self.sess.plugin = plugin;
+                    self.sess.nonce = data;
+                    let response = self.auth_response(crypto, opts, plugin, &self.sess.nonce)?;
+                    self.send(&response).await?;
+                }
+                _ => {
+                    self.broken = true;
+                    return Err(Error::Protocol("an unexpected authentication packet"));
+                }
+            }
+        }
+    }
+
+    async fn full_auth(&mut self, crypto: &dyn Crypto, opts: &Opts) -> Result<()> {
+        // Over a unix socket or TLS the password goes as is (libmysqlclient's rule).
+        if self.sess.socket || self.sess.tls {
+            return self.send(&Self::password_nul(opts)).await;
+        }
+        self.send(&[0x02]).await?;
+        let reply = self.read_packet().await?;
+        let der = pem_der(reply.get(1..).unwrap_or_default())
+            .ok_or(Error::Protocol("the server's public key is not PEM"))?;
+        if let Some(pin) = opts.rsa_pin {
+            let seen = crypto.digest(Hash::Sha256, &der)?;
+            if seen != pin {
+                self.broken = true;
+                return Err(Error::Config(
+                    "the MySQL server's RSA public key does not match the operator's \
+                     `server_public_key_sha256` pin, so the password was not sent: check the pin \
+                     against the server's key",
+                ));
+            }
+        }
+        let nonce = &self.sess.nonce;
+        if nonce.is_empty() {
+            return Err(Error::Protocol("no nonce to encrypt the password with"));
+        }
+        let plain = Self::password_nul(opts);
+        let masked: Zeroizing<Vec<u8>> = Zeroizing::new(
+            plain
+                .iter()
+                .enumerate()
+                .map(|(i, b)| b ^ nonce[i % nonce.len()])
+                .collect(),
+        );
+        let encrypted = crypto.rsa_oaep_sha1(&der, &masked)?;
+        self.send(&encrypted).await
+    }
+
+    // ---- statements ----
+
+    /// Roll back a transaction dropped uncommitted.
+    async fn settle(&mut self) -> Result<()> {
+        if self.broken {
+            return Err(Error::Io("connection is broken"));
+        }
+        if self.rollback_pending {
+            self.rollback_pending = false;
+            if let Err(e) = self.run("ROLLBACK").await {
+                self.broken = true;
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    /// One text statement, whole result: the rows of its one result set (none for an OK).
+    async fn run(&mut self, sql: &str) -> Result<Vec<Row>> {
+        self.command(COM_QUERY, sql.as_bytes()).await?;
+        let first = self.read_packet().await?;
+        match first[0] {
+            0x00 => {
+                self.sess.status = ok_status(&first)?;
+                return Ok(Vec::new());
+            }
+            0xfb => {
+                self.broken = true;
+                return Err(Error::Protocol("LOCAL INFILE is not supported"));
+            }
+            _ => {}
+        }
+        let count = match lenenc(&first) {
+            Some((n, _)) if n > 0 && n <= MAX_COLUMNS as u64 => usize::try_from(n).unwrap_or(0),
+            _ => {
+                self.broken = true;
+                return Err(Error::Protocol("a malformed result set header"));
+            }
+        };
+        drop(first);
+        let mut columns = Vec::with_capacity(count);
+        for _ in 0..count {
+            let packet = self.read_packet().await?;
+            let column: Column = ParseBuf(&packet[..]).parse(()).map_err(|_| {
+                self.broken = true;
+                Error::Protocol("a malformed column definition")
+            })?;
+            columns.push(column);
+        }
+        let eof = self.read_packet().await?;
+        if eof[0] != 0xfe || eof.len() >= 9 {
+            self.broken = true;
+            return Err(Error::Protocol("a column list not closed by EOF"));
+        }
+        let columns: Arc<[Column]> = columns.into();
+        let mut rows = Vec::new();
+        let (mut bytes, mut count) = (0usize, 0usize);
+        loop {
+            let packet = self.read_packet().await?;
+            if packet[0] == 0xfe && packet.len() < 9 {
+                self.sess.status = eof_status(&packet);
+                break;
+            }
+            bytes = bytes.saturating_add(packet.len());
+            count += 1;
+            if count > MAX_RESULT_ROWS || bytes > MAX_RESULT_BYTES {
+                self.broken = true;
+                return Err(Error::Protocol("a result set over the client's limit"));
+            }
+            rows.push(parse_row(&packet, columns.clone())?);
+        }
+        if self
+            .sess
+            .status
+            .contains(StatusFlags::SERVER_MORE_RESULTS_EXISTS)
+        {
+            // This client never asks for a multi-result statement.
+            self.broken = true;
+            return Err(Error::Protocol("an unexpected further result set"));
+        }
+        Ok(rows)
+    }
+
+    async fn query_rows(&mut self, sql: &str) -> Result<Vec<Row>> {
+        self.settle().await?;
+        self.run(sql).await
+    }
+
+    pub(crate) async fn ping(&mut self) -> Result<()> {
+        self.settle().await?;
+        self.command(COM_PING, &[]).await?;
+        let packet = self.read_packet().await?;
+        self.sess.status = ok_status(&packet)?;
+        Ok(())
+    }
+
+    pub(crate) async fn query<T: FromRow>(&mut self, sql: impl AsRef<str>) -> Result<Vec<T>> {
+        let rows = self.query_rows(sql.as_ref()).await?;
+        rows.into_iter().map(convert::<T>).collect()
+    }
+
+    pub(crate) async fn query_first<T: FromRow>(
+        &mut self,
+        sql: impl AsRef<str>,
+    ) -> Result<Option<T>> {
+        let rows = self.query_rows(sql.as_ref()).await?;
+        rows.into_iter().next().map(convert::<T>).transpose()
+    }
+
+    pub(crate) async fn query_drop(&mut self, sql: impl AsRef<str>) -> Result<()> {
+        self.query_rows(sql.as_ref()).await.map(drop)
+    }
+
+    async fn exec_rows(&mut self, sql: &str, params: Params) -> Result<Vec<Row>> {
+        let text = crate::sql::render(sql, &params).map_err(|m| Error::Sql(m.to_string()))?;
+        self.query_rows(&text).await
+    }
+
+    pub(crate) async fn exec<T: FromRow>(
+        &mut self,
+        sql: impl AsRef<str>,
+        params: impl Into<Params>,
+    ) -> Result<Vec<T>> {
+        let rows = self.exec_rows(sql.as_ref(), params.into()).await?;
+        rows.into_iter().map(convert::<T>).collect()
+    }
+
+    pub(crate) async fn exec_first<T: FromRow>(
+        &mut self,
+        sql: impl AsRef<str>,
+        params: impl Into<Params>,
+    ) -> Result<Option<T>> {
+        let rows = self.exec_rows(sql.as_ref(), params.into()).await?;
+        rows.into_iter().next().map(convert::<T>).transpose()
+    }
+
+    pub(crate) async fn exec_drop(
+        &mut self,
+        sql: impl AsRef<str>,
+        params: impl Into<Params>,
+    ) -> Result<()> {
+        self.exec_rows(sql.as_ref(), params.into()).await.map(drop)
+    }
+
+    /// `START TRANSACTION`: rolled back unless committed.
+    pub(crate) async fn start_transaction(&mut self) -> Result<Transaction<'_>> {
+        self.query_drop("START TRANSACTION").await?;
+        Ok(Transaction {
+            conn: self,
+            done: false,
+        })
+    }
+
+    /// `START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY` under REPEATABLE READ: every read until the
+    /// commit sees one point in time.
+    pub(crate) async fn start_snapshot(&mut self) -> Result<Transaction<'_>> {
+        self.query_drop("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            .await?;
+        self.query_drop("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")
+            .await?;
+        Ok(Transaction {
+            conn: self,
+            done: false,
+        })
+    }
+}
+
+/// A transaction; rolled back unless committed (before the connection's next statement).
+pub(crate) struct Transaction<'a> {
+    conn: &'a mut Conn,
+    done: bool,
+}
+
+impl Drop for Transaction<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            self.conn.rollback_pending = true;
+        }
+    }
+}
+
+impl std::ops::Deref for Transaction<'_> {
+    type Target = Conn;
+    fn deref(&self) -> &Conn {
+        self.conn
+    }
+}
+
+impl std::ops::DerefMut for Transaction<'_> {
+    fn deref_mut(&mut self) -> &mut Conn {
+        self.conn
+    }
+}
+
+impl Transaction<'_> {
+    pub(crate) async fn commit(mut self) -> Result<()> {
+        self.conn.query_drop("COMMIT").await?;
+        self.done = true;
+        Ok(())
+    }
+
+    pub(crate) async fn rollback(mut self) -> Result<()> {
+        self.conn.query_drop("ROLLBACK").await?;
+        self.done = true;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn length_encoded_integers_round_trip() {
+        for n in [0usize, 250, 251, 65_535, 65_536, 16_777_215, 16_777_216] {
+            let mut out = Vec::new();
+            put_lenenc(&mut out, n);
+            assert_eq!(lenenc(&out), Some((n as u64, out.len())), "{n}");
+        }
+        assert_eq!(lenenc(&[0xfb]), None);
+        assert_eq!(lenenc(&[0xfc, 1]), None);
+    }
+
+    #[test]
+    fn an_err_packet_carries_its_code_state_and_text() {
+        let mut packet = vec![0xff, 0x26, 0x04, b'#'];
+        packet.extend_from_slice(b"23000Duplicate entry 'secret' for key 'PRIMARY'");
+        let e = parse_err(&packet).unwrap();
+        assert_eq!((e.code, &e.state), (1062, b"23000"));
+        // A duplicate entry never shows the value it names.
+        assert_eq!(e.to_string(), "ERROR 1062 (23000): duplicate PRIMARY");
+        // MariaDB's progress report is not an error.
+        assert!(parse_err(&[0xff, 0xff, 0xff, 1, 2]).is_none());
+        // Without a SQLSTATE marker the state is HY000.
+        let e = parse_err(&[0xff, 0x01, 0x00, b'x']).unwrap();
+        assert_eq!((&e.state, e.message.as_str()), (b"HY000", "x"));
+    }
+
+    #[test]
+    fn an_ok_packet_yields_its_status_flags() {
+        // OK: affected 0, insert id 0, status SERVER_STATUS_IN_TRANS (0x0001), warnings 0.
+        let status = ok_status(&[0x00, 0, 0, 0x01, 0x00, 0, 0]).unwrap();
+        assert!(status.contains(StatusFlags::SERVER_STATUS_IN_TRANS));
+        assert!(ok_status(&[0x00, 0]).is_err());
+    }
+
+    #[test]
+    fn a_pem_public_key_decodes_to_its_der() {
+        let der = [0x30u8, 0x03, 0x02, 0x01, 0x05];
+        let b64 = base64::engine::general_purpose::STANDARD.encode(der);
+        let pem = format!("-----BEGIN PUBLIC KEY-----\n{b64}\n-----END PUBLIC KEY-----\n");
+        assert_eq!(pem_der(pem.as_bytes()).as_deref(), Some(&der[..]));
+        assert!(pem_der(b"not pem \xff").is_none());
+    }
+
+    /// A deterministic stand-in for the host's digests: the scramble algebra is what is tested.
+    struct Echo;
+    impl Crypto for Echo {
+        fn digest(&self, hash: Hash, data: &[u8]) -> Result<Vec<u8>> {
+            let n = if matches!(hash, Hash::Sha1) { 20 } else { 32 };
+            let mut out = vec![0u8; n];
+            for (i, b) in data.iter().enumerate() {
+                out[i % n] = out[i % n]
+                    .wrapping_mul(31)
+                    .wrapping_add(*b)
+                    .wrapping_add(i as u8);
+            }
+            Ok(out)
+        }
+        fn rsa_oaep_sha1(&self, _: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
+            Ok(plain.to_vec())
+        }
+        fn random(&self, buf: &mut [u8]) -> Result<()> {
+            buf.fill(7);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_scramble_is_empty_for_no_password_and_xors_two_digests_otherwise() {
+        let nonce = [7u8; 20];
+        assert!(scramble_native(&Echo, b"", &nonce).unwrap().is_empty());
+        assert!(scramble_sha2(&Echo, b"", &nonce).unwrap().is_empty());
+        assert_eq!(scramble_native(&Echo, b"pw", &nonce).unwrap().len(), 20);
+        assert_eq!(scramble_sha2(&Echo, b"pw", &nonce).unwrap().len(), 32);
+        let a = scramble_sha2(&Echo, b"pw", &nonce).unwrap();
+        let b = scramble_sha2(&Echo, b"pw2", &nonce).unwrap();
+        assert_ne!(a.as_slice(), b.as_slice());
+    }
+}

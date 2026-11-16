@@ -1,0 +1,1 @@
+{"type":"object","required":["url"],"properties":{"url":{"type":"string","minLength":1},"input_budget":{"type":"integer","minimum":1}}}

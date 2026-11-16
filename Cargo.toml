@@ -5,8 +5,8 @@
 #
 # One repo per plugin, every repo a twin: this workspace is exactly two crates, the logic (the rlib a
 # busbar build links) and the thin cdylib that packages it as a droppable `kind: store` plugin
-# (crate `busbar-store-mysql-plugin`). Its runtime busbar dependency is busbar-contract; busbar-plugin-loader
-# is dev-only for ordinary linked and dropped-in tests. All Git dependencies on
+# (crate `busbar-store-mysql-plugin`). Its only runtime busbar dependency is busbar-plugin-abi (the MIN-3 SDK) and its only busbar
+# dev-dependency is busbar-plugin-test (the safe test host and the conformance suites). All Git dependencies on
 # GetBusbar/busbar at the pin in `.busbar-ref`; no sibling-checkout path dependency ships in any manifest.
 #
 # THIRD-PARTY VERSIONS ARE THE FLEET'S, NOT THIS REPO'S. The table below is busbar's own root
@@ -23,6 +23,11 @@ members = [
     "store-mysql",
     "store-mysql-plugin",
 ]
+
+# SDK-SAFE-TEST-HOST §10.6 check 4: no member feature starts with `test` or forwards to a
+# contract test feature or a loader/facade feature (`dropped-in` is the packaging switch).
+[workspace.metadata.busbar]
+test-only-features = []
 
 [workspace.package]
 edition = "2021"
@@ -55,10 +60,9 @@ large_futures = "deny"
 [workspace.dependencies]
 # The sanctioned fast map hasher (ruling 311).
 foldhash = "0.2"
-busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "d990ab7a5b35d2262391aca620a6abba92cefc3d" }
-busbar-plugin-loader = { git = "https://github.com/GetBusbar/busbar", rev = "d990ab7a5b35d2262391aca620a6abba92cefc3d" }
-busbar-kernel = { git = "https://github.com/GetBusbar/busbar", rev = "d990ab7a5b35d2262391aca620a6abba92cefc3d" }
-"busbar-core-connector" = { "git" = "https://github.com/GetBusbar/busbar", "rev" = "287afb3417d3576390e932759f76aba0b73c3e0c" }
+busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "cd493ba1bf99c9bbad9bd7975f79e1fd946d55e3" }
+# The plugin test facade (SDK-SAFE-TEST-HOST): the members one busbar test dependency, dev-only.
+busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "cd493ba1bf99c9bbad9bd7975f79e1fd946d55e3" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"
@@ -174,3 +178,9 @@ mysql_common = { git = "https://github.com/MattJackson/rust_mysql_common", rev =
 # same forks busbar's root patches in at the pin (patches apply only at the consuming workspace root).
 serde-saphyr = { git = "https://github.com/MattJackson/serde-saphyr", rev = "a94d2da01a448d348b5d14945e29192e511b8452" }
 granit-parser = { git = "https://github.com/MattJackson/granit-parser", rev = "d31e9292a0be49de7d3a85ee07555bb9d0afce20" }
+# JSON (SERDE-NUMBERS r17 P0-P3): sonic-rs 0.5.11 plus exact numbers through foreign deserializers
+# (serde buffering, YAML) and an authenticated Value hand-off, offered upstream (cloudwego/sonic-rs).
+sonic-rs = { git = "https://github.com/MattJackson/sonic-rs", rev = "10b80cdcbfb07c0edc6535df28f7b248dc4f5223" }
+# Canonical JSON: olpc-cjson 0.1.4 with serde_json optional and a sonic-rs Formatter, offered upstream
+# (awslabs/tough). Default features keep today's serde_json formatter until release_trust moves over.
+olpc-cjson = { git = "https://github.com/MattJackson/olpc-cjson", rev = "0a96a65b1122a2bbb93fd36cae3b36dd2b045c7e" }
