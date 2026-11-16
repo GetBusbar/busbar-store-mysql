@@ -65,6 +65,8 @@ struct AuthPolicy {
 impl AuthPolicy {
     fn parse(public: &str) -> Self {
         let mut policy = Self::default();
+        // `ssl-mode=DISABLED`: the one plaintext TCP connection.
+        let mut plaintext = false;
         let Ok(url) = url::Url::parse(public) else {
             return policy;
         };
@@ -99,25 +101,18 @@ impl AuthPolicy {
                 }
                 _ => {}
             }
-            match key.to_ascii_lowercase().as_str() {
-                "sslmode" | "ssl-mode" | "ssl_mode" => {
-                    policy.secure |= matches!(
-                        value.to_ascii_lowercase().as_str(),
-                        "require"
-                            | "verify-ca"
-                            | "verify-full"
-                            | "required"
-                            | "verify_ca"
-                            | "verify_identity"
-                    )
-                }
-                "ssl" | "tls" => policy.secure |= value.eq_ignore_ascii_case("true"),
-                _ => {}
+            if matches!(
+                key.to_ascii_lowercase().as_str(),
+                "sslmode" | "ssl-mode" | "ssl_mode"
+            ) {
+                plaintext = value.eq_ignore_ascii_case("disabled");
             }
         }
-        // The owner chooses the actual socket endpoint. A TLS URL flag cannot turn that
-        // local endpoint into a network stream; native option validation still rejects TLS.
-        policy.secure &= !policy.local;
+        // TLS in band is the default for every TCP host (TRANSPORT-SECURITY-POLICY §5): the
+        // credential goes out only on a secured connection unless the URL says ssl-mode=DISABLED.
+        // The owner chooses the actual socket endpoint; a unix socket carries no TLS (native option
+        // validation refuses a verifying ssl-mode on one).
+        policy.secure = !policy.local && !plaintext;
         policy
     }
 }

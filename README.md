@@ -46,7 +46,20 @@ Drop the built `.so`/`.dll`/`.dylib` into busbar's `plugins_dir`, or install it 
 
 ### Security: the network path to the server
 
-TLS is not supported by this store, so it reaches only a loopback server or a unix socket: busbar never sends a login in clear to a host that is not loopback (BUSBAR-3146). The SDK captures the DSN password before public URL parsing
+Verified TLS through busbar, by default (TRANSPORT-SECURITY-POLICY). With no `ssl-mode`, and with
+`ssl-mode=REQUIRED`, `VERIFY_CA` or `VERIFY_IDENTITY`, the store asks for TLS in band (the
+SSLRequest) to every host, loopback included, and busbar's connector secures the connection and
+verifies the server against its trust store (`advanced.tls`: a private CA under
+`advanced.tls.trust_anchors`, or the server's key pinned under `advanced.tls.destinations` with
+`verify: pin`). A server that does not offer TLS fails the connect (BUSBAR-3142), which prints the
+line that would accept plaintext; nothing, the login included, is sent in clear first.
+`ssl-mode=DISABLED` is plaintext, which busbar's host decides on (busbar 1.6.0 admits it only with
+the instance's explicit `insecure_transport: { accept: plaintext, reason: "..." }`); until core
+judges this store's dials, the store itself keeps a plaintext login off a host that is not loopback
+(BUSBAR-3146). `ssl-mode=PREFERRED` is refused as opportunistic (BUSBAR-3142). A unix socket
+(`socket=`) carries no TLS: it is plaintext, and a verifying `ssl-mode` on it is refused. Over TLS
+or a socket, `caching_sha2_password` full authentication sends the password as is. The SDK
+captures the DSN password before public URL parsing
 and constructs complete sealed authentication packets. With `caching_sha2_password`, full
 authentication over plaintext TCP requires `server_public_key_sha256=<64 hex digits>`, the SHA-256
 of the server public key's DER. A mismatched key is refused before the encrypted response is sent.
@@ -195,14 +208,14 @@ string, is refused naming the field or JSON type, without quoting its value. Hos
 markers are captured through the SDK settings parser, as are literal DSNs. A server that cannot be reached fails the load as `mysql store: failed to connect: ...`.
 
 URL parameters honoured: `user`, `password`, `host`, `port`, `socket`, `db_name`, `compress`,
-`secure_auth`, `enable_cleartext_plugin`, `server_public_key_sha256`, `tcp_connect_timeout_ms`,
+`secure_auth`, `enable_cleartext_plugin`, `server_public_key_sha256`, `ssl-mode` (`REQUIRED`, `VERIFY_CA`, `VERIFY_IDENTITY`, `DISABLED`; absent = verified TLS), `tcp_connect_timeout_ms`,
 `max_allowed_packet`. A DSN may name its password once, in userinfo or `password=`.
 
 URL parameters REFUSED (never silently ignored), each naming the parameter as "is not supported":
 `pool_min`, `pool_max` (the store keeps 8 connections over the host's connector), `prefer_socket`,
 `reset_connection`, `check_health`, `tcp_keepalive_time_ms`, `tcp_keepalive_probe_interval_secs`,
 `tcp_keepalive_probe_count`, `tcp_user_timeout_ms`, `stmt_cache_size`, and every TLS parameter
-(`ssl*`, `tls*`, `require_ssl`, `verify_ca`, `verify_identity`): TLS is not supported by this store.
+other than `ssl-mode` (`ssl`, `tls*`, `require_ssl`, `verify_ca`, `verify_identity`, ...): TLS is set with `ssl-mode` alone.
 A URL error never echoes the password; a database stamped with a newer schema than this build is
 refused at open.
 

@@ -268,7 +268,7 @@ mod rsa_tests {
             "with no pin and no socket it goes out only on a secured connection"
         );
         let pinned = super::from_url(&format!(
-            "mysql://u:pw@db/app?server_public_key_sha256={}",
+            "mysql://u:pw@db/app?ssl-mode=DISABLED&server_public_key_sha256={}",
             PIN.to_ascii_uppercase()
         ))
         .mysql_rsa_packet(4, &nonce, PEM)
@@ -279,7 +279,7 @@ mod rsa_tests {
             .expect("a unix socket");
         assert!(!socket.secure_required());
         let other = format!(
-            "mysql://u:pw@db/app?server_public_key_sha256={}",
+            "mysql://u:pw@db/app?ssl-mode=DISABLED&server_public_key_sha256={}",
             "ab".repeat(32)
         );
         let refused = super::from_url(&other)
@@ -400,7 +400,7 @@ fn the_mysql_clear_packet_goes_out_in_the_open_only_on_a_socket() {
         .expect("built")
         .secure_required());
     assert!(
-        !from_url("mysql://u:pw@db/app?enable_cleartext_plugin=true")
+        !from_url("mysql://u:pw@db/app?enable_cleartext_plugin=true&ssl-mode=DISABLED")
             .mysql_clear_packet(5)
             .expect("built")
             .secure_required()

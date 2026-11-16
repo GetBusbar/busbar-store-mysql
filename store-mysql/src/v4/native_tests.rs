@@ -22,6 +22,15 @@ fn run<F: std::future::Future>(future: F) -> F::Output {
         .unwrap()
         .block_on(future)
 }
+/// The CI MySQL service's certificate is not one this test host trusts, and a missing `ssl-mode`
+/// asks for verified TLS (TRANSPORT-SECURITY-POLICY §5), so the fixture states its plaintext.
+fn plaintext(url: &str) -> String {
+    if url.contains("ssl-mode=") {
+        return url.to_owned();
+    }
+    let separator = if url.contains('?') { '&' } else { '?' };
+    format!("{url}{separator}ssl-mode=DISABLED")
+}
 fn open(url: &str) -> Arc<LoadedPersistence> {
     // Independent dispatchers model separate native writers. A shared default
     // dispatcher has one worker and serializes calls before database admission.
@@ -52,7 +61,7 @@ fn open(url: &str) -> Arc<LoadedPersistence> {
         },
     )
     .unwrap();
-    let settings = serde_json::json!({"url":url,"input_budget":67108864}).to_string();
+    let settings = serde_json::json!({"url":plaintext(url),"input_budget":67108864}).to_string();
     Arc::new(
         run(LoadedPersistence::open(
             plugin,

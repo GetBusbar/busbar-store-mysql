@@ -462,6 +462,9 @@ pub enum DriverError {
     MismatchedStmtParams(u16, usize),
     SetupError,
     AuthRefused(String),
+    /// A server that does not offer TLS to a connect that asked for it (TRANSPORT-SECURITY-POLICY
+    /// §5): the whole text, which names the server and the line that would accept plaintext.
+    TlsDeclined(String),
     MissingNamedParameter(String),
     NamedParamsForPositionalQuery,
     MixedParams,
@@ -488,7 +491,9 @@ impl fmt::Display for DriverError {
                 f,
                 "Statement takes {exp} parameters but {prov} was supplied"
             ),
-            DriverError::AuthRefused(message) => f.write_str(message),
+            DriverError::AuthRefused(message) | DriverError::TlsDeclined(message) => {
+                f.write_str(message)
+            }
             DriverError::SetupError => write!(f, "Could not setup connection"),
             DriverError::MissingNamedParameter(name) => {
                 write!(f, "Missing named parameter `{name}' for statement")
@@ -533,6 +538,9 @@ pub enum UrlError {
     UnknownParameter(String),
     /// A refusal in this store's own words (text withheld because the URL carries a password).
     Refused(&'static str),
+    /// A transport-security refusal (TRANSPORT-SECURITY-POLICY §5): its text quotes no setting
+    /// value, so it is shown as written wherever the URL is refused.
+    Transport(&'static str),
     /// A URL parameter this store accepts nowhere, because it could never apply: the parameter
     /// (`None` when its text is withheld because the URL carries a password) and why.
     NotSupported(Option<String>, Unsupported),
@@ -550,7 +558,7 @@ pub enum Unsupported {
     HostSocket,
     /// `stmt_cache_size`.
     StatementCache,
-    /// A TLS parameter.
+    /// A TLS parameter other than `ssl-mode`.
     Tls,
 }
 
@@ -570,8 +578,9 @@ impl fmt::Display for Unsupported {
                 f.write_str("this store's per-connection statement cache has a fixed size")
             }
             Unsupported::Tls => f.write_str(
-                "TLS is not supported by this store (the connection is plaintext over the host's \
-                 connector)",
+                "TLS is not supported through this parameter: set ssl-mode (REQUIRED, VERIFY_CA, \
+                 VERIFY_IDENTITY or DISABLED); busbar's connector secures the connection and \
+                 verifies the server against advanced.tls",
             ),
         }
     }
@@ -590,7 +599,7 @@ impl fmt::Display for UrlError {
             UrlError::UnknownParameter(parameter) => {
                 write!(f, "Unknown URL parameter `{parameter}'")
             }
-            UrlError::Refused(m) => f.write_str(m),
+            UrlError::Refused(m) | UrlError::Transport(m) => f.write_str(m),
             UrlError::NotSupported(key, why) => write!(
                 f,
                 "mysql store: URL parameter `{}` is not supported: {why}",
@@ -696,6 +705,10 @@ pub struct Opts {
     pub db_name: Option<String>,
     /// A unix-socket path (`socket=`): the connection goes there instead of `host:port`.
     pub socket: Option<String>,
+    /// TLS in band (TRANSPORT-SECURITY-POLICY §5, TLS_INBAND): the SSLRequest, then the host's
+    /// verified upgrade. On for no `ssl-mode` and for REQUIRED, VERIFY_CA and VERIFY_IDENTITY (all
+    /// verified against busbar's trust store, `advanced.tls`); off for DISABLED and a unix socket.
+    pub tls: bool,
     pub compress: bool,
     pub compression_level: u32,
     pub tcp_connect_timeout_ms: Option<u64>,
@@ -739,6 +752,36 @@ fn checked_packet_ceiling(n: usize) -> Result<usize> {
         return Err(DriverError::SetupError.into());
     }
     Ok(n)
+}
+
+/// `ssl-mode` (or `ssl_mode`, `sslmode`), in any letter case: the one TLS parameter this store reads.
+fn is_ssl_mode(k: &str) -> bool {
+    ["ssl-mode", "ssl_mode", "sslmode"]
+        .into_iter()
+        .any(|name| k.eq_ignore_ascii_case(name))
+}
+
+/// `ssl-mode=PREFERRED` (TRANSPORT-SECURITY-POLICY §5, BUSBAR-3142 in this store's range).
+const PREFERRED_REFUSED: &str = "BUSBAR-3142: ssl-mode=PREFERRED is opportunistic: it falls back \
+     to plaintext without telling anyone, which busbar never does. Set ssl-mode=REQUIRED (busbar \
+     verifies the server against advanced.tls), or set ssl-mode=DISABLED and add this line to \
+     this instance's block: insecure_transport: { accept: plaintext, reason: \"<why this is \
+     acceptable>\" }";
+
+/// A verifying `ssl-mode` with `socket=`: busbar's connector has no TLS on a unix socket.
+const TLS_OVER_A_SOCKET: &str = "mysql store: TLS is not supported over a unix socket (socket=): \
+     busbar's connector has no TLS on one. Remove ssl-mode to connect over the socket in \
+     plaintext, or reach the server over TCP with TLS";
+
+/// The failure of a TLS connect whose server does not offer TLS (no CLIENT_SSL in its greeting;
+/// TRANSPORT-SECURITY-POLICY §5): no plaintext fallback, and the line that would accept it.
+fn declined_tls(address: &str) -> Error {
+    Error::Driver(DriverError::TlsDeclined(format!(
+        "BUSBAR-3142: the mysql server at {address} does not offer TLS, and busbar connects only \
+         over verified TLS. Turn on TLS on the server, or set ssl-mode=DISABLED and add this line \
+         to this instance's block: insecure_transport: {{ accept: plaintext, reason: \"<why this \
+         is acceptable>\" }}"
+    )))
 }
 
 fn is_tls_parameter(k: &str) -> bool {
@@ -820,6 +863,7 @@ impl Opts {
             port,
             db_name,
             socket: None,
+            tls: true,
             compress: false,
             compression_level: Compression::default().level(),
             tcp_connect_timeout_ms: None,
@@ -830,6 +874,8 @@ impl Opts {
             credential_url,
             dial: String::new(),
         };
+        // `ssl-mode`: `Some(true)` verifying, `Some(false)` DISABLED, `None` not written.
+        let mut ssl_mode: Option<bool> = None;
         for (index, (key, value)) in url.query_pairs().into_owned().enumerate() {
             // A repeated parameter takes its last value, as the driver's map of them kept it.
             if url
@@ -908,6 +954,14 @@ impl Opts {
                     }
                     opts.max_allowed_packet = Some(n);
                 }
+                k if is_ssl_mode(k) => {
+                    ssl_mode = Some(match value.to_ascii_uppercase().as_str() {
+                        "REQUIRED" | "VERIFY_CA" | "VERIFY_IDENTITY" => true,
+                        "DISABLED" => false,
+                        "PREFERRED" => return Err(UrlError::Transport(PREFERRED_REFUSED)),
+                        _ => return Err(invalid_value(key, value)),
+                    });
+                }
                 k if is_tls_parameter(k) => {
                     // The key may be the tail of an unencoded password: withheld when one is set.
                     let key = if has_password { None } else { Some(key) };
@@ -915,6 +969,13 @@ impl Opts {
                 }
                 _ => return Err(UrlError::UnknownParameter(key)),
             }
+        }
+        // A unix socket carries no TLS (the connector has none on one): plaintext unless a verifying
+        // mode was asked for, which is refused rather than silently dropped.
+        match (opts.socket.is_some(), ssl_mode) {
+            (true, Some(true)) => return Err(UrlError::Transport(TLS_OVER_A_SOCKET)),
+            (true, _) => opts.tls = false,
+            (false, mode) => opts.tls = mode.unwrap_or(true),
         }
         // The dial target is written once, straight into the text the settings keep.
         let port = opts.port;
@@ -1009,6 +1070,19 @@ impl Io {
         }
     }
 
+    /// Secure the connection from its next byte on: the host's verified upgrade (busbar's trust
+    /// store, `advanced.tls`), checking the server's certificate against `name`.
+    async fn upgrade(&mut self, name: &str) -> Result<(), String> {
+        match self {
+            Io::Wire(w) => w
+                .upgrade_secure(Some(name))
+                .await
+                .map_err(|e| failure_text(&e)),
+            #[cfg(test)]
+            Io::Tcp(_) => Err("the test TCP stream has no TLS".into()),
+        }
+    }
+
     fn wire(&self) -> Option<&Wire> {
         match self {
             Io::Wire(w) => Some(w),
@@ -1073,6 +1147,8 @@ struct State {
     has_results: bool,
     /// The connection is a unix socket (the driver sent a cleartext password over one).
     socket: bool,
+    /// The connection was secured in band (TLS after the SSLRequest; TRANSPORT-SECURITY-POLICY §5).
+    tls: bool,
 }
 
 /// The kept-connection session ([`Wire::set_session`] needs `Clone`).
@@ -1202,6 +1278,7 @@ impl State {
             rewind: BytesMut::new(),
             has_results: false,
             socket,
+            tls: false,
         }
     }
 }
@@ -1653,6 +1730,9 @@ impl Conn {
             | CapabilityFlags::CLIENT_PLUGIN_AUTH
             | CapabilityFlags::CLIENT_CONNECT_ATTRS
             | (self.st.caps & CapabilityFlags::CLIENT_LONG_FLAG);
+        if self.st.opts.tls {
+            flags.insert(CapabilityFlags::CLIENT_SSL);
+        }
         if self.st.opts.compress {
             flags.insert(CapabilityFlags::CLIENT_COMPRESS);
         }
@@ -1700,6 +1780,9 @@ impl Conn {
             _ => AuthPlugin::MysqlNativePassword,
         };
         drop(payload);
+        if self.st.opts.tls {
+            self.secure().await?;
+        }
         self.write_handshake_response().await?;
         self.continue_auth(false).await?;
         if self.has_capability(CapabilityFlags::CLIENT_COMPRESS) {
@@ -1722,6 +1805,56 @@ impl Conn {
         self.initialize(init).await
     }
 
+    /// TLS in band (TRANSPORT-SECURITY-POLICY §5, TLS_INBAND): a server that does not offer TLS is
+    /// refused with nothing sent in clear; otherwise the SSLRequest (the handshake response's first
+    /// 32 bytes: capabilities with CLIENT_SSL, max packet, collation, 23 reserved zeros), then the
+    /// host's verified upgrade. The handshake response follows over TLS.
+    async fn secure(&mut self) -> Result<()> {
+        if !self.has_capability(CapabilityFlags::CLIENT_SSL) {
+            self.broken = true;
+            return Err(declined_tls(&self.st.opts.dial));
+        }
+        let mut request = [0_u8; 32];
+        request[..4].copy_from_slice(&self.st.caps.bits().to_le_bytes());
+        request[4..8].copy_from_slice(&self.max_packet().to_le_bytes());
+        request[8] = self.collation();
+        self.write_packet(&request).await?;
+        if !self.st.inbuf.is_empty() {
+            self.broken = true;
+            return Err(Error::Io(
+                "the server sent unencrypted data before the TLS upgrade".into(),
+            ));
+        }
+        let name = match &self.st.opts.host {
+            url::Host::Domain(d) => d.clone(),
+            url::Host::Ipv4(ip) => ip.to_string(),
+            url::Host::Ipv6(ip) => ip.to_string(),
+        };
+        if let Err(e) = self.io.upgrade(&name).await {
+            self.broken = true;
+            return Err(Error::Io(self.st.opts.scrub(e)));
+        }
+        self.st.tls = true;
+        Ok(())
+    }
+
+    /// The `max_allowed_packet` the handshake states.
+    fn max_packet(&self) -> u32 {
+        self.st
+            .opts
+            .max_allowed_packet
+            .unwrap_or(DEFAULT_MAX_ALLOWED_PACKET) as u32
+    }
+
+    /// The connection's collation: utf8mb4 from MySQL 5.5.3, else utf8.
+    fn collation(&self) -> u8 {
+        if self.st.server_version.unwrap_or((0, 0, 0)) >= (5, 5, 3) {
+            45
+        } else {
+            33
+        }
+    }
+
     async fn write_handshake_response(&mut self) -> Result<()> {
         let seq = self.next_auth_seq()?;
         let attrs = connect_attr_pairs();
@@ -1732,16 +1865,8 @@ impl Conn {
             &MysqlHandshake {
                 seq,
                 capabilities: self.st.caps.bits(),
-                max_packet: self
-                    .st
-                    .opts
-                    .max_allowed_packet
-                    .unwrap_or(DEFAULT_MAX_ALLOWED_PACKET) as u32,
-                collation: if self.st.server_version.unwrap_or((0, 0, 0)) >= (5, 5, 3) {
-                    45
-                } else {
-                    33
-                },
+                max_packet: self.max_packet(),
+                collation: self.collation(),
                 user: self.st.opts.user.as_deref().unwrap_or_default().as_bytes(),
                 database: self.st.opts.db_name.as_deref().map(str::as_bytes),
                 auth,
@@ -1863,7 +1988,9 @@ impl Conn {
 
                 Some(0x04) => {
                     let credential = self.st.opts.credential_url.clone();
-                    if self.st.socket {
+                    // Over a unix socket or TLS the password goes as is (libmysqlclient's rule);
+                    // otherwise RSA-encrypted to the server's key.
+                    if self.st.socket || self.st.tls {
                         let seq = self.next_auth_seq()?;
                         let seal = credential.mysql_clear_packet(seq).map_err(auth_refused)?;
                         self.write_auth(seal).await?;
@@ -2826,3 +2953,7 @@ mod tests;
 #[cfg(test)]
 #[path = "mysqlwire_auth_tests.rs"]
 mod auth_tests;
+
+#[cfg(test)]
+#[path = "mysqlwire_tls_tests.rs"]
+mod tls_tests;

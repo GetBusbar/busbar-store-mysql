@@ -268,7 +268,11 @@ impl ScratchDb {
             .split_once('/')
             .expect("the MySQL URL names a database");
         let query = tail.find('?').map_or("", |at| &tail[at..]);
-        let url = format!("{scheme}://{authority}/{name}{query}");
+        // The CI MySQL service's certificate is not one the test host trusts, and a missing
+        // ssl-mode asks for verified TLS (TRANSPORT-SECURITY-POLICY §5): the fixture states its
+        // plaintext.
+        let separator = if query.is_empty() { '?' } else { '&' };
+        let url = format!("{scheme}://{authority}/{name}{query}{separator}ssl-mode=DISABLED");
         Self {
             root,
             admin_options,
@@ -290,14 +294,19 @@ impl Drop for ScratchDb {
     }
 }
 
-/// Strip the SDK-only pin option solely for the independent fixture SQL client.
+/// Strip the SDK-only options (the pin and `ssl-mode`) solely for the independent fixture SQL client.
 pub fn raw_mysql_url(value: &str) -> String {
     let Some((base, query)) = value.split_once('?') else {
         return value.to_owned();
     };
     let query = query
         .split('&')
-        .filter(|pair| pair.split('=').next() != Some("server_public_key_sha256"))
+        .filter(|pair| {
+            !matches!(
+                pair.split('=').next(),
+                Some("server_public_key_sha256" | "ssl-mode")
+            )
+        })
         .collect::<Vec<_>>()
         .join("&");
     if query.is_empty() {

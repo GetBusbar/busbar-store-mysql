@@ -390,7 +390,7 @@ fn open(url: &str) -> Outcome {
 }
 
 fn dsn(options: &str) -> String {
-    format!("mysql://u:{PASSWORD}@127.0.0.1/d?max_allowed_packet=65536{options}")
+    format!("mysql://u:{PASSWORD}@127.0.0.1/d?max_allowed_packet=65536&ssl-mode=DISABLED{options}")
 }
 
 #[test]

@@ -35,7 +35,7 @@ pub(super) fn packet(seq: u8, payload: &[u8]) -> Vec<u8> {
 fn fake_server(
     script: impl FnOnce(TcpStream) + Send + 'static,
 ) -> (Conn, std::thread::JoinHandle<()>) {
-    fake_server_at("mysql://u:p@127.0.0.1:1/d", script)
+    fake_server_at("mysql://u:p@127.0.0.1:1/d?ssl-mode=DISABLED", script)
 }
 
 /// [`fake_server`] with the client's options parsed from `url`.
@@ -213,7 +213,10 @@ fn an_auth_switch_to_ed25519_is_refused_not_a_panic() {
 /// M4: `mysql_old_password` with an empty (or short) nonce is refused, not a panic in the scramble.
 #[test]
 fn an_old_password_switch_with_no_nonce_is_refused_not_a_panic() {
-    let (mut conn, server) = fake_server_at("mysql://u:p@127.0.0.1:1/d?secure_auth=false", |_| {});
+    let (mut conn, server) = fake_server_at(
+        "mysql://u:p@127.0.0.1:1/d?secure_auth=false&ssl-mode=DISABLED",
+        |_| {},
+    );
     for nonce in [&[][..], &[1, 2, 3][..]] {
         let req = AuthSwitchRequest::new("mysql_old_password".as_bytes(), nonce).into_owned();
         assert!(run(conn.auth_switch(req)).is_err());
@@ -416,18 +419,20 @@ fn an_accepted_but_ignored_parameter_is_refused_never_silent() {
         "mysql store: URL parameter `pool_max` is not supported: this store keeps 8 \
          connections over the host's connector"
     );
-    for k in [
-        "ssl",
-        "ssl-mode",
-        "ssl_mode",
-        "require_ssl",
-        "verify_ca",
-        "verify_identity",
-    ] {
+    // TLS is set with `ssl-mode` alone (TRANSPORT-SECURITY-POLICY §5); every other TLS parameter
+    // is refused with the pointer to it.
+    for k in ["ssl", "require_ssl", "verify_ca", "verify_identity"] {
         let m = e(&format!("mysql://u@h/d?{k}=true"));
         assert!(
-            m.contains(&format!("`{k}`")) && m.contains("TLS is not supported by this store"),
+            m.contains(&format!("`{k}`"))
+                && m.contains("TLS is not supported through this parameter: set ssl-mode"),
             "{k}: {m}"
+        );
+    }
+    for k in ["ssl-mode", "ssl_mode"] {
+        assert_eq!(
+            e(&format!("mysql://u@h/d?{k}=true")),
+            format!("Invalid value `true' for URL parameter `{k}'")
         );
     }
 

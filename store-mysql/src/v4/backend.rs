@@ -9,7 +9,7 @@ use busbar_contract::persistence::*;
 use busbar_contract::Secret;
 
 use super::{native, schema};
-use crate::mysqlwire::{Conn, Opts};
+use crate::mysqlwire::{Conn, Opts, UrlError};
 
 busbar_contract::own_seal!(Own);
 pub(super) type OwnSecret = Secret<Vec<u8>, Own>;
@@ -86,9 +86,13 @@ impl Backend for MysqlV4 {
         if settings.input_budget == 0 {
             return Err(refused("input_budget must be positive"));
         }
-        let opts = Opts::from_captured(settings.url.0)
-            .map_err(|_| refused("invalid primitive MySQL URL"))?;
-        if !opts.reaches_loopback_only() {
+        // A transport-security refusal quotes no setting value, so the operator reads its line;
+        // any other URL refusal stays generic (its text may echo the URL).
+        let opts = Opts::from_captured(settings.url.0).map_err(|e| match e {
+            UrlError::Transport(text) => refused(text),
+            _ => refused("invalid primitive MySQL URL"),
+        })?;
+        if !opts.tls && !opts.reaches_loopback_only() {
             return Err(refused(CREDENTIALS_OVER_PLAINTEXT));
         }
         Ok(Self {
@@ -200,11 +204,14 @@ impl Backend for MysqlV4 {
     }
 }
 
-/// The plaintext rule (BUSBAR-3146): this store has no TLS, so its login would cross in clear; it
-/// reaches only a loopback server or a unix socket.
-pub(crate) const CREDENTIALS_OVER_PLAINTEXT: &str = "BUSBAR-3146: the mysql store has no TLS, so \
-     its login would be sent in clear; busbar never sends credentials in clear to a host that is \
-     not loopback. Point the URL at a loopback server or a unix socket (`?socket=`)";
+/// The plaintext rule (BUSBAR-3146): `ssl-mode=DISABLED` sends the login in clear, which the store
+/// keeps off a host that is not loopback until core's transport verdict judges this store's dials
+/// (TRANSPORT-SECURITY-POLICY §3; the MIN-3 port deletes this rule with `reaches_loopback_only`).
+pub(crate) const CREDENTIALS_OVER_PLAINTEXT: &str = "BUSBAR-3146: ssl-mode=DISABLED would send \
+     the store's login in clear to a host that is not loopback; busbar never sends credentials in \
+     clear to such a host. Remove ssl-mode=DISABLED (busbar then connects over TLS and verifies \
+     the server against advanced.tls), or point the URL at a loopback server or a unix socket \
+     (`?socket=`)";
 
 #[cfg(test)]
 mod tests {
@@ -225,12 +232,15 @@ mod tests {
         assert!(MysqlV4::validate(br#"{"url":"mysql://user:password@localhost/database","input_budget":1,"unknown":true}"#).is_err());
     }
 
-    /// One plaintext rule: this store has no TLS, so a login reaches only loopback or a socket.
+    /// TRANSPORT-SECURITY-POLICY §5/§6: TLS in band is the default for every host (no `ssl-mode`,
+    /// REQUIRED, VERIFY_*), so a login to any host goes over verified TLS. Only `ssl-mode=DISABLED`
+    /// is plaintext, and until core's verdict judges this store's dials the store still keeps a
+    /// plaintext login off a host that is not loopback (BUSBAR-3146).
     #[test]
     fn a_login_never_crosses_in_clear_to_a_host_that_is_not_loopback() {
         for url in [
-            "mysql://user:password@db.internal/database",
-            "mysql://user:password@10.0.0.5:3306/database",
+            "mysql://user:password@db.internal/database?ssl-mode=DISABLED",
+            "mysql://user:password@10.0.0.5:3306/database?ssl-mode=DISABLED",
         ] {
             let e = MysqlV4::validate(
                 format!(r#"{{"url":"{url}","input_budget":1048576}}"#).as_bytes(),
@@ -240,12 +250,32 @@ mod tests {
             assert!(!e.contains("password@"), "{e}");
         }
         for url in [
+            "mysql://user:password@db.internal/database",
+            "mysql://user:password@10.0.0.5:3306/database?ssl-mode=REQUIRED",
+            "mysql://user:password@db.internal/database?ssl-mode=VERIFY_IDENTITY",
             "mysql://user:password@127.0.0.1/database",
+            "mysql://user:password@127.0.0.1/database?ssl-mode=DISABLED",
             "mysql://user:password@[::1]/database",
             "mysql://user:password@db.internal/database?socket=/run/mysqld.sock",
         ] {
             MysqlV4::validate(format!(r#"{{"url":"{url}","input_budget":1048576}}"#).as_bytes())
                 .unwrap_or_else(|e| panic!("{url}: {e}"));
         }
+    }
+
+    /// `ssl-mode=PREFERRED` is refused at validation with the policy's own text, not a generic
+    /// "invalid URL" (TRANSPORT-SECURITY-POLICY §5: the operator is told the line to add).
+    #[test]
+    fn ssl_mode_preferred_is_refused_with_the_policy_text() {
+        let e = MysqlV4::validate(
+            br#"{"url":"mysql://user:password@db.internal/database?ssl-mode=PREFERRED","input_budget":1048576}"#,
+        )
+        .expect_err("refused");
+        assert!(
+            e.starts_with("BUSBAR-3142: ssl-mode=PREFERRED is opportunistic"),
+            "{e}"
+        );
+        assert!(e.contains("insecure_transport: { accept: plaintext"), "{e}");
+        assert!(!e.contains("password@"), "{e}");
     }
 }
