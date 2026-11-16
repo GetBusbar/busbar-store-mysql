@@ -86,7 +86,7 @@ pub(crate) const NATIVE_INIT: &[&str] = &[
 ];
 const BATCH_NATIVE_INIT: &str = "SET SESSION sql_mode = CONCAT(@@sql_mode, ',STRICT_ALL_TABLES'), time_zone = '+00:00', transaction_isolation = 'REPEATABLE-READ'";
 
-/// The native identity query ([`crate::legacy::native_identity`]), the first statement of every op.
+/// The native identity query ([`crate::identity::native_identity`]), the first statement of every op.
 pub(crate) const IDENTITY_QUERY: &str = "SELECT @@GLOBAL.server_uuid,DATABASE()";
 
 /// Older dialects and managed SQL filters can reject the combined spelling.

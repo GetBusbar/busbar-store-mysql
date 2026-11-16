@@ -35,6 +35,8 @@ pub(crate) struct MysqlV4 {
     budget: usize,
     info: Arc<OnceLock<BackendInfo>>,
     bootstrap: super::bootstrap::Bootstrap,
+    /// The host this instance was opened on: the data step's recoverable gate asks it.
+    host: Option<Host<busbar_contract::plugin::markers::StoreKind>>,
 }
 
 macro_rules! on_conn {
@@ -79,7 +81,7 @@ impl Backend for MysqlV4 {
     fn open(
         settings: &[u8],
         secrets: &[&[u8]],
-        _: Option<Host<busbar_contract::plugin::markers::StoreKind>>,
+        host: Option<Host<busbar_contract::plugin::markers::StoreKind>>,
     ) -> Result<Self, String> {
         let settings: Settings = busbar_contract::abi::sdk::cred::settings_lent(settings, secrets)
             .map_err(|_| refused("invalid primitive MySQL settings"))?;
@@ -102,15 +104,23 @@ impl Backend for MysqlV4 {
             budget: settings.input_budget,
             info: Arc::new(OnceLock::new()),
             bootstrap: super::bootstrap::Bootstrap::new()?,
+            host,
         })
     }
     fn connect(&self, op: &mut Op<'_>) -> Step<Result<(), String>> {
         let info = self.info.clone();
+        let host = self.host;
         on_conn!(
             self,
             op,
             refused("primitive MySQL connection unavailable"),
             |conn| {
+                // THE DATA STEP first (MIGRATE-ON-BOOT §5): a 1.5.5 store becomes this store's
+                // native format, an empty one a fresh native store; its refusal is the open's.
+                if schema::posture(&mut conn).await.is_err() {
+                    return Err(refused("primitive MySQL physical admission refused"));
+                }
+                crate::migrate::on_open(&mut conn, host.as_ref()).await?;
                 let facts = match schema::open(&mut conn).await {
                     Ok(facts) => facts,
                     // Explain a receipt-era dataset; nothing was changed.
@@ -132,7 +142,7 @@ impl Backend for MysqlV4 {
         request: &lifecycle::Request<Own>,
     ) -> Step<Result<lifecycle::Response<Own>, lifecycle::Error>> {
         self.bootstrap
-            .call(op, self.opts.clone(), self.info.clone(), request)
+            .call(op, self.opts.clone(), self.host, request)
     }
     fn connect_prepared(
         &self,

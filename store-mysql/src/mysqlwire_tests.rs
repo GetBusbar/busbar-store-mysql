@@ -745,7 +745,7 @@ fn native_identity_batch_and_mariadb_fallback_preserve_exact_bytes_and_bounds() 
             }
         });
         conn.st.caps = mysql_common::constants::CapabilityFlags::CLIENT_PROTOCOL_41;
-        let bytes = run(crate::legacy::native_identity(&mut conn)).unwrap();
+        let bytes = run(crate::identity::native_identity(&mut conn)).unwrap();
         let kind = if maria {
             "mariadb-server-uid"
         } else {
@@ -767,8 +767,8 @@ fn native_identity_batch_and_mariadb_fallback_preserve_exact_bytes_and_bounds() 
         });
         conn.st.caps = mysql_common::constants::CapabilityFlags::CLIENT_PROTOCOL_41;
         assert_eq!(
-            run(crate::legacy::native_identity(&mut conn)),
-            Err(crate::legacy::Error::UnknownFormat)
+            run(crate::identity::native_identity(&mut conn)),
+            Err(crate::identity::Error::UnknownFormat)
         );
         drop(conn);
         server.join().unwrap();
@@ -797,7 +797,7 @@ fn native_identity_rejects_malformed_or_denied_metadata_without_weaker_fallback(
             assert_eq!(stream.read(&mut extra).unwrap(), 0);
         });
         conn.st.caps = mysql_common::constants::CapabilityFlags::CLIENT_PROTOCOL_41;
-        assert!(run(crate::legacy::native_identity(&mut conn)).is_err());
+        assert!(run(crate::identity::native_identity(&mut conn)).is_err());
         drop(conn);
         server.join().unwrap();
     }
