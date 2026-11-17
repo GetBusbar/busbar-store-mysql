@@ -8,8 +8,8 @@
 //! of the returned CONFIG is a fixed point.
 
 use busbar_plugin_abi::fail::{refused, Fail};
-use serde_json::{Map, Value};
-use zeroize::{Zeroize, Zeroizing};
+use busbar_plugin_abi::secure::SecureVec;
+use serde_json::Value;
 
 /// The JSON Schema of the bag. It covers every shape `open` accepts (round 31): the current one and a 1.5.5 bag,
 /// whose other keys the store drops and states back through CONFIG, so it names no `additionalProperties`.
@@ -23,12 +23,12 @@ const BUDGET_KEY: &str = "input_budget";
 
 /// What `open` learned from the bag.
 pub(crate) struct Settled {
-    /// The connection URL (it carries the login): wiped when dropped.
-    pub(crate) url: Zeroizing<String>,
+    /// The connection URL's UTF-8 bytes (it carries the login): wiped when dropped.
+    pub(crate) url: SecureVec,
     /// The most request bytes one entry accepts.
     pub(crate) budget: usize,
     /// The canonical bag, when the bag held anything the store drops or lacked what it adds; `None` = canonical.
-    pub(crate) canonical: Option<Zeroizing<Vec<u8>>>,
+    pub(crate) canonical: Option<SecureVec>,
     /// One report line per dropped or added key.
     pub(crate) report: Vec<String>,
 }
@@ -63,9 +63,9 @@ pub(crate) fn settle(bytes: &[u8]) -> Result<Settled, Fail> {
         )));
     };
     let url = match bag.remove(URL_KEY) {
-        Some(Value::String(text)) if !text.trim().is_empty() => Zeroizing::new(text),
-        Some(Value::String(mut text)) => {
-            text.zeroize();
+        Some(Value::String(text)) if !text.trim().is_empty() => SecureVec::from(text.into_bytes()),
+        Some(Value::String(text)) => {
+            drop(SecureVec::from(text.into_bytes()));
             return Err(config("settings.url must not be empty"));
         }
         Some(_) => return Err(config("settings.url must be a string")),
@@ -105,15 +105,9 @@ pub(crate) fn settle(bytes: &[u8]) -> Result<Settled, Fail> {
     let canonical = if report.is_empty() {
         None
     } else {
-        let mut kept = Map::new();
-        kept.insert(URL_KEY.to_owned(), Value::String(url.as_str().to_owned()));
-        kept.insert(BUDGET_KEY.to_owned(), Value::from(budget));
-        let bytes = serde_json::to_vec(&Value::Object(kept.clone()))
-            .map_err(|_| config("invalid mysql store config"))?;
-        if let Some(Value::String(mut copy)) = kept.remove(URL_KEY) {
-            copy.zeroize();
-        }
-        Some(Zeroizing::new(bytes))
+        let text =
+            std::str::from_utf8(&url).map_err(|_| config("settings.url must be a string"))?;
+        Some(canonical_bag(text, budget)?)
     };
     Ok(Settled {
         url,
@@ -121,6 +115,43 @@ pub(crate) fn settle(bytes: &[u8]) -> Result<Settled, Fail> {
         canonical,
         report,
     })
+}
+
+/// The canonical bag's leading bytes, up to the budget's digits, and the bytes between them and the URL.
+const BAG_HEAD: &[u8] = br#"{"input_budget":"#;
+const BAG_URL: &[u8] = br#","url":"#;
+
+/// The canonical bag's exact allocation for a URL of `url_len` bytes: the head, the most digits a u64
+/// has (20), the URL key, the most sonic-rs reserves to write one string (`len * 6 + 32 + 3`, its
+/// `write_string_fast`), and the closing `}`. `None` on overflow.
+fn canonical_cap(url_len: usize) -> Option<usize> {
+    url_len
+        .checked_mul(6)?
+        .checked_add(32 + 3)?
+        .checked_add(BAG_HEAD.len() + 20 + BAG_URL.len() + 1)
+}
+
+/// The canonical bag `{"input_budget":N,"url":"..."}` (the key order and compact spacing it always had),
+/// written into ONE presized allocation that a [`SecureVec`] then adopts without a copy: sonic-rs only
+/// reserves, which never reallocates while the room is there, so the escaped URL lives in exactly that
+/// allocation and is wiped when the bag drops.
+///
+/// # Errors
+/// REFUSED R_CONFIG when the size overflows, the memory is not there, or the URL cannot be written.
+fn canonical_bag(url: &str, budget: u64) -> Result<SecureVec, Fail> {
+    let refused = || config("invalid mysql store config");
+    let cap = canonical_cap(url.len()).ok_or_else(refused)?;
+    let mut out: Vec<u8> = Vec::new();
+    out.try_reserve_exact(cap).map_err(|_| refused())?;
+    out.extend_from_slice(BAG_HEAD);
+    out.extend_from_slice(budget.to_string().as_bytes());
+    out.extend_from_slice(BAG_URL);
+    if sonic_rs::to_writer(&mut out, url).is_err() {
+        drop(SecureVec::from(out));
+        return Err(refused());
+    }
+    out.push(b'}');
+    Ok(SecureVec::from(out))
 }
 
 #[cfg(test)]
@@ -140,7 +171,7 @@ mod tests {
             r#"{{"url":"{URL}","input_budget":1048576}}"#
         )))
         .unwrap();
-        assert_eq!(s.url.as_str(), URL);
+        assert_eq!(s.url.as_slice(), URL.as_bytes());
         assert_eq!(s.budget, 1_048_576);
         assert!(s.canonical.is_none() && s.report.is_empty());
     }
@@ -168,6 +199,49 @@ mod tests {
         // The canonical form is a fixed point.
         let again = settle(s.canonical.as_deref().unwrap()).unwrap();
         assert!(again.canonical.is_none() && again.report.is_empty());
+    }
+
+    /// DES-store-zeroizing-residual T2b: the canonical bag's exact bytes (key order, spacing and the
+    /// string escapes), for the plain 1.5.5 URL and for a URL holding `"`, `\` and U+0001, written
+    /// out as literals so the test needs no serializer of its own.
+    #[test]
+    fn the_canonical_bag_bytes_are_exact() {
+        let s = settle(&bag(&format!(r#"{{"url":"{URL}","pool_size":8}}"#))).unwrap();
+        assert_eq!(
+            s.canonical.as_deref(),
+            Some(&br#"{"input_budget":67108864,"url":"mysql://u:p@127.0.0.1/db"}"#[..])
+        );
+        let s = settle(&bag(
+            r#"{"url":"mysql://u:p\"q\\r\u0001@127.0.0.1/db","pool_size":8}"#,
+        ))
+        .unwrap();
+        assert_eq!(
+            s.canonical.as_deref(),
+            Some(&br#"{"input_budget":67108864,"url":"mysql://u:p\"q\\r\u0001@127.0.0.1/db"}"#[..])
+        );
+    }
+
+    /// DES-store-zeroizing-residual T2 (#24): the settled URL and the canonical bag are SDK
+    /// `SecureVec`s.
+    #[test]
+    fn the_settled_url_and_canonical_bag_are_sdk_secure_vecs() {
+        use busbar_plugin_abi::secure::SecureVec;
+        let s = settle(&bag(&format!(r#"{{"url":"{URL}","pool_size":8}}"#))).unwrap();
+        let url: &SecureVec = &s.url;
+        assert_eq!(url.as_slice(), URL.as_bytes());
+        let canonical: Option<&SecureVec> = s.canonical.as_ref();
+        assert!(canonical.is_some());
+    }
+
+    /// DES-store-zeroizing-residual T2c (#24): the canonical bag is written into the one allocation
+    /// sized up front (16 + 20 + 7 + (24 * 6 + 35) + 1 = 223 for the 24-byte URL); a regrowth, which
+    /// would leave an unwiped copy behind, would change the capacity.
+    #[test]
+    fn the_canonical_bag_never_regrows() {
+        let s = settle(&bag(&format!(r#"{{"url":"{URL}","pool_size":8}}"#))).unwrap();
+        assert_eq!(URL.len(), 24);
+        assert_eq!(canonical_cap(URL.len()), Some(223));
+        assert_eq!(s.canonical.as_ref().map(SecureVec::capacity), Some(223));
     }
 
     #[test]

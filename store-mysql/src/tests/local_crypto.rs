@@ -9,6 +9,7 @@
 //! CI service's test user is a `mysql_native_password` user (or one whose sha2 password the server has cached).
 
 use busbar_plugin_abi::host::{CryptoErr, Hash};
+use busbar_plugin_abi::secure::SecureVec;
 use sha2::Digest as _;
 
 use crate::wire::{Crypto, Error, Result};
@@ -74,10 +75,10 @@ fn sha1(data: &[u8]) -> [u8; 20] {
 }
 
 impl Crypto for LocalCrypto {
-    fn digest(&self, hash: Hash, data: &[u8]) -> Result<Vec<u8>> {
+    fn digest(&self, hash: Hash, data: &[u8]) -> Result<SecureVec> {
         match hash {
-            Hash::Sha1 => Ok(sha1(data).to_vec()),
-            Hash::Sha256 => Ok(sha2::Sha256::digest(data).to_vec()),
+            Hash::Sha1 => Ok(SecureVec::from(sha1(data).to_vec())),
+            Hash::Sha256 => Ok(SecureVec::from(sha2::Sha256::digest(data).to_vec())),
             _ => Err(Error::Crypto(CryptoErr::Unavailable)),
         }
     }

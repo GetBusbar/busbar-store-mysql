@@ -29,7 +29,6 @@ use mysql_common::io::ParseBuf;
 use mysql_common::packets::{AuthPlugin, Column, HandshakePacket};
 use mysql_common::row::convert::{from_row_opt, FromRow};
 use mysql_common::value::{TextValue, ValueDeserializer};
-use zeroize::Zeroizing;
 
 pub(crate) use mysql_common::params::Params;
 pub(crate) use mysql_common::row::Row;
@@ -213,15 +212,17 @@ fn allocation(_: busbar_plugin_abi::secure::Overflow) -> Error {
 /// The digests and the RSA step the handshake needs. The host's backend in production ([`Host`]); a test host
 /// supplies its own.
 pub(crate) trait Crypto: Sync {
-    fn digest(&self, hash: Hash, data: &[u8]) -> Result<Vec<u8>>;
+    fn digest(&self, hash: Hash, data: &[u8]) -> Result<SecureVec>;
     fn rsa_oaep_sha1(&self, spki_der: &[u8], plain: &[u8]) -> Result<Vec<u8>>;
     /// Fill `buf` with random bytes (dataset identities).
     fn random(&self, buf: &mut [u8]) -> Result<()>;
 }
 
 impl Crypto for Host {
-    fn digest(&self, hash: Hash, data: &[u8]) -> Result<Vec<u8>> {
-        Ok(HostExt::digest(self, hash, data)?.as_slice().to_vec())
+    fn digest(&self, hash: Hash, data: &[u8]) -> Result<SecureVec> {
+        Ok(SecureVec::from(
+            HostExt::digest(self, hash, data)?.as_slice(),
+        ))
     }
     fn rsa_oaep_sha1(&self, spki_der: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
         Ok(HostExt::rsa_oaep_sha1_encrypt(
@@ -248,12 +249,12 @@ fn scramble_native(c: &dyn Crypto, password: &[u8], nonce: &[u8]) -> Result<Secu
     if password.is_empty() {
         return Ok(SecureVec::new());
     }
-    let s1 = Zeroizing::new(c.digest(Hash::Sha1, password)?);
-    let s2 = Zeroizing::new(c.digest(Hash::Sha1, &s1)?);
+    let s1 = c.digest(Hash::Sha1, password)?;
+    let s2 = c.digest(Hash::Sha1, &s1)?;
     let mut cat = SecureVec::new();
     cat.extend(nonce).map_err(allocation)?;
     cat.extend(&s2).map_err(allocation)?;
-    let s3 = Zeroizing::new(c.digest(Hash::Sha1, &cat)?);
+    let s3 = c.digest(Hash::Sha1, &cat)?;
     xor(&s1, &s3)
 }
 
@@ -262,12 +263,12 @@ fn scramble_sha2(c: &dyn Crypto, password: &[u8], nonce: &[u8]) -> Result<Secure
     if password.is_empty() {
         return Ok(SecureVec::new());
     }
-    let s1 = Zeroizing::new(c.digest(Hash::Sha256, password)?);
-    let s2 = Zeroizing::new(c.digest(Hash::Sha256, &s1)?);
+    let s1 = c.digest(Hash::Sha256, password)?;
+    let s2 = c.digest(Hash::Sha256, &s1)?;
     let mut cat = SecureVec::new();
     cat.extend(&s2).map_err(allocation)?;
     cat.extend(nonce).map_err(allocation)?;
-    let s3 = Zeroizing::new(c.digest(Hash::Sha256, &cat)?);
+    let s3 = c.digest(Hash::Sha256, &cat)?;
     xor(&s1, &s3)
 }
 
@@ -638,7 +639,7 @@ impl Conn {
             },
             #[cfg(test)]
             Io::Socket(s) => {
-                let mut chunk = Zeroizing::new(vec![0u8; READ_CHUNK as usize]);
+                let mut chunk = SecureVec::zeroed(READ_CHUNK as usize);
                 match s.read_into(&mut chunk).await {
                     Ok(0) | Err(_) => {
                         self.broken = true;
@@ -1046,7 +1047,7 @@ impl Conn {
             .ok_or(Error::Protocol("the server's public key is not PEM"))?;
         if let Some(pin) = opts.rsa_pin {
             let seen = crypto.digest(Hash::Sha256, &der)?;
-            if seen != pin {
+            if seen.as_slice() != pin {
                 self.broken = true;
                 return Err(Error::Config(
                     "the MySQL server's RSA public key does not match the operator's \
@@ -1333,7 +1334,7 @@ mod tests {
     /// A deterministic stand-in for the host's digests: the scramble algebra is what is tested.
     struct Echo;
     impl Crypto for Echo {
-        fn digest(&self, hash: Hash, data: &[u8]) -> Result<Vec<u8>> {
+        fn digest(&self, hash: Hash, data: &[u8]) -> Result<SecureVec> {
             let n = if matches!(hash, Hash::Sha1) { 20 } else { 32 };
             let mut out = vec![0u8; n];
             for (i, b) in data.iter().enumerate() {
@@ -1342,7 +1343,7 @@ mod tests {
                     .wrapping_add(*b)
                     .wrapping_add(i as u8);
             }
-            Ok(out)
+            Ok(SecureVec::from(out))
         }
         fn rsa_oaep_sha1(&self, _: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
             Ok(plain.to_vec())
@@ -1363,6 +1364,29 @@ mod tests {
         let a = scramble_sha2(&Echo, b"pw", &nonce).unwrap();
         let b = scramble_sha2(&Echo, b"pw2", &nonce).unwrap();
         assert_ne!(a.as_slice(), b.as_slice());
+    }
+
+    /// DES-store-zeroizing-residual T2 (#24): a digest the handshake asks for comes back in an SDK
+    /// `SecureVec`, from the host and from a test stand-in alike.
+    #[test]
+    fn crypto_digests_are_sdk_secure_vecs() {
+        let _: fn(&Host, Hash, &[u8]) -> Result<SecureVec> = <Host as Crypto>::digest;
+        let _: fn(&Echo, Hash, &[u8]) -> Result<SecureVec> = <Echo as Crypto>::digest;
+    }
+
+    /// DES-store-zeroizing-residual T4(b) (#24): every intermediate digest of a scramble (`s1`, `s2`,
+    /// `s3`), the `cat` buffer and the result are wiping SDK owners, so dropping a scramble's work
+    /// counts exactly five drop wipes, for both plugins.
+    #[test]
+    fn every_scramble_digest_wipes_in_an_sdk_owner() {
+        use busbar_plugin_test::wipe_counts;
+        let nonce = [7u8; 20];
+        for scramble in [scramble_native, scramble_sha2] {
+            let (_, dropped) = wipe_counts();
+            drop(scramble(&Echo, b"pw", &nonce).unwrap());
+            let (_, dropped_after) = wipe_counts();
+            assert_eq!(dropped_after - dropped, 5, "s1, s2, s3, cat and the result");
+        }
     }
 
     /// TRANSPORT-SECURITY-POLICY 5 and 8 mysql P arm, declined TLS: a server whose handshake lacks CLIENT_SSL fails the
