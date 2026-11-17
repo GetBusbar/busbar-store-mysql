@@ -10,7 +10,7 @@
 //! ([`crate::sql`]), results come back as text rows typed by their column definitions (`mysql_common`). There is
 //! no prepared statement, so there is no per-connection statement state to keep.
 //!
-//! Every credential-bearing byte goes through `Zeroizing` buffers, and the scrambles are the host's SHA-1 and
+//! Owned packet and credential assembly uses `SecureVec` buffers, and the scrambles are the host's SHA-1 and
 //! SHA-256 (the one crypto backend, §5.2); the RSA step of `caching_sha2_password` is the host's
 //! `rsa_oaep_sha1_encrypt`.
 
@@ -23,12 +23,13 @@ use busbar_plugin_abi::fail::{fact, failed, refused, Fail};
 use busbar_plugin_abi::host::{CryptoErr, Hash, Host, HostExt, Key};
 use busbar_plugin_abi::need::need as nd;
 use busbar_plugin_abi::need::{egress, TrustHandle};
+use busbar_plugin_abi::secure::SecureVec;
 use mysql_common::constants::{CapabilityFlags, ColumnFlags, ColumnType, StatusFlags};
 use mysql_common::io::ParseBuf;
 use mysql_common::packets::{AuthPlugin, Column, HandshakePacket};
 use mysql_common::row::convert::{from_row_opt, FromRow};
 use mysql_common::value::{TextValue, ValueDeserializer};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 pub(crate) use mysql_common::params::Params;
 pub(crate) use mysql_common::row::Row;
@@ -203,6 +204,10 @@ impl From<CryptoErr> for Error {
 
 pub(crate) type Result<T, E = Error> = std::result::Result<T, E>;
 
+fn allocation(_: busbar_plugin_abi::secure::Overflow) -> Error {
+    Error::Verdict(Fail::failed(failed::F_LIMIT))
+}
+
 // ---- crypto ----
 
 /// The digests and the RSA step the handshake needs. The host's backend in production ([`Host`]); a test host
@@ -230,34 +235,40 @@ impl Crypto for Host {
     }
 }
 
-fn xor(a: &[u8], b: &[u8]) -> Zeroizing<Vec<u8>> {
-    Zeroizing::new(a.iter().zip(b).map(|(x, y)| x ^ y).collect())
+fn xor(a: &[u8], b: &[u8]) -> Result<SecureVec> {
+    let mut out = SecureVec::with_capacity(a.len().min(b.len())).map_err(allocation)?;
+    for (x, y) in a.iter().zip(b) {
+        out.push(x ^ y).map_err(allocation)?;
+    }
+    Ok(out)
 }
 
 /// `mysql_native_password`: SHA1(password) XOR SHA1(nonce ++ SHA1(SHA1(password))).
-fn scramble_native(c: &dyn Crypto, password: &[u8], nonce: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+fn scramble_native(c: &dyn Crypto, password: &[u8], nonce: &[u8]) -> Result<SecureVec> {
     if password.is_empty() {
-        return Ok(Zeroizing::new(Vec::new()));
+        return Ok(SecureVec::new());
     }
     let s1 = Zeroizing::new(c.digest(Hash::Sha1, password)?);
     let s2 = Zeroizing::new(c.digest(Hash::Sha1, &s1)?);
-    let mut cat = Zeroizing::new(nonce.to_vec());
-    cat.extend_from_slice(&s2);
+    let mut cat = SecureVec::new();
+    cat.extend(nonce).map_err(allocation)?;
+    cat.extend(&s2).map_err(allocation)?;
     let s3 = Zeroizing::new(c.digest(Hash::Sha1, &cat)?);
-    Ok(xor(&s1, &s3))
+    xor(&s1, &s3)
 }
 
 /// `caching_sha2_password`: SHA256(password) XOR SHA256(SHA256(SHA256(password)) ++ nonce).
-fn scramble_sha2(c: &dyn Crypto, password: &[u8], nonce: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+fn scramble_sha2(c: &dyn Crypto, password: &[u8], nonce: &[u8]) -> Result<SecureVec> {
     if password.is_empty() {
-        return Ok(Zeroizing::new(Vec::new()));
+        return Ok(SecureVec::new());
     }
     let s1 = Zeroizing::new(c.digest(Hash::Sha256, password)?);
     let s2 = Zeroizing::new(c.digest(Hash::Sha256, &s1)?);
-    let mut cat = Zeroizing::new(s2.to_vec());
-    cat.extend_from_slice(nonce);
+    let mut cat = SecureVec::new();
+    cat.extend(&s2).map_err(allocation)?;
+    cat.extend(nonce).map_err(allocation)?;
     let s3 = Zeroizing::new(c.digest(Hash::Sha256, &cat)?);
-    Ok(xor(&s1, &s3))
+    xor(&s1, &s3)
 }
 
 /// The DER SubjectPublicKeyInfo inside a PEM `PUBLIC KEY` block.
@@ -365,24 +376,28 @@ fn lenenc(b: &[u8]) -> Option<(u64, usize)> {
     }
 }
 
-fn put_lenenc(out: &mut Vec<u8>, n: usize) {
+fn put_lenenc(out: &mut SecureVec, n: usize) -> Result<()> {
     if n < 251 {
-        out.push(u8::try_from(n).unwrap_or(250));
+        out.push(u8::try_from(n).unwrap_or(250))
+            .map_err(allocation)?;
     } else if n < 1 << 16 {
-        out.push(0xfc);
-        out.extend_from_slice(&u16::try_from(n).unwrap_or(u16::MAX).to_le_bytes());
+        out.push(0xfc).map_err(allocation)?;
+        out.extend(&u16::try_from(n).unwrap_or(u16::MAX).to_le_bytes())
+            .map_err(allocation)?;
     } else if n < 1 << 24 {
-        out.push(0xfd);
-        out.extend_from_slice(&u32::try_from(n).unwrap_or(0xff_ffff).to_le_bytes()[..3]);
+        out.push(0xfd).map_err(allocation)?;
+        out.extend(&u32::try_from(n).unwrap_or(0xff_ffff).to_le_bytes()[..3])
+            .map_err(allocation)?;
     } else {
-        out.push(0xfe);
-        out.extend_from_slice(&(n as u64).to_le_bytes());
+        out.push(0xfe).map_err(allocation)?;
+        out.extend(&(n as u64).to_le_bytes()).map_err(allocation)?;
     }
+    Ok(())
 }
 
-fn put_lenenc_str(out: &mut Vec<u8>, s: &[u8]) {
-    put_lenenc(out, s.len());
-    out.extend_from_slice(s);
+fn put_lenenc_str(out: &mut SecureVec, s: &[u8]) -> Result<()> {
+    put_lenenc(out, s.len())?;
+    out.extend(s).map_err(allocation)
 }
 
 /// An ERR packet's error (the packet starts `0xff`). `None` for MariaDB's progress report (code `0xffff`).
@@ -483,7 +498,7 @@ enum Io {
 /// ONE SERVER SESSION on one host connection.
 pub(crate) struct Conn {
     io: Io,
-    inbuf: Zeroizing<Vec<u8>>,
+    inbuf: SecureVec,
     seq: u8,
     sess: Session,
     pooled: u64,
@@ -497,7 +512,7 @@ impl Conn {
     fn new(io: Io, sess: Session, pooled: u64) -> Self {
         Conn {
             io,
-            inbuf: Zeroizing::new(Vec::new()),
+            inbuf: SecureVec::new(),
             seq: 0,
             sess,
             pooled,
@@ -630,7 +645,7 @@ impl Conn {
                         Err(Error::Io("server disconnected"))
                     }
                     Ok(n) => {
-                        self.inbuf.extend_from_slice(&chunk[..n]);
+                        self.inbuf.extend(&chunk[..n]).map_err(allocation)?;
                         Ok(())
                     }
                 }
@@ -640,11 +655,7 @@ impl Conn {
 
     /// Drop `n` bytes off the front of the input buffer, wiping what the move leaves behind.
     fn consume(&mut self, n: usize) {
-        let len = self.inbuf.len();
-        self.inbuf.copy_within(n..len, 0);
-        let kept = len - n;
-        self.inbuf[kept..].zeroize();
-        self.inbuf.truncate(kept);
+        self.inbuf.consume(n);
     }
 
     async fn write_raw(&mut self, bytes: &[u8]) -> Result<()> {
@@ -664,15 +675,20 @@ impl Conn {
 
     /// One packet (or several, over 16 MiB) with the next sequence ids.
     async fn send(&mut self, payload: &[u8]) -> Result<()> {
-        let mut out = Zeroizing::new(Vec::with_capacity(payload.len() + 8));
+        let packets = payload.len() / 0xff_ffff + 1;
+        let size = packets
+            .checked_mul(4)
+            .and_then(|headers| payload.len().checked_add(headers))
+            .ok_or_else(|| allocation(busbar_plugin_abi::secure::Overflow))?;
+        let mut out = SecureVec::with_capacity(size).map_err(allocation)?;
         let mut rest = payload;
         loop {
             let n = rest.len().min(0xff_ffff);
             let head = u32::try_from(n).unwrap_or(0xff_ffff).to_le_bytes();
-            out.extend_from_slice(&head[..3]);
-            out.push(self.seq);
+            out.extend(&head[..3]).map_err(allocation)?;
+            out.push(self.seq).map_err(allocation)?;
             self.seq = self.seq.wrapping_add(1);
-            out.extend_from_slice(&rest[..n]);
+            out.extend(&rest[..n]).map_err(allocation)?;
             rest = &rest[n..];
             if n < 0xff_ffff {
                 break;
@@ -687,16 +703,20 @@ impl Conn {
             return Err(Error::Io("connection is broken"));
         }
         self.seq = 0;
-        let mut payload = Zeroizing::new(Vec::with_capacity(1 + data.len()));
-        payload.push(cmd);
-        payload.extend_from_slice(data);
+        let size = data
+            .len()
+            .checked_add(1)
+            .ok_or_else(|| allocation(busbar_plugin_abi::secure::Overflow))?;
+        let mut payload = SecureVec::with_capacity(size).map_err(allocation)?;
+        payload.push(cmd).map_err(allocation)?;
+        payload.extend(data).map_err(allocation)?;
         self.send(&payload).await
     }
 
     /// One whole packet (continuations joined). An ERR packet is the error; a MariaDB progress report is skipped.
-    async fn read_packet(&mut self) -> Result<Zeroizing<Vec<u8>>> {
+    async fn read_packet(&mut self) -> Result<SecureVec> {
         for _ in 0..MAX_PROGRESS_PACKETS {
-            let mut payload = Zeroizing::new(Vec::new());
+            let mut payload = SecureVec::new();
             loop {
                 while self.inbuf.len() < 4 {
                     self.fill().await?;
@@ -717,7 +737,10 @@ impl Conn {
                     return Err(Error::Protocol("a packet out of sequence"));
                 }
                 self.seq = self.seq.wrapping_add(1);
-                payload.extend_from_slice(&self.inbuf[4..4 + len]);
+                payload.extend(&self.inbuf[4..4 + len]).map_err(|e| {
+                    self.broken = true;
+                    allocation(e)
+                })?;
                 self.consume(4 + len);
                 if len < 0xff_ffff {
                     break;
@@ -873,7 +896,7 @@ impl Conn {
         opts: &Opts,
         plugin: Plug,
         nonce: &[u8],
-    ) -> Result<Zeroizing<Vec<u8>>> {
+    ) -> Result<SecureVec> {
         match plugin {
             Plug::Native => scramble_native(crypto, &opts.password, nonce),
             Plug::Sha2 => scramble_sha2(crypto, &opts.password, nonce),
@@ -889,17 +912,22 @@ impl Conn {
                         "mysql_clear_password is only sent over TLS or a unix socket",
                     ));
                 }
-                Ok(Self::password_nul(opts))
+                Self::password_nul(opts)
             }
         }
     }
 
     /// The password and its NUL, as the cleartext and full-authentication packets carry it.
-    fn password_nul(opts: &Opts) -> Zeroizing<Vec<u8>> {
-        let mut out = Zeroizing::new(Vec::with_capacity(opts.password.len() + 1));
-        out.extend_from_slice(&opts.password);
-        out.push(0);
-        out
+    fn password_nul(opts: &Opts) -> Result<SecureVec> {
+        let size = opts
+            .password
+            .len()
+            .checked_add(1)
+            .ok_or_else(|| allocation(busbar_plugin_abi::secure::Overflow))?;
+        let mut out = SecureVec::with_capacity(size).map_err(allocation)?;
+        out.extend(&opts.password).map_err(allocation)?;
+        out.push(0).map_err(allocation)?;
+        Ok(out)
     }
 
     fn plugin_name(plugin: Plug) -> &'static [u8] {
@@ -912,37 +940,43 @@ impl Conn {
 
     async fn write_handshake_response(&mut self, crypto: &dyn Crypto, opts: &Opts) -> Result<()> {
         let response = self.auth_response(crypto, opts, self.sess.plugin, &self.sess.nonce)?;
-        let mut p = Zeroizing::new(Vec::with_capacity(128 + response.len()));
-        p.extend_from_slice(&self.sess.caps.bits().to_le_bytes());
-        p.extend_from_slice(&Self::max_packet(opts).to_le_bytes());
-        p.push(self.collation());
-        p.extend_from_slice(&[0u8; 23]);
-        p.extend_from_slice(opts.user.as_deref().unwrap_or_default().as_bytes());
-        p.push(0);
+        let mut p = SecureVec::new();
+        p.extend(&self.sess.caps.bits().to_le_bytes())
+            .map_err(allocation)?;
+        p.extend(&Self::max_packet(opts).to_le_bytes())
+            .map_err(allocation)?;
+        p.push(self.collation()).map_err(allocation)?;
+        p.extend(&[0u8; 23]).map_err(allocation)?;
+        p.extend(opts.user.as_deref().unwrap_or_default().as_bytes())
+            .map_err(allocation)?;
+        p.push(0).map_err(allocation)?;
         // CLIENT_SECURE_CONNECTION: a one-byte length (a scramble is 20 or 32 bytes).
-        p.push(u8::try_from(response.len()).unwrap_or(u8::MAX));
-        p.extend_from_slice(&response);
+        p.push(u8::try_from(response.len()).unwrap_or(u8::MAX))
+            .map_err(allocation)?;
+        p.extend(&response).map_err(allocation)?;
         if self
             .sess
             .caps
             .contains(CapabilityFlags::CLIENT_CONNECT_WITH_DB)
         {
-            p.extend_from_slice(opts.db_name.as_deref().unwrap_or_default().as_bytes());
-            p.push(0);
+            p.extend(opts.db_name.as_deref().unwrap_or_default().as_bytes())
+                .map_err(allocation)?;
+            p.push(0).map_err(allocation)?;
         }
-        p.extend_from_slice(Self::plugin_name(self.sess.plugin));
-        p.push(0);
-        let mut attrs = Vec::new();
+        p.extend(Self::plugin_name(self.sess.plugin))
+            .map_err(allocation)?;
+        p.push(0).map_err(allocation)?;
+        let mut attrs = SecureVec::new();
         for (key, value) in [
             ("_client_name", "busbar-store-mysql"),
             ("_client_version", env!("CARGO_PKG_VERSION")),
             ("program_name", "busbar"),
         ] {
-            put_lenenc_str(&mut attrs, key.as_bytes());
-            put_lenenc_str(&mut attrs, value.as_bytes());
+            put_lenenc_str(&mut attrs, key.as_bytes())?;
+            put_lenenc_str(&mut attrs, value.as_bytes())?;
         }
-        put_lenenc(&mut p, attrs.len());
-        p.extend_from_slice(&attrs);
+        put_lenenc(&mut p, attrs.len())?;
+        p.extend(&attrs).map_err(allocation)?;
         self.send(&p).await
     }
 
@@ -1004,7 +1038,7 @@ impl Conn {
     async fn full_auth(&mut self, crypto: &dyn Crypto, opts: &Opts) -> Result<()> {
         // Over a unix socket or TLS the password goes as is (libmysqlclient's rule).
         if self.sess.socket || self.sess.tls {
-            return self.send(&Self::password_nul(opts)).await;
+            return self.send(&Self::password_nul(opts)?).await;
         }
         self.send(&[0x02]).await?;
         let reply = self.read_packet().await?;
@@ -1025,14 +1059,13 @@ impl Conn {
         if nonce.is_empty() {
             return Err(Error::Protocol("no nonce to encrypt the password with"));
         }
-        let plain = Self::password_nul(opts);
-        let masked: Zeroizing<Vec<u8>> = Zeroizing::new(
-            plain
-                .iter()
-                .enumerate()
-                .map(|(i, b)| b ^ nonce[i % nonce.len()])
-                .collect(),
-        );
+        let plain = Self::password_nul(opts)?;
+        let mut masked = SecureVec::with_capacity(plain.len()).map_err(allocation)?;
+        for (i, byte) in plain.iter().enumerate() {
+            masked
+                .push(byte ^ nonce[i % nonce.len()])
+                .map_err(allocation)?;
+        }
         let encrypted = crypto.rsa_oaep_sha1(&der, &masked)?;
         self.send(&encrypted).await
     }
@@ -1151,8 +1184,13 @@ impl Conn {
     }
 
     async fn exec_rows(&mut self, sql: &str, params: Params) -> Result<Vec<Row>> {
-        let text = crate::sql::render(sql, &params).map_err(|m| Error::Sql(m.to_string()))?;
-        self.query_rows(&text).await
+        let text = crate::sql::render(sql, &params).map_err(|m| match m {
+            crate::sql::Mismatch::Allocation => allocation(busbar_plugin_abi::secure::Overflow),
+            other => Error::Sql(other.to_string()),
+        })?;
+        let text = std::str::from_utf8(&text)
+            .map_err(|_| Error::Protocol("rendered statement is not UTF-8"))?;
+        self.query_rows(text).await
     }
 
     pub(crate) async fn exec<T: FromRow>(
@@ -1252,8 +1290,8 @@ mod tests {
     #[test]
     fn length_encoded_integers_round_trip() {
         for n in [0usize, 250, 251, 65_535, 65_536, 16_777_215, 16_777_216] {
-            let mut out = Vec::new();
-            put_lenenc(&mut out, n);
+            let mut out = SecureVec::new();
+            put_lenenc(&mut out, n).unwrap();
             assert_eq!(lenenc(&out), Some((n as u64, out.len())), "{n}");
         }
         assert_eq!(lenenc(&[0xfb]), None);
