@@ -170,6 +170,26 @@ mod tests {
         assert!(again.canonical.is_none() && again.report.is_empty());
     }
 
+    /// DES-store-zeroizing-residual T2b: the canonical bag's exact bytes (key order, spacing and the
+    /// string escapes), for the plain 1.5.5 URL and for a URL holding `"`, `\` and U+0001, written
+    /// out as literals so the test needs no serializer of its own.
+    #[test]
+    fn the_canonical_bag_bytes_are_exact() {
+        let s = settle(&bag(&format!(r#"{{"url":"{URL}","pool_size":8}}"#))).unwrap();
+        assert_eq!(
+            s.canonical.as_deref(),
+            Some(&br#"{"input_budget":67108864,"url":"mysql://u:p@127.0.0.1/db"}"#[..])
+        );
+        let s = settle(&bag(
+            r#"{"url":"mysql://u:p\"q\\r\u0001@127.0.0.1/db","pool_size":8}"#,
+        ))
+        .unwrap();
+        assert_eq!(
+            s.canonical.as_deref(),
+            Some(&br#"{"input_budget":67108864,"url":"mysql://u:p\"q\\r\u0001@127.0.0.1/db"}"#[..])
+        );
+    }
+
     #[test]
     fn a_bad_bag_is_refused_as_config_without_quoting_the_url() {
         for json in [
