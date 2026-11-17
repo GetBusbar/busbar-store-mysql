@@ -162,7 +162,9 @@ mod tests {
         let mut bad = bytes.clone();
         *bad.last_mut().unwrap() = 1;
         assert_eq!(decode(&bad), Err(Malformed));
-        assert_eq!(decode(&bytes[..bytes.len() - 8]).map(|c| c.len()), Ok(4));
+        // Remove the whole final BLOB record, including its heads and padding.
+        let prefix_len = value(&cells[..4]).len();
+        assert_eq!(decode(&bytes[..prefix_len]).map(|c| c.len()), Ok(4));
     }
 
     #[test]
