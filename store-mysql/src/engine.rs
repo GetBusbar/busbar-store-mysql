@@ -921,3 +921,7 @@ mod tests {
         assert!(decode_dataset(&[0; 15], usize::MAX).is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "engine_custody_tests.rs"]
+mod custody_tests;
