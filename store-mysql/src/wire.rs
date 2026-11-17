@@ -1365,6 +1365,14 @@ mod tests {
         assert_ne!(a.as_slice(), b.as_slice());
     }
 
+    /// DES-store-zeroizing-residual T2 (#24): a digest the handshake asks for comes back in an SDK
+    /// `SecureVec`, from the host and from a test stand-in alike.
+    #[test]
+    fn crypto_digests_are_sdk_secure_vecs() {
+        let _: fn(&Host, Hash, &[u8]) -> Result<SecureVec> = <Host as Crypto>::digest;
+        let _: fn(&Echo, Hash, &[u8]) -> Result<SecureVec> = <Echo as Crypto>::digest;
+    }
+
     /// DES-store-zeroizing-residual T4(b) (#24): every intermediate digest of a scramble (`s1`, `s2`,
     /// `s3`), the `cat` buffer and the result are wiping SDK owners, so dropping a scramble's work
     /// counts exactly five drop wipes, for both plugins.

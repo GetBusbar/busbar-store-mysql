@@ -190,6 +190,18 @@ mod tests {
         );
     }
 
+    /// DES-store-zeroizing-residual T2 (#24): the settled URL and the canonical bag are SDK
+    /// `SecureVec`s.
+    #[test]
+    fn the_settled_url_and_canonical_bag_are_sdk_secure_vecs() {
+        use busbar_plugin_abi::secure::SecureVec;
+        let s = settle(&bag(&format!(r#"{{"url":"{URL}","pool_size":8}}"#))).unwrap();
+        let url: &SecureVec = &s.url;
+        assert_eq!(url.as_slice(), URL.as_bytes());
+        let canonical: Option<&SecureVec> = s.canonical.as_ref();
+        assert!(canonical.is_some());
+    }
+
     #[test]
     fn a_bad_bag_is_refused_as_config_without_quoting_the_url() {
         for json in [

@@ -252,6 +252,15 @@ impl Opts {
 mod tests {
     use super::*;
 
+    /// DES-store-zeroizing-residual T2 (#24): the URL password is held by the SDK `SecureVec`, decoded in
+    /// place, never in a `zeroize::Zeroizing` wrapper or a plain `Vec`.
+    #[test]
+    fn the_password_is_an_sdk_secure_vec() {
+        let o = Opts::parse("mysql://user:p%40ss@db.internal:3307/app").unwrap();
+        let password: &busbar_plugin_abi::secure::SecureVec = &o.password;
+        assert_eq!(password.as_slice(), b"p@ss");
+    }
+
     #[test]
     fn a_plain_url_reads_its_parts_and_defaults_to_tls() {
         let o = Opts::parse("mysql://user:p%40ss@db.internal:3307/app").unwrap();
