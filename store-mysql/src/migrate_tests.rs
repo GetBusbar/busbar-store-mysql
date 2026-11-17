@@ -12,7 +12,7 @@ use super::{data, verdict, Arm, Done, POISON, SKIP, STOP, TAMPER};
 use crate::opts::Opts;
 use crate::schema::{self, Facts};
 use crate::wire::Conn;
-use busbar_plugin_test::host_target::{
+use busbar_plugin_test::sockets::{
     InstanceLimits, KindCode, Limits, OpenNeed, Security, SocketCaller, SocketSession,
     SocketTargets, TlsMode, TlsProfile, TrustSource,
 };

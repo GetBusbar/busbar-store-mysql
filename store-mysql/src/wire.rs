@@ -477,7 +477,7 @@ enum Io {
     Need(nd::Conn),
     /// This crate's live tests use the shared, verified-TLS socket host target.
     #[cfg(test)]
-    Socket(busbar_plugin_test::host_target::SocketSession),
+    Socket(busbar_plugin_test::sockets::SocketSession),
 }
 
 /// ONE SERVER SESSION on one host connection.
@@ -550,7 +550,7 @@ impl Conn {
     pub(crate) async fn open_socket(
         crypto: &dyn Crypto,
         opts: &Opts,
-        session: busbar_plugin_test::host_target::SocketSession,
+        session: busbar_plugin_test::sockets::SocketSession,
     ) -> Result<Conn> {
         let mut c = Conn::new(Io::Socket(session), Session::new(opts), 0);
         c.handshake(crypto, opts).await?;
@@ -851,7 +851,7 @@ impl Conn {
             .map_err(Error::Need),
             #[cfg(test)]
             Io::Socket(s) => s
-                .starttls(busbar_plugin_test::host_target::TlsMode::Required {
+                .starttls(busbar_plugin_test::sockets::TlsMode::Required {
                     sni: &opts.sni,
                     alpn: "",
                     trust: 0,
@@ -1332,7 +1332,7 @@ mod tests {
     /// clear).
     #[test]
     fn a_server_that_does_not_offer_tls_is_refused_and_nothing_is_sent() {
-        use busbar_plugin_test::host_target::{
+        use busbar_plugin_test::sockets::{
             InstanceLimits, KindCode, Limits, OpenNeed, Security, SocketCaller, SocketSession,
             SocketTargets, TlsMode,
         };
