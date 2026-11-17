@@ -1365,6 +1365,21 @@ mod tests {
         assert_ne!(a.as_slice(), b.as_slice());
     }
 
+    /// DES-store-zeroizing-residual T4(b) (#24): every intermediate digest of a scramble (`s1`, `s2`,
+    /// `s3`), the `cat` buffer and the result are wiping SDK owners, so dropping a scramble's work
+    /// counts exactly five drop wipes, for both plugins.
+    #[test]
+    fn every_scramble_digest_wipes_in_an_sdk_owner() {
+        use busbar_plugin_test::wipe_counts;
+        let nonce = [7u8; 20];
+        for scramble in [scramble_native, scramble_sha2] {
+            let (_, dropped) = wipe_counts();
+            drop(scramble(&Echo, b"pw", &nonce).unwrap());
+            let (_, dropped_after) = wipe_counts();
+            assert_eq!(dropped_after - dropped, 5, "s1, s2, s3, cat and the result");
+        }
+    }
+
     /// TRANSPORT-SECURITY-POLICY 5 and 8 mysql P arm, declined TLS: a server whose handshake lacks CLIENT_SSL fails the
     /// TLS-in-band step with the policy text, and nothing at all reaches the server (no SSLRequest, no login in
     /// clear).
