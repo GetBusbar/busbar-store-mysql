@@ -475,9 +475,9 @@ fn convert<T: FromRow>(row: Row) -> Result<T> {
 
 enum Io {
     Need(nd::Conn),
-    /// This crate's live tests only: a plain TCP stream to the server, no TLS.
+    /// This crate's live tests use the shared, verified-TLS socket host target.
     #[cfg(test)]
-    Tcp(std::net::TcpStream),
+    Socket(busbar_plugin_test::host_target::SocketSession),
 }
 
 /// ONE SERVER SESSION on one host connection.
@@ -545,13 +545,14 @@ impl Conn {
         Err(Error::Io("no usable connection"))
     }
 
-    /// A connection over a plain TCP stream to the live server (this crate's tests only).
+    /// A connection over the shared socket session (this crate's tests only).
     #[cfg(test)]
-    pub(crate) async fn open_tcp(crypto: &dyn Crypto, opts: &Opts) -> Result<Conn> {
-        let s = std::net::TcpStream::connect(&opts.dial)
-            .map_err(|_| Error::Io("could not connect to the test server"))?;
-        let _ = s.set_nodelay(true);
-        let mut c = Conn::new(Io::Tcp(s), Session::new(opts), 0);
+    pub(crate) async fn open_socket(
+        crypto: &dyn Crypto,
+        opts: &Opts,
+        session: busbar_plugin_test::host_target::SocketSession,
+    ) -> Result<Conn> {
+        let mut c = Conn::new(Io::Socket(session), Session::new(opts), 0);
         c.handshake(crypto, opts).await?;
         Ok(c)
     }
@@ -608,7 +609,7 @@ impl Conn {
 
     /// Read more bytes onto the input buffer.
     async fn fill(&mut self) -> Result<()> {
-        match &self.io {
+        match &mut self.io {
             Io::Need(c) => match nd::read_into(c, READ_CHUNK, &mut self.inbuf).await {
                 Ok(false) => Ok(()),
                 Ok(true) => {
@@ -621,10 +622,9 @@ impl Conn {
                 }
             },
             #[cfg(test)]
-            Io::Tcp(s) => {
+            Io::Socket(s) => {
                 let mut chunk = Zeroizing::new(vec![0u8; READ_CHUNK as usize]);
-                let mut stream: &std::net::TcpStream = s;
-                match std::io::Read::read(&mut stream, &mut chunk) {
+                match s.read_into(&mut chunk).await {
                     Ok(0) | Err(_) => {
                         self.broken = true;
                         Err(Error::Io("server disconnected"))
@@ -648,14 +648,13 @@ impl Conn {
     }
 
     async fn write_raw(&mut self, bytes: &[u8]) -> Result<()> {
-        let written = match &self.io {
+        let written = match &mut self.io {
             Io::Need(c) => nd::write(c, bytes).await.map_err(Error::Need),
             #[cfg(test)]
-            Io::Tcp(s) => {
-                let mut stream: &std::net::TcpStream = s;
-                std::io::Write::write_all(&mut stream, bytes)
-                    .map_err(|_| Error::Io("the test server closed the connection"))
-            }
+            Io::Socket(s) => s
+                .write_all(bytes)
+                .await
+                .map_err(|_| Error::Io("the test server closed the connection")),
         };
         if written.is_err() {
             self.broken = true;
@@ -839,7 +838,7 @@ impl Conn {
                 "the server sent unencrypted data before the TLS upgrade",
             ));
         }
-        let upgraded = match &self.io {
+        let upgraded = match &mut self.io {
             Io::Need(c) => nd::starttls(
                 c,
                 nd::Tls::Required {
@@ -851,7 +850,14 @@ impl Conn {
             .await
             .map_err(Error::Need),
             #[cfg(test)]
-            Io::Tcp(_) => Err(Error::Io("the test TCP stream has no TLS")),
+            Io::Socket(s) => s
+                .starttls(busbar_plugin_test::host_target::TlsMode::Required {
+                    sni: &opts.sni,
+                    alpn: "",
+                    trust: 0,
+                })
+                .await
+                .map_err(|_| Error::Io("the test server TLS upgrade failed")),
         };
         if let Err(e) = upgraded {
             self.broken = true;
@@ -1326,25 +1332,63 @@ mod tests {
     /// clear).
     #[test]
     fn a_server_that_does_not_offer_tls_is_refused_and_nothing_is_sent() {
+        use busbar_plugin_test::host_target::{
+            InstanceLimits, KindCode, Limits, OpenNeed, Security, SocketCaller, SocketSession,
+            SocketTargets, TlsMode,
+        };
         use std::io::Read;
+        use std::time::{Duration, Instant};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let opts = Opts::parse(&format!("mysql://u:p@127.0.0.1:{}/d", addr.port())).unwrap();
         assert!(opts.tls, "no ssl-mode asks for TLS");
-        let stream = std::net::TcpStream::connect(addr).unwrap();
-        let (mut server, _) = listener.accept().unwrap();
-        let mut conn = Conn::new(Io::Tcp(stream), Session::new(&opts), 0);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
-        let refused = runtime.block_on(conn.secure(&opts, CapabilityFlags::CLIENT_PROTOCOL_41));
-        match refused {
-            Err(Error::Config(text)) => assert_eq!(text, DECLINED_TLS),
-            _ => panic!("a server without CLIENT_SSL must be refused with the policy text"),
-        }
-        assert!(conn.broken, "the connection is dead after the refusal");
-        drop(conn);
+        runtime.block_on(async {
+            let mut targets = SocketTargets::new(Limits {
+                connect: Duration::from_secs(5),
+                io: Duration::from_secs(5),
+                live: 1,
+                idle: 1,
+                idle_lifetime: Duration::from_secs(1),
+                read: 1024,
+            })
+            .unwrap();
+            // No TLS bytes are ever sent in this refusal case.
+            targets.allow("refusal", addr, Security::Plaintext).unwrap();
+            let session = SocketSession::open(
+                targets,
+                SocketCaller {
+                    plugin: crate::NAME.into(),
+                    kind: KindCode::Store,
+                    name: "refusal".into(),
+                    limits: InstanceLimits::default(),
+                },
+                Instant::now() + Duration::from_secs(10),
+                OpenNeed {
+                    dest: &addr.to_string(),
+                    tls: TlsMode::None,
+                    egress: 2,
+                },
+            )
+            .await
+            .unwrap();
+            let report = session.report();
+            let mut conn = Conn::new(Io::Socket(session), Session::new(&opts), 0);
+            let refused = conn
+                .secure(&opts, CapabilityFlags::CLIENT_PROTOCOL_41)
+                .await;
+            match refused {
+                Err(Error::Config(text)) => assert_eq!(text, DECLINED_TLS),
+                _ => panic!("a server without CLIENT_SSL must be refused with the policy text"),
+            }
+            assert!(conn.broken, "the connection is dead after the refusal");
+            drop(conn);
+            report.finish().unwrap();
+        });
+        let (mut server, _) = listener.accept().unwrap();
         server
             .set_read_timeout(Some(std::time::Duration::from_secs(5)))
             .unwrap();
