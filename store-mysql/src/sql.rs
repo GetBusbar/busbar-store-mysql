@@ -7,15 +7,17 @@
 //! session has, and a value can never end its literal early. The rendered text may hold a stored value, so it
 //! is wiped when dropped.
 
-use std::fmt::Write as _;
+use std::io::Write as _;
 
+use busbar_plugin_abi::secure::SecureVec;
 use mysql_common::params::Params;
 use mysql_common::value::Value;
-use zeroize::Zeroizing;
 
 /// A statement and its parameters do not fit together (the statement text, never a value).
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Mismatch {
+    /// Guarded statement storage could not grow.
+    Allocation,
     /// The statement has this many `?` and the call gave a different number.
     Positional { wanted: usize, given: usize },
     /// A `:name` the call did not give.
@@ -29,6 +31,7 @@ pub(crate) enum Mismatch {
 impl std::fmt::Display for Mismatch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Allocation => f.write_str("statement allocation failed"),
             Self::Positional { wanted, given } => {
                 write!(
                     f,
@@ -42,21 +45,17 @@ impl std::fmt::Display for Mismatch {
     }
 }
 
-fn literal(out: &mut String, value: &Value) -> Result<(), Mismatch> {
+fn literal(out: &mut SecureVec, value: &Value) -> Result<(), Mismatch> {
     match value {
-        Value::NULL => out.push_str("NULL"),
-        Value::Int(i) => {
-            let _ = write!(out, "{i}");
-        }
-        Value::UInt(u) => {
-            let _ = write!(out, "{u}");
-        }
+        Value::NULL => out.extend(b"NULL").map_err(|_| Mismatch::Allocation)?,
+        Value::Int(i) => write!(out, "{i}").map_err(|_| Mismatch::Allocation)?,
+        Value::UInt(u) => write!(out, "{u}").map_err(|_| Mismatch::Allocation)?,
         Value::Bytes(bytes) => {
-            out.push_str("X'");
+            out.extend(b"X'").map_err(|_| Mismatch::Allocation)?;
             for b in bytes {
-                let _ = write!(out, "{b:02x}");
+                write!(out, "{b:02x}").map_err(|_| Mismatch::Allocation)?;
             }
-            out.push('\'');
+            out.push(b'\'').map_err(|_| Mismatch::Allocation)?;
         }
         _ => return Err(Mismatch::Unsupported),
     }
@@ -69,8 +68,8 @@ fn is_name(c: char) -> bool {
 
 /// Replace every `?` and `:name` outside a quoted run with its literal. A quoted run (`'..'`, `".."` or
 /// `` `..` ``) is copied whole; a doubled quote closes and reopens it, which this scan reads the same way.
-pub(crate) fn render(sql: &str, params: &Params) -> Result<Zeroizing<String>, Mismatch> {
-    let mut out = Zeroizing::new(String::with_capacity(sql.len() + 64));
+pub(crate) fn render(sql: &str, params: &Params) -> Result<SecureVec, Mismatch> {
+    let mut out = SecureVec::with_capacity(sql.len()).map_err(|_| Mismatch::Allocation)?;
     let mut quote: Option<char> = None;
     let mut next = 0usize;
     let mut used_names = false;
@@ -78,7 +77,8 @@ pub(crate) fn render(sql: &str, params: &Params) -> Result<Zeroizing<String>, Mi
     let mut chars = sql.char_indices().peekable();
     while let Some((at, c)) = chars.next() {
         if let Some(q) = quote {
-            out.push(c);
+            out.extend(c.encode_utf8(&mut [0; 4]).as_bytes())
+                .map_err(|_| Mismatch::Allocation)?;
             if c == q {
                 quote = None;
             }
@@ -87,7 +87,8 @@ pub(crate) fn render(sql: &str, params: &Params) -> Result<Zeroizing<String>, Mi
         match c {
             '\'' | '"' | '`' => {
                 quote = Some(c);
-                out.push(c);
+                out.extend(c.encode_utf8(&mut [0; 4]).as_bytes())
+                    .map_err(|_| Mismatch::Allocation)?;
             }
             '?' => {
                 used_marks = true;
@@ -131,7 +132,9 @@ pub(crate) fn render(sql: &str, params: &Params) -> Result<Zeroizing<String>, Mi
                     _ => return Err(Mismatch::Mixed),
                 }
             }
-            _ => out.push(c),
+            _ => out
+                .extend(c.encode_utf8(&mut [0; 4]).as_bytes())
+                .map_err(|_| Mismatch::Allocation)?,
         }
     }
     if used_names && used_marks {
@@ -165,7 +168,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            got.as_str(),
+            std::str::from_utf8(got.as_slice()).unwrap(),
             "SELECT a FROM t WHERE x = X'00ff27' AND y = 'what? no:pe' AND z = -3 AND w = X'01'"
         );
     }
@@ -181,7 +184,10 @@ mod tests {
             ]),
         )
         .unwrap();
-        assert_eq!(got.as_str(), "VALUES (X'', NULL, 18446744073709551615)");
+        assert_eq!(
+            std::str::from_utf8(got.as_slice()).unwrap(),
+            "VALUES (X'', NULL, 18446744073709551615)"
+        );
     }
 
     #[test]
@@ -215,7 +221,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            got.as_str(),
+            std::str::from_utf8(got.as_slice()).unwrap(),
             "SELECT X'0102', TIMESTAMPDIFF(SECOND,'1970-01-01 00:00:00',x)"
         );
     }

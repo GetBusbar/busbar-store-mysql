@@ -12,8 +12,13 @@ use super::{data, verdict, Arm, Done, POISON, SKIP, STOP, TAMPER};
 use crate::opts::Opts;
 use crate::schema::{self, Facts};
 use crate::wire::Conn;
+use busbar_plugin_test::sockets::{
+    InstanceLimits, KindCode, Limits, OpenNeed, Security, SocketCaller, SocketSession,
+    SocketTargets, TlsMode, TlsProfile, TrustSource,
+};
 use mysql::prelude::Queryable;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 #[path = "tests/schema_fixtures.rs"]
 mod schema_fixtures;
@@ -175,16 +180,79 @@ fn store_1_5_5(url: &str, tag: &str, extra: &[&str]) -> String {
     db
 }
 
-fn conn(url: &str) -> Conn {
-    let opts = Opts::parse(url).unwrap_or_else(|_| panic!("the test URL parses"));
-    run(Conn::open_tcp(&LocalCrypto, &opts)).unwrap()
-}
-
 /// One boot's data step, on its own connection (a crash drops the connection, so the server
 /// rolls back and releases the lock, as for a killed process).
 fn step(url: &str, gate: &(dyn Fn(u64) -> Result<(), String> + Sync)) -> Result<Done, String> {
-    let mut c = conn(url);
-    run(data(&mut c, &LocalCrypto, gate))
+    let opts = Opts::parse(url).unwrap_or_else(|_| panic!("the test URL parses"));
+    let mut targets = SocketTargets::new(Limits {
+        connect: Duration::from_secs(10),
+        io: Duration::from_secs(30),
+        live: 1,
+        idle: 1,
+        idle_lifetime: Duration::from_secs(1),
+        read: 64 * 1024,
+    })
+    .unwrap();
+    let security = if opts.tls {
+        let path = std::env::var_os("BUSBAR_TEST_MYSQL_CA_FILE")
+            .expect("TLS migration fixtures require BUSBAR_TEST_MYSQL_CA_FILE");
+        let roots_pem =
+            std::fs::read_to_string(path).expect("the test MySQL CA file is readable PEM");
+        Security::Tls(TlsProfile {
+            server_name: opts.sni.clone(),
+            alpn: Vec::new(),
+            trust: TrustSource::Explicit { roots_pem },
+            client: None,
+        })
+    } else {
+        // Only an explicitly plaintext URL reaches this arm; never retry TLS in plaintext.
+        Security::Plaintext
+    };
+    targets
+        .allow(
+            "migration",
+            opts.dial.parse().expect("a loopback socket address"),
+            security,
+        )
+        .unwrap();
+    run(async {
+        let session = SocketSession::open(
+            targets,
+            SocketCaller {
+                plugin: crate::NAME.into(),
+                kind: KindCode::Store,
+                name: "migration".into(),
+                limits: InstanceLimits::default(),
+            },
+            Instant::now() + Duration::from_secs(120),
+            OpenNeed {
+                dest: &opts.dial,
+                tls: if opts.tls {
+                    TlsMode::Inband {
+                        sni: &opts.sni,
+                        alpn: "",
+                        trust: 0,
+                        cert: None,
+                    }
+                } else {
+                    TlsMode::None
+                },
+                egress: 2,
+            },
+        )
+        .await
+        .expect("the shared socket fixture opens");
+        let report = session.report();
+        let opened = Conn::open_socket(&LocalCrypto, &opts, session).await;
+        let result = match opened {
+            Ok(mut c) => data(&mut c, &LocalCrypto, gate).await,
+            Err(e) => panic!("the test MySQL session handshakes: {e}"),
+        };
+        report
+            .finish()
+            .expect("the migration session closes without leaks");
+        result
+    })
 }
 
 fn admit(_: u64) -> Result<(), String> {

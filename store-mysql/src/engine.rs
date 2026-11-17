@@ -22,6 +22,7 @@ use busbar_plugin_abi::kinds::store::plumbing::{
     self as slot, CommitErr, CommitSlot, Judgement, SlotRow, Use, Verdict,
 };
 use busbar_plugin_abi::records::{tag, Rec, RecErr, Records, Reply, Writer};
+use busbar_plugin_abi::secure::SecureVec;
 use busbar_plugin_abi::store as wire;
 use zeroize::Zeroizing;
 
@@ -143,7 +144,7 @@ fn bind(facts: &Facts, dataset: [u8; 16]) -> Result<()> {
 pub(crate) struct ReadReq {
     dataset: [u8; 16],
     guard: wire::TimeGuard,
-    addresses: Vec<([u8; 16], Vec<u8>)>,
+    addresses: Vec<([u8; 16], SecureVec)>,
 }
 
 impl ReadReq {
@@ -157,7 +158,8 @@ impl ReadReq {
                 return Err(RecErr::Unknown(rec.tag).into());
             }
             let (address, key) = rec.pod_tail::<wire::AddressRec>()?;
-            addresses.push((address.namespace, key.to_vec()));
+            addresses.try_reserve(1).map_err(|_| limit())?;
+            addresses.push((address.namespace, held(key)?));
         }
         Ok(ReadReq {
             dataset: head.dataset,
@@ -176,8 +178,8 @@ pub(crate) struct ScanReq {
     generation: u64,
     allow_change: bool,
     pinned: bool,
-    prefix: Vec<u8>,
-    after: Option<Vec<u8>>,
+    prefix: SecureVec,
+    after: Option<SecureVec>,
 }
 
 impl ScanReq {
@@ -185,9 +187,9 @@ impl ScanReq {
         admit(req, budget)?;
         let mut recs = Records::new(req);
         let head = one(&mut recs, wire::tag::SCAN_HEAD)?.pod::<wire::ScanHead>()?;
-        let prefix = one(&mut recs, wire::tag::SCAN_PREFIX)?.body.to_vec();
+        let prefix = held(one(&mut recs, wire::tag::SCAN_PREFIX)?.body)?;
         let after = if head.flags & wire::SCAN_FLAG_AFTER != 0 {
-            Some(one(&mut recs, wire::tag::SCAN_AFTER)?.body.to_vec())
+            Some(held(one(&mut recs, wire::tag::SCAN_AFTER)?.body)?)
         } else {
             None
         };
@@ -225,16 +227,16 @@ impl ScanReq {
 pub(crate) struct Cond {
     ns: [u8; 16],
     tag: u32,
-    key: Vec<u8>,
-    expected: Zeroizing<Vec<u8>>,
+    key: SecureVec,
+    expected: SecureVec,
 }
 
 /// One decoded MUTATION.
 pub(crate) struct Mutn {
     ns: [u8; 16],
     tag: u32,
-    key: Vec<u8>,
-    value: Zeroizing<Vec<u8>>,
+    key: SecureVec,
+    value: SecureVec,
     exact_length: u64,
 }
 
@@ -247,6 +249,7 @@ pub(crate) struct CommitReq {
     fences: Vec<Cond>,
     predicates: Vec<Cond>,
     mutations: Vec<Mutn>,
+    namespace_plan: Vec<([u8; 16], bool)>,
     /// The candidate's fingerprint: the digest of exactly what core sent.
     fp: [u8; 32],
 }
@@ -254,39 +257,72 @@ pub(crate) struct CommitReq {
 impl CommitReq {
     pub(crate) fn decode(req: &[u8], fp: [u8; 32], budget: usize) -> Result<Self> {
         admit(req, budget)?;
-        let c = slot::decode_commit(Records::new(req)).map_err(|e| match e {
-            CommitErr::Fault(e) => Fail::from(e),
-            CommitErr::Refused => invalid(
+        let c = slot::try_decode_commit(Records::new(req)).map_err(|e| match e {
+            slot::PrepareErr::Commit(CommitErr::Fault(e)) => Fail::from(e),
+            slot::PrepareErr::Allocation => limit(),
+            slot::PrepareErr::Commit(CommitErr::Refused) => invalid(
                 "a commit names a slot below 65,536 with a sequence of 1 or more, or the self-fenced slot with 0",
             ),
         })?;
-        let cond = |c: &slot::Cond<'_>| Cond {
-            ns: c.namespace,
-            tag: c.tag,
-            key: c.key.to_vec(),
-            expected: Zeroizing::new(c.expected.to_vec()),
+        let own_conditions = |conditions: &[slot::Cond<'_>]| -> Result<Vec<Cond>> {
+            let mut owned = Vec::new();
+            owned
+                .try_reserve_exact(conditions.len())
+                .map_err(|_| limit())?;
+            for c in conditions {
+                owned.push(Cond {
+                    ns: c.namespace,
+                    tag: c.tag,
+                    key: held(c.key)?,
+                    expected: held(c.expected)?,
+                });
+            }
+            Ok(owned)
         };
+        let namespace_plan = slot::try_prelude_order(
+            c.head
+                .fences
+                .iter()
+                .chain(&c.predicates)
+                .map(|c| (&c.namespace, c.key, Use::Condition))
+                .chain(
+                    c.mutations
+                        .iter()
+                        .map(|m| (&m.namespace, m.key, Use::Mutation)),
+                ),
+        )
+        .map_err(|_| limit())?;
+        let mut mutations = Vec::new();
+        mutations
+            .try_reserve_exact(c.mutations.len())
+            .map_err(|_| limit())?;
+        for m in &c.mutations {
+            mutations.push(Mutn {
+                ns: m.namespace,
+                tag: m.tag,
+                key: held(m.key)?,
+                value: held(m.value)?,
+                exact_length: m.exact_length,
+            });
+        }
         Ok(CommitReq {
             dataset: c.head.id.dataset,
             writer: c.head.id.writer,
             guard: c.head.guard,
             slot: c.head.slot,
-            fences: c.head.fences.iter().map(cond).collect(),
-            predicates: c.predicates.iter().map(cond).collect(),
-            mutations: c
-                .mutations
-                .iter()
-                .map(|m| Mutn {
-                    ns: m.namespace,
-                    tag: m.tag,
-                    key: m.key.to_vec(),
-                    value: Zeroizing::new(m.value.to_vec()),
-                    exact_length: m.exact_length,
-                })
-                .collect(),
+            fences: own_conditions(&c.head.fences)?,
+            predicates: own_conditions(&c.predicates)?,
+            mutations,
+            namespace_plan,
             fp,
         })
     }
+}
+
+fn held(bytes: &[u8]) -> Result<SecureVec> {
+    let mut value = SecureVec::with_capacity(bytes.len()).map_err(|_| limit())?;
+    value.extend(bytes).map_err(|_| limit())?;
+    Ok(value)
 }
 
 /// A `clock` request: the dataset, 16 bytes.
@@ -298,9 +334,10 @@ pub(crate) fn decode_dataset(req: &[u8], budget: usize) -> Result<[u8; 16]> {
 // ---- statements ----
 
 fn hash_parts(crypto: &dyn Crypto, namespace: &[u8; 16], key: &[u8]) -> Result<[u8; 32]> {
-    let mut cat = Vec::with_capacity(16 + key.len());
-    cat.extend_from_slice(namespace);
-    cat.extend_from_slice(key);
+    let size = 16usize.checked_add(key.len()).ok_or_else(limit)?;
+    let mut cat = SecureVec::with_capacity(size).map_err(|_| limit())?;
+    cat.extend(namespace).map_err(|_| limit())?;
+    cat.extend(key).map_err(|_| limit())?;
     let digest = crypto
         .digest(busbar_plugin_abi::host::Hash::Sha256, &cat)
         .map_err(db)?;
@@ -479,15 +516,19 @@ pub(crate) async fn read(
     out: &mut Reply,
 ) -> Result<()> {
     bind(facts, req.dataset)?;
-    let order = slot::prelude_order(
+    let order = slot::try_prelude_order(
         req.addresses
             .iter()
             .map(|(ns, key)| (ns, key.as_slice(), Use::Read)),
-    );
+    )
+    .map_err(|_| limit())?;
     conn.query_drop(READ_COMMITTED).await.map_err(db)?;
     let mut tx = conn.start_transaction().await.map_err(db)?;
     lock_namespaces(&mut tx, &order).await?;
-    let mut values = Vec::with_capacity(req.addresses.len());
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(req.addresses.len())
+        .map_err(|_| limit())?;
     for (ns, key) in &req.addresses {
         values.push(get(&mut tx, crypto, ns, key).await?);
     }
@@ -572,7 +613,8 @@ pub(crate) async fn scan(
     let keys: Vec<Vec<u8>> = selected.into_iter().collect();
     let fetch = keys.len().min(req.max_rows);
     let mut more = keys.len() > fetch;
-    let mut page: Vec<(Vec<u8>, Zeroizing<Vec<u8>>)> = Vec::with_capacity(fetch);
+    let mut page: Vec<(SecureVec, Zeroizing<Vec<u8>>)> = Vec::new();
+    page.try_reserve_exact(fetch).map_err(|_| limit())?;
     let mut used = 0usize;
     'page: for chunk in keys[..fetch].chunks(VALUE_BATCH) {
         let mut hashes = Vec::with_capacity(chunk.len());
@@ -601,7 +643,7 @@ pub(crate) async fn scan(
                 break 'page;
             }
             used += size;
-            page.push((key.clone(), value));
+            page.push((held(key)?, value));
         }
     }
     if more && page.is_empty() {
@@ -622,15 +664,12 @@ pub(crate) async fn scan(
             generation: current,
         },
     )?;
+    let mut scratch = SecureVec::new();
     for (key, value) in &page {
-        let head = wire::RowRec {
-            key_len: u32::try_from(key.len()).map_err(|_| limit())?,
-            _r: 0,
-        };
-        let mut tail = Zeroizing::new(Vec::with_capacity(key.len() + value.len()));
-        tail.extend_from_slice(key);
-        tail.extend_from_slice(value);
-        out.put_pod_tail(wire::tag::ROW, &head, &tail)?;
+        slot::write_row(out, &mut scratch, key, value).map_err(|e| match e {
+            slot::RowErr::Full(e) => Fail::from(e),
+            slot::RowErr::Size | slot::RowErr::Allocation => limit(),
+        })?;
     }
     if more {
         if let Some((last, _)) = page.last() {
@@ -706,18 +745,7 @@ pub(crate) async fn commit(
     conn.query_drop(READ_COMMITTED).await.map_err(db)?;
     let mut tx = conn.start_transaction().await.map_err(db)?;
     // Step 0: the lock set, then the slot record if slotted.
-    let order = slot::prelude_order(
-        req.fences
-            .iter()
-            .chain(&req.predicates)
-            .map(|c| (&c.ns, c.key.as_slice(), Use::Condition))
-            .chain(
-                req.mutations
-                    .iter()
-                    .map(|m| (&m.ns, m.key.as_slice(), Use::Mutation)),
-            ),
-    );
-    lock_namespaces(&mut tx, &order).await?;
+    lock_namespaces(&mut tx, &req.namespace_plan).await?;
     let slotted = match req.slot {
         CommitSlot::Slotted { slot: index, seq } => Some((index, seq)),
         CommitSlot::SelfFenced => None,
@@ -776,9 +804,7 @@ pub(crate) async fn commit(
     }
     // Step 5: apply the mutations in order (a SLOT_NS DeleteRange is G1's per-writer delete), bump each mutated
     // namespace's generation, write the slot record.
-    let mut mutated: BTreeSet<[u8; 16]> = BTreeSet::new();
     for m in &req.mutations {
-        mutated.insert(m.ns);
         match m.tag {
             wire::MUTATION_PUT => put(&mut tx, crypto, &m.ns, &m.key, &m.value).await?,
             wire::MUTATION_DELETE => delete(&mut tx, crypto, &m.ns, &m.key).await?,
@@ -793,7 +819,11 @@ pub(crate) async fn commit(
             _ => return Err(corrupt()),
         }
     }
-    for ns in &mutated {
+    for ns in req
+        .namespace_plan
+        .iter()
+        .filter_map(|(ns, exclusive)| exclusive.then_some(ns))
+    {
         let next = generation(&mut tx, crypto, ns)
             .await?
             .checked_add(1)
@@ -878,7 +908,9 @@ mod tests {
     fn a_read_decodes_to_owned_addresses_and_the_budget_refuses_a_large_request() {
         let req = read_request(usize::MAX, true).unwrap();
         assert_eq!(req.dataset, [1; 16]);
-        assert_eq!(req.addresses, vec![([2; 16], b"key".to_vec())]);
+        assert_eq!(req.addresses.len(), 1);
+        assert_eq!(req.addresses[0].0, [2; 16]);
+        assert_eq!(req.addresses[0].1.as_slice(), b"key");
         let e = read_request(8, true).err().unwrap();
         assert_eq!(e.code(), refused::R_INVALID);
     }
@@ -921,3 +953,7 @@ mod tests {
         assert!(decode_dataset(&[0; 15], usize::MAX).is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "engine_custody_tests.rs"]
+mod custody_tests;

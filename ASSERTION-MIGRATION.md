@@ -26,4 +26,14 @@ dropped add nothing the generic suites or the new tests do not, and the reason i
 | `tests-support/*` (the in-process TCP carrier, `mysql_io`, RSA key fixture) | dropped with reason: the carrier played the host's connector for the old loader; the Needs are the host's now |
 | `store-mysql/declares.json` | untouched: inert in this repo (the stamp carries kind and ABI now) |
 
+The twelve live migration cases keep their existing assertions. Their test-only connection uses
+the shared `busbar_plugin_test::sockets::SocketSession`, including verified in-band TLS,
+instead of the former plaintext TCP adapter that could not upgrade. Open, all data-step I/O,
+connection drop and `SocketTargets::finish` run on one runtime. For a TLS URL, the fixture must
+provide `BUSBAR_TEST_MYSQL_CA_FILE`, a readable PEM CA bundle, and a server certificate valid
+for the URL's host. The URL must dial an explicit loopback socket address. Missing trust,
+certificate failures and declined TLS fail the case; there is no plaintext retry. Source
+adoption alone does not qualify these cases: the shared SDK pin and exact native CI run are
+integration prerequisites.
+
 Nothing here was run locally (no builds on the Mac); CI runs it.

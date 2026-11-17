@@ -1,0 +1,166 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+use super::*;
+use busbar_plugin_abi::secure::SecureVec;
+
+fn candidate() -> Reply {
+    let mut out = Reply::new();
+    out.put_pod(
+        wire::tag::CAND_HEAD,
+        &wire::CandHead {
+            id: wire::AttemptId {
+                dataset: [1; 16],
+                writer: [7; 16],
+                operation: [3; 16],
+                writer_epoch: 1,
+                execution_epoch: 1,
+            },
+            codec: wire::CODEC_VERSION,
+            slot: 0,
+            seq: 1,
+            guard: wire::TimeGuard {
+                flags: 0,
+                _r: 0,
+                not_before: 0,
+                before: 0,
+            },
+        },
+    )
+    .unwrap();
+    out
+}
+
+fn condition(out: &mut Reply, space: [u8; 16], key: &[u8], expected: &[u8]) {
+    out.put_pod_tail(
+        wire::tag::PREDICATE,
+        &wire::PredicateRec {
+            namespace: space,
+            tag: wire::PREDICATE_EXACT,
+            key_len: key.len() as u32,
+        },
+        &[key, expected].concat(),
+    )
+    .unwrap();
+}
+
+fn mutation(out: &mut Reply, space: [u8; 16], key: &[u8], value: &[u8]) {
+    out.put_pod_tail(
+        wire::tag::MUTATION,
+        &wire::MutationRec {
+            namespace: space,
+            tag: wire::MUTATION_PUT,
+            key_len: key.len() as u32,
+            exact_length: 0,
+        },
+        &[key, value].concat(),
+    )
+    .unwrap();
+}
+
+fn finish(mut out: Reply) -> Vec<u8> {
+    out.put(wire::tag::RESULT, b"result").unwrap();
+    out.as_bytes().to_vec()
+}
+
+fn guarded(value: &SecureVec, expected: &[u8]) {
+    assert_eq!(value.as_slice(), expected);
+}
+
+#[test]
+fn decoded_payloads_keep_independent_shared_custody_after_request_release() {
+    let mut out = candidate();
+    condition(&mut out, [4; 16], b"predicate", b"expected secret");
+    mutation(&mut out, [5; 16], b"mutation", b"value secret");
+    let mut bytes = finish(out);
+    let req = CommitReq::decode(&bytes, [8; 32], usize::MAX).unwrap();
+    bytes.fill(0);
+    drop(bytes);
+    guarded(&req.predicates[0].key, b"predicate");
+    guarded(&req.predicates[0].expected, b"expected secret");
+    guarded(&req.mutations[0].key, b"mutation");
+    guarded(&req.mutations[0].value, b"value secret");
+    assert_eq!(req.fp, [8; 32]);
+}
+
+#[test]
+fn one_stored_plan_separates_conditions_from_mutation_generations() {
+    let (read, write) = ([4; 16], [2; 16]);
+    let mut out = candidate();
+    condition(&mut out, wire::GENERATION_NS, &read, &3u64.to_le_bytes());
+    condition(&mut out, write, b"predicate", b"expected");
+    mutation(&mut out, write, b"second", b"2");
+    mutation(&mut out, write, b"first", b"1");
+    let req = CommitReq::decode(&finish(out), [0; 32], usize::MAX).unwrap();
+    assert_eq!(req.namespace_plan, vec![(write, true), (read, false)]);
+    assert_eq!(
+        req.namespace_plan
+            .iter()
+            .filter_map(|(ns, x)| x.then_some(*ns))
+            .collect::<Vec<_>>(),
+        vec![write]
+    );
+    assert_eq!(
+        req.mutations
+            .iter()
+            .map(|m| m.key.as_slice())
+            .collect::<Vec<_>>(),
+        vec![b"second".as_slice(), b"first".as_slice()]
+    );
+}
+
+#[test]
+fn a_condition_only_candidate_has_no_generation_targets() {
+    let mut out = candidate();
+    condition(&mut out, wire::GENERATION_NS, &[4; 16], &3u64.to_le_bytes());
+    let req = CommitReq::decode(&finish(out), [0; 32], usize::MAX).unwrap();
+    assert_eq!(req.namespace_plan, vec![([4; 16], false)]);
+    assert!(req.namespace_plan.iter().all(|(_, exclusive)| !exclusive));
+}
+
+#[test]
+fn malformed_late_records_still_refuse_before_owned_preparation() {
+    let mut out = candidate();
+    mutation(&mut out, [2; 16], b"key", b"value");
+    out.put(wire::tag::MUTATION, b"short").unwrap();
+    let bytes = finish(out);
+    let legacy = slot::decode_commit(Records::new(&bytes)).err().unwrap();
+    let expected = match legacy {
+        CommitErr::Fault(e) => Fail::from(e),
+        CommitErr::Refused => invalid("invalid"),
+    };
+    assert_eq!(
+        CommitReq::decode(&bytes, [0; 32], usize::MAX)
+            .err()
+            .unwrap()
+            .code(),
+        expected.code()
+    );
+}
+
+#[test]
+fn writer_closure_keeps_slot_namespace_in_the_mutation_generation_plan() {
+    let mut out = candidate();
+    condition(&mut out, wire::GENERATION_NS, &[4; 16], &3u64.to_le_bytes());
+    out.put_pod_tail(
+        wire::tag::MUTATION,
+        &wire::MutationRec {
+            namespace: wire::SLOT_NS,
+            tag: wire::MUTATION_DELETE_RANGE,
+            key_len: 16,
+            exact_length: 20,
+        },
+        &[7; 16],
+    )
+    .unwrap();
+    let req = CommitReq::decode(&finish(out), [0; 32], usize::MAX).unwrap();
+    assert_eq!(
+        req.namespace_plan
+            .iter()
+            .filter_map(|(ns, exclusive)| exclusive.then_some(*ns))
+            .collect::<Vec<_>>(),
+        vec![wire::SLOT_NS]
+    );
+    assert_eq!(req.mutations[0].tag, wire::MUTATION_DELETE_RANGE);
+    assert_eq!(req.mutations[0].exact_length, 20);
+}
