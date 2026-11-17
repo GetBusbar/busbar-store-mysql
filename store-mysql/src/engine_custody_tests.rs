@@ -137,3 +137,30 @@ fn malformed_late_records_still_refuse_before_owned_preparation() {
         expected.code()
     );
 }
+
+#[test]
+fn writer_closure_keeps_slot_namespace_in_the_mutation_generation_plan() {
+    let mut out = candidate();
+    condition(&mut out, wire::GENERATION_NS, &[4; 16], &3u64.to_le_bytes());
+    out.put_pod_tail(
+        wire::tag::MUTATION,
+        &wire::MutationRec {
+            namespace: wire::SLOT_NS,
+            tag: wire::MUTATION_DELETE_RANGE,
+            key_len: 16,
+            exact_length: 20,
+        },
+        &[7; 16],
+    )
+    .unwrap();
+    let req = CommitReq::decode(&finish(out), [0; 32], usize::MAX).unwrap();
+    assert_eq!(
+        req.namespace_plan
+            .iter()
+            .filter_map(|(ns, exclusive)| exclusive.then_some(*ns))
+            .collect::<Vec<_>>(),
+        vec![wire::SLOT_NS]
+    );
+    assert_eq!(req.mutations[0].tag, wire::MUTATION_DELETE_RANGE);
+    assert_eq!(req.mutations[0].exact_length, 20);
+}
