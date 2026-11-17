@@ -17,6 +17,7 @@ use crate::schema::{self, Facts};
 use crate::wire::{Conn, Crypto, Error as Wire, Params, Row, Value};
 use busbar_plugin_abi::fail::{failed, refused, Fail};
 use busbar_plugin_abi::host::Hash;
+use busbar_plugin_abi::secure::SecureVec;
 use busbar_plugin_abi::store::IMPORT_NS;
 use std::fmt::Write as _;
 
@@ -666,7 +667,7 @@ struct Pass<'a> {
     fold: [u64; 8],
     heads: [u64; 2],
     /// The running source digest: each row folds into it, `SHA-256(previous || len(key) || key || len(value) || value)`.
-    digest: Vec<u8>,
+    digest: SecureVec,
 }
 
 impl Pass<'_> {
@@ -677,7 +678,7 @@ impl Pass<'_> {
             emitted: [0; 8],
             fold: [0; 8],
             heads: [0; 2],
-            digest: vec![0; 32],
+            digest: SecureVec::zeroed(32),
         }
     }
 
@@ -1050,7 +1051,7 @@ async fn put_import(
     let hash = crypto
         .digest(Hash::Sha256, &address)
         .map_err(|_| digest_lost())?;
-    c.exec_drop(PUT, (IMPORT_NS.to_vec(), hash, key, value))
+    c.exec_drop(PUT, (IMPORT_NS.to_vec(), hash.as_slice(), key, value))
         .await
         .map_err(lost)
 }

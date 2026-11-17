@@ -15,7 +15,7 @@
 //! `GENERATION_NS`, written only here and never by a mutation. A `scan` is one consistent-snapshot read-only
 //! transaction, so its generation and its rows agree.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 
 use busbar_plugin_abi::fail::{failed, refused, Fail};
 use busbar_plugin_abi::kinds::store::plumbing::{
@@ -24,7 +24,6 @@ use busbar_plugin_abi::kinds::store::plumbing::{
 use busbar_plugin_abi::records::{tag, Rec, RecErr, Records, Reply, Writer};
 use busbar_plugin_abi::secure::SecureVec;
 use busbar_plugin_abi::store as wire;
-use zeroize::Zeroizing;
 
 use crate::schema::Facts;
 use crate::wire::{Conn, Crypto, Error, Params, Value};
@@ -325,6 +324,37 @@ fn held(bytes: &[u8]) -> Result<SecureVec> {
     Ok(value)
 }
 
+/// One fetched row's stored key and value, adopted into wiping owners without a copy.
+fn adopt_row(stored: Vec<u8>, value: Vec<u8>) -> (SecureVec, SecureVec) {
+    (SecureVec::from(stored), SecureVec::from(value))
+}
+
+/// A fetched batch, every row adopted (no copy) into wiping owners. When the list cannot be
+/// allocated, each row is still adopted and dropped, so its value is wiped before the refusal.
+fn adopt_rows(rows: Vec<(Vec<u8>, Vec<u8>)>) -> Result<Vec<(SecureVec, SecureVec)>> {
+    let mut adopted = Vec::new();
+    if adopted.try_reserve_exact(rows.len()).is_err() {
+        for (stored, value) in rows {
+            drop(adopt_row(stored, value));
+        }
+        return Err(limit());
+    }
+    adopted.extend(
+        rows.into_iter()
+            .map(|(stored, value)| adopt_row(stored, value)),
+    );
+    Ok(adopted)
+}
+
+/// The value of the row whose stored key is `key`, taken out of `rows` (at most one batch: a
+/// linear search, no hashing); `None` when no row has it.
+fn take_row(rows: &mut Vec<(SecureVec, SecureVec)>, key: &[u8]) -> Option<SecureVec> {
+    let at = rows
+        .iter()
+        .position(|(stored, _)| stored.as_slice() == key)?;
+    Some(rows.swap_remove(at).1)
+}
+
 /// A `clock` request: the dataset, 16 bytes.
 pub(crate) fn decode_dataset(req: &[u8], budget: usize) -> Result<[u8; 16]> {
     admit(req, budget)?;
@@ -376,7 +406,7 @@ async fn get(
     crypto: &dyn Crypto,
     namespace: &[u8; 16],
     key: &[u8],
-) -> Result<Option<Zeroizing<Vec<u8>>>> {
+) -> Result<Option<SecureVec>> {
     let hash = hash_parts(crypto, namespace, key)?;
     let row: Option<(Vec<u8>, Vec<u8>)> = conn
         .exec_first(GET, (namespace.as_slice(), hash.as_slice()))
@@ -385,8 +415,8 @@ async fn get(
     match row {
         None => Ok(None),
         Some((stored, value)) => {
-            let value = Zeroizing::new(value);
-            if stored != key {
+            let (stored, value) = adopt_row(stored, value);
+            if stored.as_slice() != key {
                 return Err(corrupt());
             }
             Ok(Some(value))
@@ -443,11 +473,7 @@ async fn generation(conn: &mut Conn, crypto: &dyn Crypto, namespace: &[u8; 16]) 
 /// generation record it reads: the plain lookup, since the record sits in that namespace).
 async fn condition_holds(conn: &mut Conn, crypto: &dyn Crypto, c: &Cond) -> Result<bool> {
     let current = get(conn, crypto, &c.ns, &c.key).await?;
-    Ok(slot::holds(
-        c.tag,
-        &c.expected,
-        current.as_deref().map(Vec::as_slice),
-    ))
+    Ok(slot::holds(c.tag, &c.expected, current.as_deref()))
 }
 
 /// The next batch of a namespace's keys after the hash `after`, in hash order.
@@ -613,7 +639,7 @@ pub(crate) async fn scan(
     let keys: Vec<Vec<u8>> = selected.into_iter().collect();
     let fetch = keys.len().min(req.max_rows);
     let mut more = keys.len() > fetch;
-    let mut page: Vec<(SecureVec, Zeroizing<Vec<u8>>)> = Vec::new();
+    let mut page: Vec<(SecureVec, SecureVec)> = Vec::new();
     page.try_reserve_exact(fetch).map_err(|_| limit())?;
     let mut used = 0usize;
     'page: for chunk in keys[..fetch].chunks(VALUE_BATCH) {
@@ -631,12 +657,9 @@ pub(crate) async fn scan(
         );
         let rows: Vec<(Vec<u8>, Vec<u8>)> =
             tx.exec(sql, Params::Positional(params)).await.map_err(db)?;
-        let mut values: HashMap<Vec<u8>, Zeroizing<Vec<u8>>> = HashMap::with_capacity(rows.len());
-        for (key, value) in rows {
-            values.insert(key, Zeroizing::new(value));
-        }
+        let mut adopted = adopt_rows(rows)?;
         for key in chunk {
-            let value = values.remove(key).ok_or_else(corrupt)?;
+            let value = take_row(&mut adopted, key).ok_or_else(corrupt)?;
             let size = key.len().checked_add(value.len()).ok_or_else(limit)?;
             if size > req.max_bytes - used {
                 more = true;

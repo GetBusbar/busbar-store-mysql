@@ -29,7 +29,6 @@ use mysql_common::io::ParseBuf;
 use mysql_common::packets::{AuthPlugin, Column, HandshakePacket};
 use mysql_common::row::convert::{from_row_opt, FromRow};
 use mysql_common::value::{TextValue, ValueDeserializer};
-use zeroize::Zeroizing;
 
 pub(crate) use mysql_common::params::Params;
 pub(crate) use mysql_common::row::Row;
@@ -213,15 +212,17 @@ fn allocation(_: busbar_plugin_abi::secure::Overflow) -> Error {
 /// The digests and the RSA step the handshake needs. The host's backend in production ([`Host`]); a test host
 /// supplies its own.
 pub(crate) trait Crypto: Sync {
-    fn digest(&self, hash: Hash, data: &[u8]) -> Result<Vec<u8>>;
+    fn digest(&self, hash: Hash, data: &[u8]) -> Result<SecureVec>;
     fn rsa_oaep_sha1(&self, spki_der: &[u8], plain: &[u8]) -> Result<Vec<u8>>;
     /// Fill `buf` with random bytes (dataset identities).
     fn random(&self, buf: &mut [u8]) -> Result<()>;
 }
 
 impl Crypto for Host {
-    fn digest(&self, hash: Hash, data: &[u8]) -> Result<Vec<u8>> {
-        Ok(HostExt::digest(self, hash, data)?.as_slice().to_vec())
+    fn digest(&self, hash: Hash, data: &[u8]) -> Result<SecureVec> {
+        Ok(SecureVec::from(
+            HostExt::digest(self, hash, data)?.as_slice(),
+        ))
     }
     fn rsa_oaep_sha1(&self, spki_der: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
         Ok(HostExt::rsa_oaep_sha1_encrypt(
@@ -248,12 +249,12 @@ fn scramble_native(c: &dyn Crypto, password: &[u8], nonce: &[u8]) -> Result<Secu
     if password.is_empty() {
         return Ok(SecureVec::new());
     }
-    let s1 = Zeroizing::new(c.digest(Hash::Sha1, password)?);
-    let s2 = Zeroizing::new(c.digest(Hash::Sha1, &s1)?);
+    let s1 = c.digest(Hash::Sha1, password)?;
+    let s2 = c.digest(Hash::Sha1, &s1)?;
     let mut cat = SecureVec::new();
     cat.extend(nonce).map_err(allocation)?;
     cat.extend(&s2).map_err(allocation)?;
-    let s3 = Zeroizing::new(c.digest(Hash::Sha1, &cat)?);
+    let s3 = c.digest(Hash::Sha1, &cat)?;
     xor(&s1, &s3)
 }
 
@@ -262,12 +263,12 @@ fn scramble_sha2(c: &dyn Crypto, password: &[u8], nonce: &[u8]) -> Result<Secure
     if password.is_empty() {
         return Ok(SecureVec::new());
     }
-    let s1 = Zeroizing::new(c.digest(Hash::Sha256, password)?);
-    let s2 = Zeroizing::new(c.digest(Hash::Sha256, &s1)?);
+    let s1 = c.digest(Hash::Sha256, password)?;
+    let s2 = c.digest(Hash::Sha256, &s1)?;
     let mut cat = SecureVec::new();
     cat.extend(&s2).map_err(allocation)?;
     cat.extend(nonce).map_err(allocation)?;
-    let s3 = Zeroizing::new(c.digest(Hash::Sha256, &cat)?);
+    let s3 = c.digest(Hash::Sha256, &cat)?;
     xor(&s1, &s3)
 }
 
@@ -638,7 +639,7 @@ impl Conn {
             },
             #[cfg(test)]
             Io::Socket(s) => {
-                let mut chunk = Zeroizing::new(vec![0u8; READ_CHUNK as usize]);
+                let mut chunk = SecureVec::zeroed(READ_CHUNK as usize);
                 match s.read_into(&mut chunk).await {
                     Ok(0) | Err(_) => {
                         self.broken = true;
@@ -1046,7 +1047,7 @@ impl Conn {
             .ok_or(Error::Protocol("the server's public key is not PEM"))?;
         if let Some(pin) = opts.rsa_pin {
             let seen = crypto.digest(Hash::Sha256, &der)?;
-            if seen != pin {
+            if seen.as_slice() != pin {
                 self.broken = true;
                 return Err(Error::Config(
                     "the MySQL server's RSA public key does not match the operator's \
@@ -1333,7 +1334,7 @@ mod tests {
     /// A deterministic stand-in for the host's digests: the scramble algebra is what is tested.
     struct Echo;
     impl Crypto for Echo {
-        fn digest(&self, hash: Hash, data: &[u8]) -> Result<Vec<u8>> {
+        fn digest(&self, hash: Hash, data: &[u8]) -> Result<SecureVec> {
             let n = if matches!(hash, Hash::Sha1) { 20 } else { 32 };
             let mut out = vec![0u8; n];
             for (i, b) in data.iter().enumerate() {
@@ -1342,7 +1343,7 @@ mod tests {
                     .wrapping_add(*b)
                     .wrapping_add(i as u8);
             }
-            Ok(out)
+            Ok(SecureVec::from(out))
         }
         fn rsa_oaep_sha1(&self, _: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
             Ok(plain.to_vec())

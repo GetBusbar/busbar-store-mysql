@@ -3,12 +3,12 @@
 
 //! THE CONNECTION OPTIONS: the `mysql://user:pass@host:port/db?key=value` URL the operator configures, read once
 //! into what a connection needs. Core hands the plugin the resolved URL text (the `url` position is a reference
-//! position, `Describe::ref_path`); the password is kept only in a [`Zeroizing`] buffer, and no refusal text here
+//! position, `Describe::ref_path`); the password is kept only in a [`SecureVec`] buffer, and no refusal text here
 //! quotes any part of the URL (a parameter name can be the tail of an unencoded password).
 
 use std::fmt;
 
-use zeroize::Zeroizing;
+use busbar_plugin_abi::secure::SecureVec;
 
 /// A URL the store refuses, in words that quote nothing of it.
 #[derive(Debug, PartialEq, Eq)]
@@ -20,7 +20,7 @@ impl fmt::Display for OptsError {
     }
 }
 
-const WITHHELD: &str =
+pub(crate) const WITHHELD: &str =
     "mysql store: invalid URL (its text is withheld: the URL carries a password; \
      percent-encode `?`, `@`, `/` and `:` inside it)";
 const NOT_MYSQL: &str = "mysql store: the URL scheme must be mysql://";
@@ -61,7 +61,7 @@ const MAX_PACKET_CEILING: usize = 1 << 30;
 /// What a connection needs, from the URL.
 pub(crate) struct Opts {
     pub(crate) user: Option<String>,
-    pub(crate) password: Zeroizing<Vec<u8>>,
+    pub(crate) password: SecureVec,
     pub(crate) db_name: Option<String>,
     /// The name TLS verifies the server against: the URL's host.
     pub(crate) sni: String,
@@ -86,6 +86,19 @@ impl fmt::Debug for Opts {
             .field("dial", &self.dial)
             .finish_non_exhaustive()
     }
+}
+
+/// The URL password, percent-decoded in place into a wiping buffer: decoding never lengthens it, so
+/// the buffer is sized once and truncated to what was written.
+fn decoded_password(p: &str) -> SecureVec {
+    let mut out = SecureVec::zeroed(p.len());
+    let mut n = 0;
+    for (slot, b) in out.iter_mut().zip(percent_encoding::percent_decode_str(p)) {
+        *slot = b;
+        n += 1;
+    }
+    out.truncate(n);
+    out
 }
 
 fn decoded(s: &str) -> String {
@@ -137,11 +150,7 @@ impl Opts {
             return Err(OptsError(WITHHELD));
         }
         let mut user = Some(url.username()).filter(|u| !u.is_empty()).map(decoded);
-        let password = Zeroizing::new(
-            url.password()
-                .map(|p| percent_encoding::percent_decode_str(p).collect::<Vec<u8>>())
-                .unwrap_or_default(),
-        );
+        let password = url.password().map_or_else(SecureVec::new, decoded_password);
         let has_password = url.password().is_some();
         let mut host = url
             .host_str()

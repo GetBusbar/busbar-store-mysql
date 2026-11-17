@@ -13,8 +13,8 @@ use busbar_plugin_abi::need::need_flag;
 use busbar_plugin_abi::need::{egress, ChainBytes};
 use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
 use busbar_plugin_abi::records::{settled, Full, Out, Reply};
+use busbar_plugin_abi::secure::SecureVec;
 use busbar_plugin_abi::{store, Store};
-use zeroize::Zeroizing;
 
 use crate::engine::{self, CommitReq, ReadReq, ScanReq};
 use crate::migrate::{self, Arm};
@@ -34,11 +34,15 @@ pub struct MysqlStore {
     /// The most request bytes one entry accepts (`input_budget`).
     budget: usize,
     /// The canonical bag `open` converted an older one to; `settled` states it back to core.
-    canonical: Option<Zeroizing<Vec<u8>>>,
+    canonical: Option<SecureVec>,
 }
 
-fn opts_of(url: &str) -> Result<Opts, Fail> {
-    Opts::parse(url).map_err(|e| Fail::refused_because(refused::R_CONFIG, e.0))
+/// The settled URL bytes (UTF-8 by construction: they were a JSON string) read as options; no refusal
+/// quotes the URL.
+fn opts_of(url: &[u8]) -> Result<Opts, Fail> {
+    let text = std::str::from_utf8(url)
+        .map_err(|_| Fail::refused_because(refused::R_CONFIG, crate::opts::WITHHELD))?;
+    Opts::parse(text).map_err(|e| Fail::refused_because(refused::R_CONFIG, e.0))
 }
 
 /// The gate's text when core cannot seal the store's recoverable credentials.
