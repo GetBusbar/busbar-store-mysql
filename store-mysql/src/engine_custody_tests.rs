@@ -4,6 +4,11 @@
 use super::*;
 use busbar_plugin_abi::secure::SecureVec;
 
+// Q24 (T4d): the scan's positive control needs freed pages to stay mapped, as on the shipped allocator.
+#[cfg(target_os = "linux")]
+#[global_allocator]
+static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 fn candidate() -> Reply {
     let mut out = Reply::new();
     out.put_pod(

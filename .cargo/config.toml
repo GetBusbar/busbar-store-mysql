@@ -1,0 +1,3 @@
+# Keep freed pages readable for the Q24 canary and its unwiped positive control.
+[env]
+_RJEM_MALLOC_CONF = "dirty_decay_ms:-1,muzzy_decay_ms:-1"

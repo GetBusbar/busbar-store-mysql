@@ -47,3 +47,8 @@ busbar-plugin-test = { workspace = true, features = ["target-sockets"] }
 # in the shipped image).
 mysql = { workspace = true }
 tokio = { workspace = true, features = ["rt"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# Q24 (DES-store-zeroizing-residual T4d) proves freed-byte wiping with the shipped allocator and both
+# scanner controls.
+tikv-jemallocator = { workspace = true }
