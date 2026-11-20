@@ -19,8 +19,8 @@ Targets the common SQL subset supported by MySQL 8.0.16+, MariaDB, and Aurora My
 protocol-compatible with all three, same reasoning as busbar's Valkey store covering any server that
 speaks the standard RESP protocol — broad coverage via standard SQL, not three separate builds.
 
-Point a fleet of busbar nodes at one MySQL/MariaDB server and they share virtual keys, budgets, and
-usage across the cluster, same as the sibling `store-postgres` plugin.
+Point a fleet of busbar nodes at one MySQL/MariaDB server and they share every record core commits
+through the store kind across the cluster.
 
 ### Install
 
@@ -65,84 +65,36 @@ An operator-selected `socket=` URL permits full authentication over that local c
 
 ### Design notes
 
-- `api_keys`, not `keys`: `KEYS` is a MySQL/MariaDB reserved word. Every other backend (Postgres,
-  SQLite, Valkey) keeps `keys`.
-- A single-row `store_sequence` revision counter is bumped FIRST in every control-plane transaction,
-  before `api_keys`/`credentials`/`denylist` — a fixed lock order that makes deadlock across the
-  admin plane structurally impossible.
-- Every opaque identifier column (credential lookup handles, key ids, group names, plane-record
-  identities, token and unit names) is `VARBINARY`: MySQL's default collation is case-insensitive and
-  its `_bin` collations are PAD SPACE, either a real security-relevant footgun for a credential
-  handle. Byte-exact comparison, matching Postgres/SQLite's default.
-- Every conditional mutation does an explicit `SELECT ... FOR UPDATE` existence/state check before
-  acting — MySQL's `rows_affected()` reports rows *changed*, not rows *matched*, so an idempotent
-  no-op can't be distinguished from "not found" by row count alone.
-- `DELETE /keys/{id}` **tombstones**, it never removes the row: every credential is destroyed,
-  `enabled=false`/`deleted_at` are set, but `id`/`name`/`key_group`/`labels` survive so billing
-  attribution (`usage_metering.key_id`) keeps resolving forever. The tombstone and credential
-  destruction land in the SAME transaction with ONE revision stamp — a hydrator can never observe
-  the tombstone without the credentials already being gone.
+The store is a driver: it runs the store kind's `read`, `scan`, `commit`, `clock` and `info` over
+four native tables (`store-mysql/src/schema.rs`) and decodes no record. What a record means, its
+retention and its money belong to core.
 
-- busbar 1.6.0's neutral plane records (A2A tasks and their event chains, the MCP call log,
-  MCP demotions, push-callback capabilities, and any kind a plane registers later) live in ONE
-  `plane_records` table keyed by `(kind, identity, seq)`, with the record body stored opaquely and
-  byte-for-byte; single-use tokens (`redeem_plane_token`) live in `plane_tokens`. Retention for the
-  `task` kind takes each purged task's event chain with it (a terminal-only sweep drops only terminal
-  tasks; an age sweep drops every task older than the cutoff), and deleting a task deletes its chain.
-- Raw usage and metering request and billable-request counters preserve the full `u64` range and saturate
-  at `u64::MAX`. Quantities use exact signed-128-bit scale-6
-  mantissas stored as `DECIMAL(39,0)`, with totals from zero through `i128::MAX` micro-units; quantity overflow is
-  refused rather than saturated. A `u64` the other stores' signed columns could not hold (an append's `seq`/`ts`, an upsert's
-  `seq`/`ts`, a metering `priced_from_ms`) is refused, never clamped or wrapped. Token redemption
-  expiry and clock values retain the full `u64` range, including `u64::MAX`.
-- A revoked credential's secret is destroyed with the revoke (the column is NULL, the form `none`).
-- Metering is accepted for any `key_id`: there is no foreign key from `usage_metering` to
-  `api_keys`, as in the other stores.
-- The store v3 tables are `store_ops` (the durable op-id dedupe log) and `store_records` (the
-  kernel's records). The store keeps ledger counts, not money: busbar derives money from the counts
-  and its rate card. The released schema v3 upgrades directly to v7. Tables belonging to other applications
-  are preserved; schema 6 and markers above v7 are refused. The upgrade
-  retypes every key column to `VARBINARY` (exact keys), lets a revoked credential lose its
-  secret and drops
-  `fk_metering_key`. The v4 upgrade adds the recorded group and pricing version to metering
-  identities and their open units. Migration preserves each legacy parent's attribution,
-  including empty unknown values, and refuses orphan units. Already-collapsed attribution
-  cannot be reconstructed. `pricing_version` is now byte-exact `VARBINARY(256)`, preserving
-  the full UTF-8 content of the old 64-character column.
-  The v4 upgrade widens all four usage model columns to 1088 bytes, preserving the previous
-  1024-byte model together with the longest 64-byte exact price-entry carrier. The store
-  treats the entire string opaquely; primary keys still compare every byte.
+- `busbar_v4_meta`: one row, the marker. Its facts are this dataset's identity (dataset, atomic
+  domain, clock authority), its physical version and its durability, written last in the transaction
+  that completes the data step.
+- `busbar_v4_records`: the records. A record's address (namespace and key) is hashed with the host's
+  SHA-256 to a fixed-size primary key; the raw key and the value ride beside it as `LONGBLOB`, byte
+  for byte. Every point operation checks the stored raw key against the address, so a hash collision
+  is refused, never served.
+- `busbar_v4_slots`: one row per (writer, slot), the last evaluated sequence of that slot, its
+  candidate fingerprint, verdict and observation (G1). A lower sequence answers STALE, an equal one
+  replays the recorded verdict.
+- `busbar_v4_locks`: one row per namespace, the lock its readers (shared) and writers (exclusive)
+  take. Every transaction runs under READ COMMITTED, so there are no gap locks.
 
-Drain and stop older store processes before upgrading, including an existing schema-v5
-deployment receiving the request-counter consolidation below. The existing migration
-marker and newer-schema checks refuse incompatible opens, but cannot fence already-open
-processes or older binaries without those checks. Reopen all nodes with this build;
-rollback requires a pre-upgrade backup and its matching binary.
+Every binary column is `BINARY`/`VARBINARY`/`LONGBLOB`: MySQL's default collation is
+case-insensitive and its `_bin` collations are PAD SPACE, either of which would let two different
+keys compare equal. Comparison is byte-exact.
 
-### Column width limits
-
-A value wider than its column is refused by the server (the store runs `STRICT_ALL_TABLES`), naming
-the column and never the value. Widths are in bytes for `VARBINARY`/`TEXT` and characters for
-`VARCHAR`:
-
-| column | limit |
-|---|---|
-| `api_keys.id`, `credentials.id`, `credentials.key_id`, `denylist.sub`, `usage_metering.key_id` | 64 |
-| `api_keys.key_group`, `usage_windows.bucket_id`, `usage_window_units.bucket_id`, `usage_metering.key_group_at_use`, `credentials.kind` | 128 |
-| `usage_metering.pricing_version`, `usage_metering_units.pricing_version` | 256 |
-| `api_keys.name`, `plane_records.kind`, `plane_tokens.kind`, `credentials.public_id` | 256 |
-| `credentials.revoke_reason`, `denylist.reason`, `usage_metering.provider`, `usage_metering_units.provider`, `usage_window_units.unit`, `usage_metering_units.unit` | 512 |
-| `usage_*.model` | 1088 |
-| `usage_windows.bucket_scope`, `usage_window_units.bucket_scope`, `usage_metering.bucket`, `usage_metering_units.bucket` | 32 / 32 / 40 / 40 |
-| `plane_records.ident`/`id`/`parent`, `plane_tokens.token`, `store_records.schema_id` | 764 |
-| `store_records.rkey` / `value` | 2048 / 512 |
-| `api_keys.generation_hash` | 128 |
+Drain and stop older store processes before upgrading. The marker and newer-format checks refuse
+incompatible opens, but cannot fence already-open processes or older binaries without those checks.
+Reopen all nodes with this build; rollback is described below.
 
 ## Versioning
 
 This is v1.6.0, built against busbar 1.6.0 (pinned in `.busbar-ref`). The crates
 `busbar-store-mysql` and `busbar-store-mysql-plugin` carry the same version, and the native store
-format this build writes is **2** (the marker in `busbar_v4_meta`).
+format this build writes is **3** (the marker in `busbar_v4_meta`).
 
 ## Upgrading from busbar 1.5.5
 
@@ -158,17 +110,24 @@ Without a marker the store reads its database once and takes one arm:
 - **migrate** (`store_meta.schema_version` 3, the eight v1.0.6 tables): under
   `GET_LOCK('busbar.migrate:<database hash>', 10)` it checks for live 1.5.5 connections (any other
   connection on the database, idle or not, under the same user; grant `PROCESS` to see other
-  users), preflights the whole conversion read-only, asks core to admit any recoverable SigV4
+  users), preflights the whole conversion read-only, asks core to admit any recoverable credential
   secrets, checks again, and in one atomic `RENAME TABLE` moves the eight tables to
-  `busbar155_*` and puts the stub in as `store_meta`. One InnoDB transaction then writes the R0
-  rows under the import namespace, verifies them both ways against `busbar155_*`, and writes the
-  marker.
+  `busbar155_*` and puts the stub in as `store_meta`. One InnoDB transaction then copies every row
+  of every `busbar155_*` table, cell for cell and with no meaning attached, as an opaque legacy row
+  (table, then cells) under the import namespace, verifies the copy both ways against
+  `busbar155_*`, and writes the marker. Each copied table is first named by one head row (its role, its key
+  cells and every column name), so core's migration reads the rows by name and gives them their meaning.
 - **resume** / **fresh-resume**: a run stopped after its RENAME finishes from there on the next
   start. A run stopped before it starts again. Either way the result is the same.
 
 A schema below 3 is refused: start busbar 1.5.5 once on the database, stop it, then start 1.6.0.
 Tables a 1.5.5 node recreates after the RENAME are quarantined as `busbar16_orphan_<t>_<ts>`. If
-one holds a row, every start is refused until you reconcile it and drop it.
+one holds a row, every start is refused until you reconcile it and drop it. That can happen on
+MariaDB only: MySQL 8 names CHECK constraints per database, the renamed `busbar155_*` tables keep
+theirs, so a 1.5.5 node that tries to recreate its tables after the upgrade fails with
+`ERROR 3822 (HY000): Duplicate check constraint name 'ck_seq_singleton'` and creates nothing. That
+error comes from the 1.5.5 node, not from 1.6.0: it means the database was already upgraded to 1.6;
+stop every 1.5.5 node (or roll back as below).
 
 The stub (`store_meta` with the CHECK `busbar_migrated_to_1_6`) makes 1.5.5's own open fail
 before it writes anything. The server must enforce CHECK constraints (MySQL 8.0.16+, MariaDB
@@ -178,7 +137,7 @@ before it writes anything. The server must enforce CHECK constraints (MySQL 8.0.
 
 ```sql
 DROP TABLE busbar_v4_meta;          -- the native marker first, or the store is served as current
-DROP TABLE busbar_v4_records, busbar_v4_slots;
+DROP TABLE busbar_v4_records, busbar_v4_slots, busbar_v4_locks;
 DROP TABLE store_meta;              -- the stub
 RENAME TABLE busbar155_store_meta TO store_meta, busbar155_store_sequence TO store_sequence,
   busbar155_api_keys TO api_keys, busbar155_credentials TO credentials,
@@ -202,6 +161,13 @@ Configured under the `mysql` module name. Every settings refusal starts
 `input_budget` (integer, optional, default 67108864) is the most request bytes one call accepts. `open` accepts a 1.5.5 bag too: every key other than `url` is dropped with one report line naming it, `input_budget` is added, and the converted bag is stated back to core (`settled`); a bag that is already current settles to nothing. A settings value that is not a JSON object, or a `url` that is not a string, is refused as config naming the field or JSON type, without quoting its value. A server that cannot be reached fails the open (FAILED, unavailable).
 
 URL parameters honoured: `user`, `host`, `port`, `socket`, `db_name`, `enable_cleartext_plugin`, `server_public_key_sha256`, `ssl-mode` (`REQUIRED`, `VERIFY_CA`, `VERIFY_IDENTITY`, `DISABLED`; absent = verified TLS), `max_allowed_packet`. The password goes in userinfo (percent-encoded).
+
+An explicit `max_allowed_packet` also bounds each outgoing command, including its command byte.
+Commit checks every fully rendered statement against that client limit before beginning a transaction
+or writing namespace locks, slots, generations, or records. A proven violation returns typed capacity
+with a read-only authoritative clock observation. Without this explicit setting, no client capacity
+limit is inferred from the handshake default. Native server packet errors remain unknown: the server's
+raw `max_allowed_packet` setting alone does not establish its exact receive-buffer boundary.
 
 URL parameters REFUSED (never silently ignored), each naming the parameter as "is not supported":
 `pool_min`, `pool_max` (the host's connector owns the pool), `prefer_socket`,
@@ -227,9 +193,7 @@ BUSBAR_TEST_MYSQL_URL=mysql://busbar:busbar@127.0.0.1:3306/busbar_test cargo tes
 ```
 
 The tests read the server from `BUSBAR_TEST_MYSQL_URL`. Policy: locally, with the variable unset,
-most tests skip cleanly; in CI (`CI` set) an unset variable FAILS the run, and the trust-state cases
-(MCP demotions and the single-use token ledger, in-crate and over the plugin ABI) fail even locally,
-because their unimplemented form is silently green. CI always sets the URL via the `mysql:8` service
+most tests skip cleanly; in CI (`CI` set) an unset variable FAILS the run. CI always sets the URL via the `mysql:8` service
 container in the shared `plugin-ci.yml` workflow. The migration tests also need the server's `root`
 account (`BUSBAR_TEST_MYSQL_ROOT_PASSWORD`, default `busbar`).
 
@@ -244,16 +208,8 @@ guarantee. MySQL 8 is the fully tested target.
 
 Apache-2.0. See [LICENSE](LICENSE).
 
-Replay-token expiry uses the shared database server's Unix clock. `expires_at` remains an
-absolute Unix-seconds deadline; the caller clock argument does not expire or reclaim tokens.
-An expired presentation returns false before mutation, equality with the sampled server second
-remains live, and duplicate presentations preserve the winner's expiry. For reserved kind `ticket`, `plane_token_live` checks a persisted Terminal record with an
-exact matching expiry against that same database clock without spending it. Missing, pruned,
-expired or mismatched receipts return false. Other kinds keep their Active/caller-clock contract. Clock read failures propagate as errors.
-
-Built-in `ticket` records store their absolute expiry in `ts`. Their retention cutoff is
-capped at the database clock, preserving still-live receipts even when a caller requests
-a future cutoff. Equal deadlines are retained; other record kinds keep their existing rules.
+The store's `clock` is the shared database server's clock: every node of a fleet reads the same
+authoritative time, and a commit's time guard is judged against it inside the commit.
 
 ## Differences from 1.5.5
 
@@ -261,6 +217,6 @@ Host-owned pool and socket options listed above are now explicitly refused inste
 silently ineffective. Invalid packet-size settings and compression levels outside 0–9 are
 refused. Incoming results are bounded to 1,000,000 rows and 256 MiB of row payload per statement,
 64 result sets, and 1024 consecutive progress packets. Without an explicit packet-size setting,
-the server's advertised packet size is capped at 64 MiB. Exceeding these bounds discards the
+the client advertises 64 MiB in its handshake; that is not an observed server request limit. Exceeding these bounds discards the
 connection instead of permitting unbounded allocation. A pre-Unix-epoch system clock is an
 error rather than a zero timestamp. Transient credential parameter and packet copies are wiped.

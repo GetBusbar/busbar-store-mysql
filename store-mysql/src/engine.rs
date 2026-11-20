@@ -49,17 +49,31 @@ const SLOT_FIRST_USE: &str =
 const SLOT_LOCK: &str =
     "SELECT seq,fp,verdict,observed FROM busbar_v4_slots WHERE writer=? AND slot=? FOR UPDATE";
 const SLOT_RECORD: &str =
-    "UPDATE busbar_v4_slots SET seq=?,fp=?,verdict=?,observed=? WHERE writer=? AND slot=?";
+    "UPDATE busbar_v4_slots SET seq=?,fp=?,verdict=?,observed=CAST(? AS CHAR CHARACTER SET ascii) WHERE writer=? AND slot=?";
 const SLOT_CLOSE: &str = "DELETE FROM busbar_v4_slots WHERE writer=?";
 const CLOCK: &str = "SELECT TIMESTAMPDIFF(SECOND,'1970-01-01 00:00:00',UTC_TIMESTAMP())";
 const LENGTHS: [&str; 2] = [
-    "SELECT address_hash,OCTET_LENGTH(raw_key) FROM busbar_v4_records WHERE namespace=? ORDER BY address_hash LIMIT ?",
-    "SELECT address_hash,OCTET_LENGTH(raw_key) FROM busbar_v4_records WHERE namespace=? AND address_hash>? ORDER BY address_hash LIMIT ?",
+    "SELECT address_hash,OCTET_LENGTH(raw_key) FROM busbar_v4_records WHERE namespace=? ORDER BY address_hash LIMIT ",
+    "SELECT address_hash,OCTET_LENGTH(raw_key) FROM busbar_v4_records WHERE namespace=? AND address_hash>? ORDER BY address_hash LIMIT ",
 ];
 const KEYS: [&str; 2] = [
-    "SELECT address_hash,raw_key FROM busbar_v4_records WHERE namespace=? ORDER BY address_hash LIMIT ?",
-    "SELECT address_hash,raw_key FROM busbar_v4_records WHERE namespace=? AND address_hash>? ORDER BY address_hash LIMIT ?",
+    "SELECT address_hash,raw_key FROM busbar_v4_records WHERE namespace=? ORDER BY address_hash LIMIT ",
+    "SELECT address_hash,raw_key FROM busbar_v4_records WHERE namespace=? AND address_hash>? ORDER BY address_hash LIMIT ",
 ];
+
+/// Fixed-width numeric spelling keeps the native range statements exactly measurable before locks.
+/// Every batch is in 1..=FETCH_ROWS (128); leading zeroes preserve the SQL integer value.
+fn key_statement(template: &str, rows: usize) -> String {
+    format!("{template}{rows:03}")
+}
+
+/// BIGINT is nonnegative here. Bind its exact 19-byte decimal spelling as a byte literal; SLOT_RECORD
+/// explicitly converts it to text before integer assignment (a hex literal alone has numeric semantics).
+/// Every authoritative clock value has the same rendered width.
+fn slot_observed(observed: u64) -> Result<String> {
+    let observed = i64::try_from(observed).map_err(|_| corrupt())?;
+    Ok(format!("{observed:019}"))
+}
 
 fn db(e: Error) -> Fail {
     e.into_fail()
@@ -483,18 +497,17 @@ async fn key_batch(
     after: Option<&[u8]>,
 ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
     let at = usize::from(after.is_some());
-    let params = |rows: usize| -> Params {
+    let params = || -> Params {
         let mut values = vec![Value::Bytes(namespace.to_vec())];
         if let Some(cursor) = after {
             values.push(Value::Bytes(cursor.to_vec()));
         }
-        values.push(Value::UInt(rows as u64));
         Params::Positional(values)
     };
     // Inspect only fixed-size hashes and key lengths first, so a batch of individually legal large keys never
     // overflows the response budget. The byte target only changes batching: even a larger first key is fetched.
     let lengths: Vec<(Vec<u8>, u64)> = conn
-        .exec(LENGTHS[at], params(FETCH_ROWS))
+        .exec(key_statement(LENGTHS[at], FETCH_ROWS), params())
         .await
         .map_err(db)?;
     if lengths.is_empty() {
@@ -509,7 +522,9 @@ async fn key_batch(
         fetch += 1;
         size = next;
     }
-    conn.exec(KEYS[at], params(fetch)).await.map_err(db)
+    conn.exec(key_statement(KEYS[at], fetch), params())
+        .await
+        .map_err(db)
 }
 
 // ---- the four methods ----
@@ -733,20 +748,117 @@ async fn record_slot(
     verdict: Verdict,
     observed: u64,
 ) -> Result<()> {
-    let observed = i64::try_from(observed).map_err(|_| corrupt())?;
+    let observed = slot_observed(observed)?;
     conn.exec_drop(
         SLOT_RECORD,
         (
             seq,
             fp.as_slice(),
             verdict.to_u8(),
-            observed,
+            observed.as_bytes(),
             writer.as_slice(),
             index,
         ),
     )
     .await
     .map_err(db)
+}
+
+/// Preflight the complete native candidate, including all conditional auxiliary statements. Hashes and
+/// generations are binary literals of invariant width; their contents do not change the rendered length.
+/// The clock and range counts also have invariant spellings. No estimate can produce a refusal here.
+fn candidate_fits(req: &CommitReq, bound: usize) -> Result<bool> {
+    let mut fits = true;
+    let mut statement = |sql: &str, params: Params| -> Result<()> {
+        let rendered = crate::wire::render_statement(sql, &params).map_err(db)?;
+        fits &= !slot::capacity_exceeded([1, rendered.len()], bound);
+        Ok(())
+    };
+    for sql in [
+        READ_COMMITTED,
+        "START TRANSACTION",
+        CLOCK,
+        "COMMIT",
+        "ROLLBACK",
+    ] {
+        statement(sql, Params::Empty)?;
+    }
+    let hash = [0u8; 32];
+    for (ns, exclusive) in &req.namespace_plan {
+        if !*exclusive {
+            statement(LOCK_S, (ns.as_slice(),).into())?;
+        }
+        statement(LOCK_X, (ns.as_slice(),).into())?;
+        if *exclusive {
+            statement(
+                GET,
+                (wire::GENERATION_NS.as_slice(), hash.as_slice()).into(),
+            )?;
+            statement(
+                PUT,
+                (
+                    wire::GENERATION_NS.as_slice(),
+                    hash.as_slice(),
+                    ns.as_slice(),
+                    [0u8; 8].as_slice(),
+                )
+                    .into(),
+            )?;
+        }
+    }
+    if let CommitSlot::Slotted { slot: index, seq } = req.slot {
+        statement(SLOT_FIRST_USE, (req.writer.as_slice(), index).into())?;
+        statement(SLOT_LOCK, (req.writer.as_slice(), index).into())?;
+        let observed = slot_observed(0)?;
+        statement(
+            SLOT_RECORD,
+            (
+                seq,
+                req.fp.as_slice(),
+                Verdict::Applied.to_u8(),
+                observed.as_bytes(),
+                req.writer.as_slice(),
+                index,
+            )
+                .into(),
+        )?;
+    }
+    for c in req.fences.iter().chain(&req.predicates) {
+        statement(GET, (c.ns.as_slice(), hash.as_slice()).into())?;
+    }
+    for m in &req.mutations {
+        match m.tag {
+            wire::MUTATION_PUT => statement(
+                PUT,
+                (
+                    m.ns.as_slice(),
+                    hash.as_slice(),
+                    m.key.as_slice(),
+                    m.value.as_slice(),
+                )
+                    .into(),
+            )?,
+            wire::MUTATION_DELETE => statement(DELETE, (m.ns.as_slice(), hash.as_slice()).into())?,
+            wire::MUTATION_DELETE_RANGE if m.ns == wire::SLOT_NS => {
+                statement(SLOT_CLOSE, (m.key.as_slice(),).into())?
+            }
+            wire::MUTATION_DELETE_RANGE => {
+                for templates in [LENGTHS, KEYS] {
+                    statement(
+                        &key_statement(templates[0], FETCH_ROWS),
+                        (m.ns.as_slice(),).into(),
+                    )?;
+                    statement(
+                        &key_statement(templates[1], FETCH_ROWS),
+                        (m.ns.as_slice(), hash.as_slice()).into(),
+                    )?;
+                }
+                statement(DELETE, (m.ns.as_slice(), hash.as_slice()).into())?;
+            }
+            _ => return Err(corrupt()),
+        }
+    }
+    Ok(fits)
 }
 
 /// `commit`: STORE-TRANSACTIONS §2.5 M1, one InnoDB transaction.
@@ -765,6 +877,19 @@ pub(crate) async fn commit(
         observed_at,
         authority: facts.clock_authority,
     };
+    if conn
+        .request_limit()
+        .map(|bound| candidate_fits(req, bound))
+        .transpose()?
+        == Some(false)
+    {
+        let now = clock_now(conn).await?;
+        out.put_pod(
+            wire::tag::COMMITTED,
+            &answer(wire::COMMIT_CAPACITY_REFUSED, now),
+        )?;
+        return Ok(());
+    }
     conn.query_drop(READ_COMMITTED).await.map_err(db)?;
     let mut tx = conn.start_transaction().await.map_err(db)?;
     // Step 0: the lock set, then the slot record if slotted.

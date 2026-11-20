@@ -295,6 +295,8 @@ enum Plug {
 /// What the server tied to one socket (the handshake's facts), kept with its pooled-conn id.
 #[derive(Clone)]
 struct Session {
+    /// An explicitly configured outbound command ceiling; the handshake default is not one.
+    client_request_limit: Option<usize>,
     caps: CapabilityFlags,
     status: StatusFlags,
     server_version: Option<(u16, u16, u16)>,
@@ -308,6 +310,7 @@ struct Session {
 impl Session {
     fn new(opts: &Opts) -> Self {
         Session {
+            client_request_limit: opts.max_allowed_packet,
             caps: CapabilityFlags::empty(),
             status: StatusFlags::empty(),
             server_version: None,
@@ -589,15 +592,23 @@ impl Conn {
             io, sess, pooled, ..
         } = self;
         kept.put(pooled, sess);
-        if let Io::Need(conn) = io {
-            let _ = nd::close(conn, true).await;
+        match io {
+            Io::Need(conn) => {
+                let _ = nd::close(conn, true).await;
+            }
+            #[cfg(test)]
+            Io::Socket(_) => {}
         }
     }
 
     /// Close the connection without REUSABLE (the host drops it from its pool).
     async fn discard(self) {
-        if let Io::Need(conn) = self.io {
-            let _ = nd::close(conn, false).await;
+        match self.io {
+            Io::Need(conn) => {
+                let _ = nd::close(conn, false).await;
+            }
+            #[cfg(test)]
+            Io::Socket(_) => {}
         }
     }
 
@@ -708,6 +719,13 @@ impl Conn {
             .len()
             .checked_add(1)
             .ok_or_else(|| allocation(busbar_plugin_abi::secure::Overflow))?;
+        if self
+            .sess
+            .client_request_limit
+            .is_some_and(|limit| size > limit)
+        {
+            return Err(allocation(busbar_plugin_abi::secure::Overflow));
+        }
         let mut payload = SecureVec::with_capacity(size).map_err(allocation)?;
         payload.push(cmd).map_err(allocation)?;
         payload.extend(data).map_err(allocation)?;
@@ -1184,11 +1202,15 @@ impl Conn {
         self.query_rows(sql.as_ref()).await.map(drop)
     }
 
+    /// The explicitly admitted client command ceiling, enforced by `command` on this same session.
+    /// A handshake default, reply limit or raw server max_allowed_packet is not an observed exact server
+    /// receive bound. Native allocation/rounding can differ, so that unqualified path stays unknown.
+    pub(crate) fn request_limit(&self) -> Option<usize> {
+        self.sess.client_request_limit
+    }
+
     async fn exec_rows(&mut self, sql: &str, params: Params) -> Result<Vec<Row>> {
-        let text = crate::sql::render(sql, &params).map_err(|m| match m {
-            crate::sql::Mismatch::Allocation => allocation(busbar_plugin_abi::secure::Overflow),
-            other => Error::Sql(other.to_string()),
-        })?;
+        let text = render_statement(sql, &params)?;
         let text = std::str::from_utf8(&text)
             .map_err(|_| Error::Protocol("rendered statement is not UTF-8"))?;
         self.query_rows(text).await
@@ -1241,6 +1263,14 @@ impl Conn {
             done: false,
         })
     }
+}
+
+/// The actual text-protocol renderer, shared by execution and the candidate's pre-send measurement.
+pub(crate) fn render_statement(sql: &str, params: &Params) -> Result<SecureVec> {
+    crate::sql::render(sql, params).map_err(|m| match m {
+        crate::sql::Mismatch::Allocation => allocation(busbar_plugin_abi::secure::Overflow),
+        other => Error::Sql(other.to_string()),
+    })
 }
 
 /// A transaction; rolled back unless committed (before the connection's next statement).

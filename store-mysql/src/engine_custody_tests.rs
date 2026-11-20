@@ -170,13 +170,18 @@ fn writer_closure_keeps_slot_namespace_in_the_mutation_generation_plan() {
     assert_eq!(req.mutations[0].exact_length, 20);
 }
 
+/// A fetched row as the driver hands it: key and value bytes.
+type RawRow = (Vec<u8>, Vec<u8>);
+/// A fetched row adopted into SDK owners: key and value.
+type Row = (SecureVec, SecureVec);
+
 /// DES-store-zeroizing-residual T2 (#24): a fetched row's key and value, for `get` and for a scan
 /// page, are adopted into SDK `SecureVec`s (no `zeroize::Zeroizing`, no hash map of plain keys).
 #[test]
 fn fetched_rows_are_adopted_into_sdk_owners() {
     let _: fn(Vec<u8>, Vec<u8>) -> (SecureVec, SecureVec) = adopt_row;
-    let _: fn(Vec<(Vec<u8>, Vec<u8>)>) -> Result<Vec<(SecureVec, SecureVec)>> = adopt_rows;
-    let _: fn(&mut Vec<(SecureVec, SecureVec)>, &[u8]) -> Option<SecureVec> = take_row;
+    let _: fn(Vec<RawRow>) -> Result<Vec<Row>> = adopt_rows;
+    let _: fn(&mut Vec<Row>, &[u8]) -> Option<SecureVec> = take_row;
 }
 
 /// DES-store-zeroizing-residual T4(d) (#24), scoped to the adoption step: value cells move out of
