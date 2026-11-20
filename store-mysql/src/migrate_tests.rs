@@ -890,7 +890,11 @@ fn r0_rows_round_trip_totals_exact() {
         let cells = decode(&value).unwrap();
         assert_eq!(cells[0], Cell::Text("usage_windows"));
         assert_eq!(key_cells[0], Cell::Text("usage_windows"));
-        assert_eq!(key_cells[1..], cells[1..5], "the key is the primary-key cells");
+        assert_eq!(
+            key_cells[1..],
+            cells[1..5],
+            "the key is the primary-key cells"
+        );
         assert_eq!(cells.len() - 1, names.len(), "every column, one cell each");
         for (i, (copy, stored)) in cells[1..].iter().zip(row).enumerate() {
             let (expect, whole) = match stored {
@@ -971,7 +975,11 @@ fn r0_rows_round_trip_totals_exact_on_a_live_server() {
             .query_first(format!("SELECT COUNT(*) FROM busbar155_{name}"))
             .unwrap()
             .unwrap();
-        assert_eq!(copied.len() as u64, held, "`{name}`: one legacy row per row");
+        assert_eq!(
+            copied.len() as u64,
+            held,
+            "`{name}`: one legacy row per row"
+        );
         for column in COUNTERS {
             let at = 1 + names.iter().position(|n| *n == column).expect("a counter");
             let total: i128 = copied
