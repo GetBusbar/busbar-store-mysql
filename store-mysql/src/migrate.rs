@@ -65,8 +65,8 @@ const PUT: &str =
     "INSERT INTO busbar_v4_records (namespace, address_hash, raw_key, value) VALUES (?, ?, ?, ?)";
 const MARK: &str = "INSERT INTO busbar_v4_meta (k, facts, ready) VALUES (X'01', ?, X'01')";
 const PAGE: usize = 512;
-/// The R0 tables' names, by tag (the report's words).
-const TAGS: [&str; 8] = [
+/// The R0 tables' names, by tag (the report's words; 1, 5 and 6 are retired tags this store never writes).
+const TAGS: [&str; TAG_COUNT] = [
     "SUMMARY",
     "KEY",
     "CREDENTIAL",
@@ -75,6 +75,7 @@ const TAGS: [&str; 8] = [
     "USAGE",
     "METERING",
     "AUDIT",
+    "ROW",
 ];
 
 /// Which arm the data step took (§A9 item 6 (34): the report names it).
@@ -109,16 +110,16 @@ impl Arm {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Done {
     pub(crate) arm: Arm,
-    pub(crate) emitted: [u64; 8],
-    pub(crate) source: [u64; 8],
+    pub(crate) emitted: [u64; TAG_COUNT],
+    pub(crate) source: [u64; TAG_COUNT],
 }
 
 impl Done {
     const fn bare(arm: Arm) -> Self {
         Self {
             arm,
-            emitted: [0; 8],
-            source: [0; 8],
+            emitted: [0; TAG_COUNT],
+            source: [0; TAG_COUNT],
         }
     }
 
@@ -127,7 +128,18 @@ impl Done {
     pub(crate) fn report(&self) -> String {
         let mut line = format!("{} data step: arm {}", crate::NAME, self.arm.word());
         if matches!(self.arm, Arm::Migrate | Arm::Resume) {
-            for (tag, name) in TAGS.iter().enumerate().skip(1) {
+            let written = [
+                table::CREDENTIAL,
+                table::REVISION,
+                table::DENY,
+                table::AUDIT,
+                table::ROW,
+            ];
+            for (tag, name) in TAGS
+                .iter()
+                .enumerate()
+                .filter(|(t, _)| written.iter().any(|w| usize::from(*w) == *t))
+            {
                 let _ = write!(
                     line,
                     "; {name}: emitted {}, source {}",
@@ -351,7 +363,7 @@ async fn locked(c: &mut Conn, crypto: &dyn Crypto, gate: Gate<'_>) -> Result<Don
         Arm::Resume => {
             // The earlier attempt passed the gate; a key removed since is refused here, and the
             // store stays as that attempt left it (§5).
-            gate(count_recoverable(c, SAVED).await?)?;
+            ask(gate, count_recoverable(c, SAVED).await?)?;
         }
         Arm::FreshResume | Arm::Current => {}
     }
@@ -411,14 +423,20 @@ async fn count_recoverable(c: &mut Conn, prefix: &str) -> Result<u64, String> {
 /// data can cause fires with the source untouched; then the recoverable gate, before any write.
 async fn preflight(c: &mut Conn, crypto: &dyn Crypto, gate: Gate<'_>) -> Result<(), String> {
     let mut snapshot = c.start_snapshot().await.map_err(lost)?;
-    let mut pass = Pass::new(crypto, false);
-    for spec in &SPECS {
-        pass.table(&mut snapshot, "", spec).await?;
-    }
-    pass.usage(&mut snapshot, "").await?;
+    let tables = legacy(&mut snapshot, "").await?;
+    let mut pass = Pass::new(crypto, false, tables.len());
+    pass.all(&mut snapshot, "", &tables).await?;
     let n0 = count_recoverable(&mut snapshot, "").await?;
     snapshot.commit().await.map_err(lost)?;
-    gate(n0)
+    ask(gate, n0)
+}
+
+/// Asks the recoverable gate for `n` credentials; with none to seal there is nothing to ask (§5).
+fn ask(gate: Gate<'_>, n: u64) -> Result<(), String> {
+    if n == 0 {
+        return Ok(());
+    }
+    gate(n)
 }
 
 /// The native tables, empty and idempotent (the DDL the open admits).
@@ -568,7 +586,7 @@ fn facts(crypto: &dyn Crypto) -> Result<Vec<u8>, String> {
         .ok_or_else(|| "the mysql store drew an invalid dataset identity".into())
 }
 
-/// One R0 table read from a 1.5.5 table (§A4): `order` is its primary key (keyset pages; the
+/// One core-kind R0 table read from a 1.5.5 table (§A4): `order` is its primary key (keyset pages; the
 /// first `keys` of them are the R0 key cells); `select` begins with the `order` columns, then
 /// the R0 value cells in the table's order.
 struct Spec {
@@ -579,16 +597,7 @@ struct Spec {
     select: &'static str,
 }
 
-static SPECS: [Spec; 6] = [
-    Spec {
-        tag: table::KEY,
-        table: "api_keys",
-        order: "id",
-        keys: 1,
-        // v1.0.6 stores "no group" as ''; its read returns none.
-        select: "id, id, name, NULLIF(key_group, ''), allowed_pools, labels, enabled, \
-                 generation_hash, created_at, updated_at, expires_at, deleted_at, revision",
-    },
+static SPECS: [Spec; 4] = [
     Spec {
         tag: table::CREDENTIAL,
         table: "credentials",
@@ -612,15 +621,6 @@ static SPECS: [Spec; 6] = [
         select: "sub, sub, reason, revoked_at",
     },
     Spec {
-        tag: table::METERING,
-        table: "usage_metering",
-        order: "key_id, bucket, model, provider",
-        keys: 4,
-        select: "key_id, bucket, model, provider, bucket, key_id, provider, model, \
-                 key_group_at_use, pricing_version, requests, billable_requests, tokens_input, \
-                 tokens_output, tokens_cache_read, tokens_cache_write",
-    },
-    Spec {
         tag: table::AUDIT,
         table: "audit_log",
         order: "seq",
@@ -635,8 +635,139 @@ impl Spec {
     }
 }
 
-/// One value as the cell 1.5.5's read returns (binary protocol: integers typed, text as bytes);
-/// `None` for one it does not read (a counter above `i64::MAX`, text that is not UTF-8).
+/// The 1.5.5 tables copied as legacy rows: every table of [`OLD`] that no core-kind spec reads and that is not the
+/// store's bookkeeping (`store_meta`). The store gives none of their columns a meaning.
+pub(crate) fn legacy_names() -> impl Iterator<Item = &'static str> {
+    OLD[1..]
+        .iter()
+        .copied()
+        .filter(|t| SPECS.iter().all(|s| s.table != *t))
+}
+
+/// One legacy table as the server's catalog describes it: its name, its columns in table order and its primary
+/// key, each as a quoted identifier.
+struct Legacy {
+    name: &'static str,
+    /// The retired tag the table's records held in 1.5.5 (its `R0_HEAD` role).
+    role: u8,
+    /// The column names, unquoted, in table order: the 1.5.5 reference names (this store's columns carry them).
+    names: Vec<String>,
+    columns: Vec<String>,
+    primary: Vec<String>,
+}
+
+/// The role of each legacy table (DESIGN-REFINE R2): the retired R0 tag its records held in 1.5.5. The store states
+/// which of its own tables held which records; what a column means stays core's.
+pub(crate) fn role_of(name: &str) -> Option<u8> {
+    use busbar_plugin_abi::store::{R0_KEY, R0_METERING, R0_USAGE};
+    [
+        ("api_keys", R0_KEY),
+        ("usage_windows", R0_USAGE),
+        ("usage_metering", R0_METERING),
+    ]
+    .iter()
+    .find(|r| r.0 == name)
+    .map(|r| r.1)
+}
+
+/// One legacy table's `R0_HEAD`: key = the tag and the TEXT table id; value = the TEXT table id, INT role, INT
+/// `pk_cells`, then the name of every cell that follows the table id in each of its rows.
+pub(crate) fn head_row(
+    name: &str,
+    role: u8,
+    pk_cells: usize,
+    names: &[&str],
+) -> (Vec<u8>, Vec<u8>) {
+    let mut value = vec![
+        Cell::Text(name),
+        Cell::Int(i64::from(role)),
+        Cell::Int(i64::try_from(pk_cells).unwrap_or(i64::MAX)),
+    ];
+    value.extend(names.iter().map(|n| Cell::Text(n)));
+    (
+        cells::key(table::HEAD, &[Cell::Text(name)]),
+        cells::value(&value),
+    )
+}
+
+/// The catalog of every legacy table (`prefix`: `""` before the RENAME, [`SAVED`] after). A table without a
+/// primary key has no stable row identity and is refused.
+async fn legacy(c: &mut Conn, prefix: &str) -> Result<Vec<Legacy>, String> {
+    let mut out = Vec::new();
+    for name in legacy_names() {
+        let physical = format!("{prefix}{name}").into_bytes();
+        let columns: Vec<String> = c
+            .exec(
+                "SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() \
+                 AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION",
+                (physical.clone(),),
+            )
+            .await
+            .map_err(lost)?;
+        let primary: Vec<String> = c
+            .exec(
+                "SELECT COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE_SCHEMA = \
+                 DATABASE() AND TABLE_NAME = ? AND CONSTRAINT_NAME = 'PRIMARY' ORDER BY ORDINAL_POSITION",
+                (physical,),
+            )
+            .await
+            .map_err(lost)?;
+        if columns.is_empty() || primary.is_empty() {
+            return Err(format!(
+                "UNKNOWN: the 1.5.5 table `{name}` has no columns or no primary key; nothing was written"
+            ));
+        }
+        let Some(role) = role_of(name) else {
+            return Err(format!(
+                "UNKNOWN: the 1.5.5 table `{name}` has no legacy role; nothing was written"
+            ));
+        };
+        let quote = |n: &String| format!("`{}`", n.replace('`', "``"));
+        out.push(Legacy {
+            name,
+            role,
+            names: columns.clone(),
+            columns: columns.iter().map(quote).collect(),
+            primary: primary.iter().map(quote).collect(),
+        });
+    }
+    Ok(out)
+}
+
+impl Legacy {
+    /// This table's `R0_HEAD` row.
+    fn head(&self) -> (Vec<u8>, Vec<u8>) {
+        let names: Vec<&str> = self.names.iter().map(String::as_str).collect();
+        head_row(self.name, self.role, self.primary.len(), &names)
+    }
+
+    /// The select of one row: the primary-key columns, then every column in table order.
+    fn select(&self) -> String {
+        format!("{}, {}", self.primary.join(", "), self.columns.join(", "))
+    }
+
+    /// One row's legacy key and value from its `select` values.
+    fn encode(&self, values: &[Value]) -> Result<(Vec<u8>, Vec<u8>), String> {
+        let n = self.primary.len();
+        let cells: Option<Vec<Cell<'_>>> = values.iter().map(cell).collect();
+        let Some(cells) = cells else {
+            return Err(format!(
+                "UNKNOWN: a 1.5.5 `{}` row holds a value the store cannot copy as a cell (an integer above \
+                 i64::MAX, text that is not UTF-8, or a type no 1.5.5 table has); fix that row. Nothing was \
+                 written",
+                self.name
+            ));
+        };
+        let mut key = vec![Cell::Text(self.name)];
+        key.extend_from_slice(&cells[..n]);
+        let mut value = vec![Cell::Text(self.name)];
+        value.extend_from_slice(&cells[n..]);
+        Ok((cells::key(table::ROW, &key), cells::value(&value)))
+    }
+}
+
+/// One value as a cell (binary protocol: integers typed, text as bytes); `None` for one no cell holds exactly (an
+/// unsigned integer above `i64::MAX`, text that is not UTF-8, another type).
 fn cell(v: &Value) -> Option<Cell<'_>> {
     match v {
         Value::NULL => Some(Cell::Null),
@@ -656,46 +787,44 @@ fn param(cell: Cell<'_>) -> Value {
     }
 }
 
-/// One usage read key's rows: model, requests, billable, the four token counts.
-type UsageRow = (Vec<u8>, u64, u64, u64, u64, u64, u64);
+/// The R0 tags SUMMARY counts, 0 (SUMMARY itself) through [`table::LAST`].
+pub(crate) const TAG_COUNT: usize = table::LAST as usize + 1;
 
-/// One conversion pass: what it emitted and folded per tag, the usage heads and the digest.
+/// One conversion pass: what it emitted per tag and per legacy table, and the digest.
 struct Pass<'a> {
     crypto: &'a dyn Crypto,
     write: bool,
-    emitted: [u64; 8],
-    fold: [u64; 8],
-    heads: [u64; 2],
+    emitted: [u64; TAG_COUNT],
+    /// Legacy rows emitted, per legacy table (the order of [`legacy`]).
+    per_table: Vec<u64>,
+    /// Legacy heads emitted (`R0_HEAD`, one per legacy table).
+    heads: u64,
     /// The running source digest: each row folds into it, `SHA-256(previous || len(key) || key || len(value) || value)`.
     digest: SecureVec,
 }
 
 impl Pass<'_> {
-    fn new(crypto: &dyn Crypto, write: bool) -> Pass<'_> {
+    fn new(crypto: &dyn Crypto, write: bool, tables: usize) -> Pass<'_> {
         Pass {
             crypto,
             write,
-            emitted: [0; 8],
-            fold: [0; 8],
-            heads: [0; 2],
+            emitted: [0; TAG_COUNT],
+            per_table: vec![0; tables],
+            heads: 0,
             digest: SecureVec::zeroed(32),
         }
     }
 
-    async fn emit(
-        &mut self,
-        c: &mut Conn,
-        key: Vec<u8>,
-        value: Vec<u8>,
-        fold: u64,
-    ) -> Result<(), String> {
+    async fn emit(&mut self, c: &mut Conn, key: Vec<u8>, value: Vec<u8>) -> Result<(), String> {
         #[cfg(test)]
         if self.write && SKIP.with(|s| s.replace(false)) {
             return Ok(());
         }
-        let tag = usize::from(key[0]);
-        self.emitted[tag] += 1;
-        self.fold[tag] += fold;
+        // A head is no record of its own: SUMMARY counts tags 1..=LAST, never heads.
+        match self.emitted.get_mut(usize::from(key[0])) {
+            Some(n) => *n += 1,
+            None => self.heads += 1,
+        }
         let mut row = std::mem::take(&mut self.digest);
         for part in [&key, &value] {
             row.extend_from_slice(&(part.len() as u64).to_le_bytes());
@@ -711,7 +840,7 @@ impl Pass<'_> {
         Ok(())
     }
 
-    /// Every row of one table, in keyset pages.
+    /// Every row of one core-kind table, in keyset pages.
     async fn table(&mut self, c: &mut Conn, prefix: &str, spec: &Spec) -> Result<(), String> {
         let n = spec.order_len();
         let mut after: Option<Vec<Value>> = None;
@@ -733,7 +862,7 @@ impl Pass<'_> {
                 let values = row.unwrap();
                 let (key, value) = encode(spec, &values)?;
                 after = Some(values[..n].to_vec());
-                self.emit(c, key, value, 1).await?;
+                self.emit(c, key, value).await?;
             }
             if !full {
                 return Ok(());
@@ -741,42 +870,60 @@ impl Pass<'_> {
         }
     }
 
-    /// Every usage read key (`bucket_id`, `window_start`), as 1.5.5's `get_usage` reads it.
-    async fn usage(&mut self, c: &mut Conn, prefix: &str) -> Result<(), String> {
+    /// Every row of one legacy table, in keyset pages by its primary key, cell for cell.
+    async fn legacy(
+        &mut self,
+        c: &mut Conn,
+        prefix: &str,
+        at: usize,
+        table: &Legacy,
+    ) -> Result<(), String> {
+        let (key, value) = table.head();
+        self.emit(c, key, value).await?;
+        let n = table.primary.len();
+        let order = table.primary.join(", ");
         let mut after: Option<Vec<Value>> = None;
         loop {
             let (filter, params) = match after.take() {
-                None => ("", Params::Empty),
+                None => (String::new(), Params::Empty),
                 Some(last) => (
-                    "WHERE (bucket_id, window_start) > (?, ?)",
+                    format!("WHERE ({order}) > ({})", vec!["?"; n].join(", ")),
                     Params::Positional(last),
                 ),
             };
             let sql = format!(
-                "SELECT DISTINCT bucket_id, window_start FROM {prefix}usage_windows {filter} \
-                 ORDER BY bucket_id, window_start LIMIT {PAGE}"
+                "SELECT {} FROM {prefix}{} {filter} ORDER BY {order} LIMIT {PAGE}",
+                table.select(),
+                table.name
             );
-            let keys: Vec<(Vec<u8>, u64)> = c.exec(sql, params).await.map_err(lost)?;
-            let full = keys.len() == PAGE;
-            for (bucket, window) in keys {
-                // usage_cell refuses a bucket that is not text, or a window above i64::MAX.
-                let (value, fold, heads) = usage_cell(c, prefix, &bucket, window).await?;
-                let text = std::str::from_utf8(&bucket).unwrap_or_default();
-                let start = i64::try_from(window).unwrap_or(i64::MAX);
-                let key = cells::key(table::USAGE, &[Cell::Text(text), Cell::Int(start)]);
-                self.heads[0] = self.heads[0].saturating_add(heads[0]);
-                self.heads[1] = self.heads[1].saturating_add(heads[1]);
-                after = Some(vec![Value::Bytes(bucket), Value::UInt(window)]);
-                self.emit(c, key, value, fold).await?;
+            let rows: Vec<Row> = c.exec(sql, params).await.map_err(lost)?;
+            let full = rows.len() == PAGE;
+            for row in rows {
+                let values = row.unwrap();
+                let (key, value) = table.encode(&values)?;
+                after = Some(values[..n].to_vec());
+                self.per_table[at] += 1;
+                self.emit(c, key, value).await?;
             }
             if !full {
                 return Ok(());
             }
         }
     }
+
+    /// Every R0 row of the 1.5.5 tables under `prefix`.
+    async fn all(&mut self, c: &mut Conn, prefix: &str, tables: &[Legacy]) -> Result<(), String> {
+        for spec in &SPECS {
+            self.table(c, prefix, spec).await?;
+        }
+        for (at, table) in tables.iter().enumerate() {
+            self.legacy(c, prefix, at, table).await?;
+        }
+        Ok(())
+    }
 }
 
-/// One table row's R0 key and value.
+/// One core-kind table row's R0 key and value.
 fn encode(spec: &Spec, values: &[Value]) -> Result<(Vec<u8>, Vec<u8>), String> {
     let n = spec.order_len();
     let unknown = || {
@@ -801,71 +948,12 @@ fn encode(spec: &Spec, values: &[Value]) -> Result<(Vec<u8>, Vec<u8>), String> {
     Ok((cells::key(spec.tag, &key_cells), cells::value(&value_cells)))
 }
 
-/// One usage cell (§A4): flags, bucket, window, the summed head, then per row its model and
-/// tokens (requests 0: mysql's head is the sum, v1.0.6 `get_usage`). Two rows for one model in
-/// one read key (they differ only by `bucket_scope`) → UNKNOWN, never a silent merge.
-async fn usage_cell(
-    c: &mut Conn,
-    prefix: &str,
-    bucket: &[u8],
-    window: u64,
-) -> Result<(Vec<u8>, u64, [u64; 2]), String> {
-    let rows: Vec<UsageRow> = c
-        .exec(
-            format!(
-                "SELECT model, requests, billable_requests, tokens_input, tokens_output, \
-                 tokens_cache_read, tokens_cache_write FROM {prefix}usage_windows WHERE \
-                 bucket_id = ? AND window_start = ? ORDER BY model"
-            ),
-            (bucket.to_vec(), window),
-        )
-        .await
-        .map_err(lost)?;
-    let name = std::str::from_utf8(bucket)
-        .map_err(|_| "UNKNOWN: a usage bucket_id is not text. Nothing was written".to_owned())?;
-    let at = format!("usage read key ({name}, {window})");
-    let mut head = [0u64; 2];
-    let mut models: Vec<Cell<'_>> = Vec::new();
-    for (i, (model, requests, billable, input, output, read, write)) in rows.iter().enumerate() {
-        if i > 0 && rows[i - 1].0 == *model {
-            return Err(format!(
-                "UNKNOWN: two rows for model {} in {at} differ only by bucket_scope; 1.5.5 \
-                 never writes this; delete one. Nothing was written",
-                String::from_utf8_lossy(model)
-            ));
-        }
-        let over = || format!("UNKNOWN: the summed requests of {at} exceed i64::MAX");
-        head[0] = head[0].checked_add(*requests).ok_or_else(over)?;
-        head[1] = head[1].checked_add(*billable).ok_or_else(over)?;
-        models.push(Cell::Text(std::str::from_utf8(model).map_err(|_| {
-            format!("UNKNOWN: a model in {at} is not text. Nothing was written")
-        })?));
-        models.extend([Cell::Int(0), Cell::Int(0)]);
-        for count in [input, output, read, write] {
-            models.push(Cell::Int(i64::try_from(*count).map_err(|_| {
-                format!("UNKNOWN: a token count in {at} exceeds i64::MAX. Nothing was written")
-            })?));
-        }
-    }
-    let int = |v: u64| {
-        i64::try_from(v).map_err(|_| {
-            format!("UNKNOWN: the summed head of {at} exceeds i64::MAX. Nothing was written")
-        })
-    };
-    let mut out = vec![
-        Cell::Int(0),
-        Cell::Text(name),
-        Cell::Int(int(window)?),
-        Cell::Int(int(head[0])?),
-        Cell::Int(int(head[1])?),
-    ];
-    out.extend(models);
-    Ok((cells::value(&out), 1 + rows.len() as u64, head))
-}
-
 /// The one InnoDB transaction (§A5 resume): leftover IMPORT rows go, every `busbar155_*` row
 /// becomes its R0 row, both directions are verified, then SUMMARY and the native marker; COMMIT.
-async fn convert(c: &mut Conn, crypto: &dyn Crypto) -> Result<([u64; 8], [u64; 8]), String> {
+async fn convert(
+    c: &mut Conn,
+    crypto: &dyn Crypto,
+) -> Result<([u64; TAG_COUNT], [u64; TAG_COUNT]), String> {
     let mut tx = c.start_transaction().await.map_err(lost)?;
     tx.exec_drop(
         "DELETE FROM busbar_v4_records WHERE namespace = ?",
@@ -873,11 +961,9 @@ async fn convert(c: &mut Conn, crypto: &dyn Crypto) -> Result<([u64; 8], [u64; 8
     )
     .await
     .map_err(lost)?;
-    let mut pass = Pass::new(crypto, true);
-    for spec in &SPECS {
-        pass.table(&mut tx, SAVED, spec).await?;
-    }
-    pass.usage(&mut tx, SAVED).await?;
+    let tables = legacy(&mut tx, SAVED).await?;
+    let mut pass = Pass::new(crypto, true, tables.len());
+    pass.all(&mut tx, SAVED, &tables).await?;
     boundary("rows")?;
     #[cfg(test)]
     if TAMPER.with(|t| t.replace(false)) {
@@ -888,12 +974,15 @@ async fn convert(c: &mut Conn, crypto: &dyn Crypto) -> Result<([u64; 8], [u64; 8
             )
             .await;
     }
-    let source = verify(&mut tx, &pass).await?;
+    let source = verify(&mut tx, &pass, &tables).await?;
     let digest = std::mem::take(&mut pass.digest);
+    // SUMMARY: the versions, then per tag 1..=LAST `source_rows`, `emitted`, `consumed` (0); the headless cells
+    // (none: the store groups nothing), `ignored` (0) and the digest.
     let mut summary = vec![Cell::Int(3), Cell::Int(i64::from(schema::PHYSICAL_VERSION))];
     let int = |v: u64| Cell::Int(i64::try_from(v).unwrap_or(i64::MAX));
-    for tag in 1..=usize::from(table::LAST) {
-        summary.extend([int(source[tag]), int(pass.emitted[tag]), Cell::Int(0)]);
+    let tags = 1..=usize::from(table::LAST);
+    for (&read, &emitted) in source[tags.clone()].iter().zip(&pass.emitted[tags]) {
+        summary.extend([int(read), int(emitted), Cell::Int(0)]);
     }
     summary.extend([Cell::Int(0), Cell::Int(0), Cell::Blob(&digest)]);
     let value = cells::value(&summary);
@@ -907,13 +996,17 @@ async fn convert(c: &mut Conn, crypto: &dyn Crypto) -> Result<([u64; 8], [u64; 8
 }
 
 /// VERIFY both ways (§A5): (i) nothing invented, every IMPORT row re-derived from its source row
-/// by a keyed point query, byte for byte; (ii) nothing dropped, per tag the folds equal the
-/// source's own count, and the usage heads equal its sums. Returns `source_rows` per tag.
-async fn verify(c: &mut Conn, pass: &Pass<'_>) -> Result<[u64; 8], String> {
+/// by a keyed point query, byte for byte; (ii) nothing dropped, per tag the rows written equal the
+/// source's own count, and per legacy table its legacy rows equal its row count. Returns `source_rows` per tag.
+async fn verify(
+    c: &mut Conn,
+    pass: &Pass<'_>,
+    tables: &[Legacy],
+) -> Result<[u64; TAG_COUNT], String> {
     let refuse = |what: String| {
         format!("VERIFY: {what}; the upgrade was rolled back, and the next start converts again")
     };
-    let mut source = [0u64; 8];
+    let mut source = [0u64; TAG_COUNT];
     for spec in &SPECS {
         let rows: Option<u64> = c
             .query_first(format!("SELECT COUNT(*) FROM {SAVED}{}", spec.table))
@@ -921,28 +1014,27 @@ async fn verify(c: &mut Conn, pass: &Pass<'_>) -> Result<[u64; 8], String> {
             .map_err(lost)?;
         source[usize::from(spec.tag)] = rows.unwrap_or_default();
     }
-    let (rows, keys, requests, billable): (u64, u64, u64, u64) = c
-        .query_first(format!(
-            "SELECT COUNT(*), COUNT(DISTINCT bucket_id, window_start), \
-             COALESCE(SUM(requests), 0), COALESCE(SUM(billable_requests), 0) \
-             FROM {SAVED}usage_windows"
-        ))
-        .await
-        .map_err(lost)?
-        .unwrap_or_default();
-    source[usize::from(table::USAGE)] = rows + keys;
-    for tag in 1..=usize::from(table::LAST) {
-        if pass.fold[tag] != source[tag] {
+    for (table, &held) in tables.iter().zip(&pass.per_table) {
+        let rows: u64 = c
+            .query_first(format!("SELECT COUNT(*) FROM {SAVED}{}", table.name))
+            .await
+            .map_err(lost)?
+            .unwrap_or_default();
+        if rows != held {
             return Err(refuse(format!(
-                "R0 table {}: the source holds {} rows and {} were converted",
-                TAGS[tag], source[tag], pass.fold[tag]
+                "the 1.5.5 table `{}` holds {rows} rows and {held} were copied",
+                table.name
             )));
         }
+        source[usize::from(table::ROW)] += rows;
     }
-    if pass.emitted[usize::from(table::USAGE)] != keys || pass.heads != [requests, billable] {
-        return Err(refuse(
-            "the usage cells do not carry the source's read keys and request sums".into(),
-        ));
+    for tag in 1..=usize::from(table::LAST) {
+        if pass.emitted[tag] != source[tag] {
+            return Err(refuse(format!(
+                "R0 table {}: the source holds {} rows and {} were converted",
+                TAGS[tag], source[tag], pass.emitted[tag]
+            )));
+        }
     }
     let mut after: Option<Vec<u8>> = None;
     let mut seen = 0u64;
@@ -968,7 +1060,7 @@ async fn verify(c: &mut Conn, pass: &Pass<'_>) -> Result<[u64; 8], String> {
         let full = page.len() == PAGE;
         for (hash, key, value) in page {
             seen += 1;
-            if derive(c, &key).await?.as_deref() != Some(value.as_slice()) {
+            if derive(c, &key, tables).await?.as_deref() != Some(value.as_slice()) {
                 let tag = usize::from(key.first().copied().unwrap_or(0));
                 return Err(refuse(format!(
                     "an IMPORT row of R0 table {} is not what its source row reads",
@@ -981,7 +1073,14 @@ async fn verify(c: &mut Conn, pass: &Pass<'_>) -> Result<[u64; 8], String> {
             break;
         }
     }
-    let written: u64 = pass.emitted.iter().sum();
+    if pass.heads != tables.len() as u64 {
+        return Err(refuse(format!(
+            "{} legacy heads were written for {} legacy tables",
+            pass.heads,
+            tables.len()
+        )));
+    }
+    let written: u64 = pass.emitted.iter().sum::<u64>() + pass.heads;
     if seen != written {
         return Err(refuse(format!(
             "{seen} IMPORT rows were found and {written} written"
@@ -991,21 +1090,48 @@ async fn verify(c: &mut Conn, pass: &Pass<'_>) -> Result<[u64; 8], String> {
 }
 
 /// The R0 value of the source row an IMPORT key names (`None`: no such row).
-async fn derive(c: &mut Conn, key: &[u8]) -> Result<Option<Vec<u8>>, String> {
+async fn derive(c: &mut Conn, key: &[u8], tables: &[Legacy]) -> Result<Option<Vec<u8>>, String> {
     let tag = key.first().copied().unwrap_or(0);
     let primary = cells::decode(key.get(1..).unwrap_or_default()).map_err(|_| {
         "VERIFY: an IMPORT key is malformed; the upgrade was rolled back".to_owned()
     })?;
-    if tag == table::USAGE {
-        let [Cell::Text(bucket), Cell::Int(window)] = primary.as_slice() else {
+    if tag == table::HEAD {
+        let [Cell::Text(name)] = primary.as_slice() else {
             return Ok(None);
         };
-        let Ok(window) = u64::try_from(*window) else {
+        return Ok(tables.iter().find(|t| t.name == *name).map(|t| t.head().1));
+    }
+    if tag == table::ROW {
+        let Some((Cell::Text(name), primary)) = primary.split_first() else {
             return Ok(None);
         };
-        return Ok(Some(
-            usage_cell(c, SAVED, bucket.as_bytes(), window).await?.0,
-        ));
+        let Some(table) = tables.iter().find(|t| t.name == *name) else {
+            return Ok(None);
+        };
+        if primary.len() != table.primary.len() {
+            return Ok(None);
+        }
+        let filter = table
+            .primary
+            .iter()
+            .map(|p| format!("{p} = ?"))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        let rows: Vec<Row> = c
+            .exec(
+                format!(
+                    "SELECT {} FROM {SAVED}{} WHERE {filter}",
+                    table.select(),
+                    table.name
+                ),
+                Params::Positional(primary.iter().map(|p| param(*p)).collect()),
+            )
+            .await
+            .map_err(lost)?;
+        return match rows.into_iter().next() {
+            Some(row) => Ok(Some(table.encode(&row.unwrap())?.1)),
+            None => Ok(None),
+        };
     }
     let Some(spec) = SPECS.iter().find(|s| s.tag == tag) else {
         return Ok(None);

@@ -46,6 +46,9 @@ fn run<F: std::future::Future>(future: F) -> F::Output {
 mod local_crypto;
 use local_crypto::LocalCrypto;
 
+#[path = "tests/capacity.rs"]
+mod capacity;
+
 // ---- The marker verdict (3)-(5) ----
 
 fn facts(physical_version: u32) -> Vec<u8> {
@@ -338,13 +341,12 @@ fn a_1_5_5_store_migrates_in_place_and_its_report_names_the_arm_and_the_counts()
     for part in [
         "busbar-store-mysql",
         "arm migrate",
-        "KEY: emitted 2, source 2",
         "CREDENTIAL: emitted 0, source 0",
         "REVISION: emitted 1, source 1",
         "DENY: emitted 0, source 0",
-        "USAGE: emitted 3, source 9",
-        "METERING: emitted 4, source 4",
         "AUDIT: emitted 2, source 2",
+        // Legacy rows: 2 api_keys + 6 usage_windows + 4 usage_metering, one each, nothing grouped.
+        "ROW: emitted 12, source 12",
     ] {
         assert!(report.contains(part), "{part} in {report}");
     }
@@ -367,8 +369,11 @@ fn a_1_5_5_store_migrates_in_place_and_its_report_names_the_arm_and_the_counts()
         .query_first("SELECT v FROM store_meta WHERE k = 'schema_version'")
         .unwrap();
     assert_eq!(stub.as_deref(), Some(POISON));
-    // 2 KEY + 1 REVISION + 3 USAGE + 4 METERING + 2 AUDIT + SUMMARY.
-    assert_eq!(imports(&db).len(), 13);
+    // 1 REVISION + 2 AUDIT + 3 legacy heads + 12 legacy rows + SUMMARY.
+    assert_eq!(imports(&db).len(), 19);
+    assert!(
+        !report.contains("KEY:") && !report.contains("USAGE:") && !report.contains("METERING:")
+    );
     assert_eq!(marker_rows(&db), 1);
     // (2) The next boot is current: the marker read, nothing else, nothing written.
     let seen = image(&db);
@@ -614,6 +619,8 @@ fn verify_refuses_an_invented_or_a_dropped_row_and_rolls_back() {
 
 /// (26) The recreated-table rule on resume: a 1.5.5 open after the RENAME recreates its tables;
 /// seed-only ones are dropped; one with a user row refuses LIVE_WRITER every boot and is kept.
+/// That is MariaDB (constraint names per table). On MySQL 8 the recreate itself is refused
+/// (constraint names per schema, held by the renamed tables) and the store is left unchanged.
 #[test]
 fn recreated_1_5_5_tables_are_quarantined_and_dropped_only_when_seed_only() {
     let Some(url) = server() else { return };
@@ -636,6 +643,25 @@ fn recreated_1_5_5_tables_are_quarantined_and_dropped_only_when_seed_only() {
         let _ = step(&db, &never);
         STOP.with(|s| s.set(None));
         let mut old = raw(&db);
+        let version: Option<String> = old.query_first("SELECT VERSION()").unwrap();
+        if !version.unwrap_or_default().contains("MariaDB") {
+            // MySQL 8 scopes CHECK constraint names to the schema: the renamed (never altered)
+            // `busbar155_store_sequence` still holds `ck_seq_singleton`, so 1.5.5's own recreate
+            // is refused at its first table (ER 3822) and nothing is recreated or changed.
+            let before = image(&db);
+            let first = ddl.iter().skip(1).find(|s| s.starts_with("CREATE TABLE")).unwrap();
+            let refused = old.query_drop(*first).unwrap_err();
+            assert!(
+                matches!(&refused, mysql::Error::MySqlError(e) if e.code == 3822),
+                "{refused}"
+            );
+            drop(old);
+            assert_eq!(image(&db), before, "{case}: the refused recreate changed nothing");
+            assert_eq!(step(&db, &never).unwrap().arm, Arm::Resume, "{case}");
+            let names = tables(&mut raw(&db));
+            assert!(!names.iter().any(|t| t.starts_with("busbar16_orphan_")), "{names:?}");
+            continue;
+        }
         for statement in ddl.iter().skip(1).filter(|s| s.starts_with("CREATE TABLE")) {
             old.query_drop(*statement).unwrap();
         }
@@ -656,10 +682,10 @@ fn recreated_1_5_5_tables_are_quarantined_and_dropped_only_when_seed_only() {
     }
 }
 
-/// (17) Two rows that differ only by `bucket_scope` are UNKNOWN naming the read key and model;
-/// the source is untouched.
+/// (17, OP-S1) Two rows that differ only by `bucket_scope` are two legacy rows, cell for cell: the store merges,
+/// groups and refuses nothing by column meaning (what the rows mean is core's migrate's to judge).
 #[test]
-fn a_model_repeated_across_bucket_scopes_is_unknown_and_nothing_is_written() {
+fn a_model_repeated_across_bucket_scopes_is_two_legacy_rows() {
     let Some(url) = server() else { return };
     let db = store_1_5_5(
         &url,
@@ -669,12 +695,307 @@ fn a_model_repeated_across_bucket_scopes_is_unknown_and_nothing_is_written() {
            VALUES (0, 'group', 'vk_55cb1808aabb09e6e14e517d91ce0c13', 'm-chat', 1)",
         ],
     );
-    let before = image(&db);
-    let refused = step(&db, &never).unwrap_err();
-    assert!(refused.starts_with("UNKNOWN: "), "{refused}");
+    let done = step(&db, &never).expect("the store migrates");
     assert!(
-        refused.contains(KEY) && refused.contains("m-chat"),
+        done.report().contains("ROW: emitted 13, source 13"),
+        "{}",
+        done.report()
+    );
+    let rows = imports(&db);
+    let copies = rows
+        .iter()
+        .filter(|(key, _)| {
+            key.first() == Some(&crate::cells::table::ROW)
+                && crate::cells::decode(&key[1..]).is_ok_and(|cells| {
+                    cells.contains(&crate::cells::Cell::Text("usage_windows"))
+                        && cells.contains(&crate::cells::Cell::Text(KEY))
+                        && cells.contains(&crate::cells::Cell::Text("m-chat"))
+                })
+        })
+        .count();
+    assert_eq!(copies, 2, "one legacy row per scope");
+}
+
+/// DESIGN-REFINE R2: every legacy table has a role (the retired tag its 1.5.5 records held; `api_keys` holds keys,
+/// role 1), and its head is the tag and the TEXT table id, then the table id, the role, `pk_cells` and one TEXT
+/// name per cell that follows the table id in its rows.
+#[test]
+fn r0_rows_head_names_every_cell() {
+    use crate::cells::{decode, table, Cell};
+    use busbar_plugin_abi::store::{R0_HEAD, R0_KEY, R0_METERING, R0_USAGE};
+    assert_eq!(table::HEAD, R0_HEAD);
+    assert_eq!(super::role_of("api_keys"), Some(R0_KEY));
+    assert_eq!(super::role_of("usage_windows"), Some(R0_USAGE));
+    assert_eq!(super::role_of("usage_metering"), Some(R0_METERING));
+    for name in super::legacy_names() {
+        assert!(super::role_of(name).is_some(), "`{name}` has a role");
+    }
+    let (key, value) = super::head_row("api_keys", R0_KEY, 1, &["id", "name"]);
+    assert_eq!(key[0], R0_HEAD);
+    assert_eq!(decode(&key[1..]).unwrap(), vec![Cell::Text("api_keys")]);
+    assert_eq!(
+        decode(&value).unwrap(),
+        vec![
+            Cell::Text("api_keys"),
+            Cell::Int(i64::from(R0_KEY)),
+            Cell::Int(1),
+            Cell::Text("id"),
+            Cell::Text("name"),
+        ]
+    );
+}
+
+/// DESIGN-REFINE R2 on a live server (CI's mysql service, like every data-step case here): one head per legacy table, naming every cell of each of its rows.
+#[test]
+fn a_migrated_store_heads_every_legacy_table() {
+    use crate::cells::{decode, table, Cell};
+    let Some(url) = server() else { return };
+    let db = store_1_5_5(&url, "heads", &[]);
+    step(&db, &never).expect("the 1.5.5 store migrates");
+    let rows = imports(&db);
+    let mut heads = std::collections::BTreeMap::new();
+    for (key, value) in rows.iter().filter(|(k, _)| k[0] == table::HEAD) {
+        let cells = decode(value).unwrap();
+        let (Some(Cell::Text(name)), Some(Cell::Int(role)), Some(Cell::Int(pk))) =
+            (cells.first(), cells.get(1), cells.get(2))
+        else {
+            panic!("a head is TEXT table id, INT role, INT pk_cells");
+        };
+        assert_eq!(decode(&key[1..]).unwrap(), vec![Cell::Text(name)]);
+        assert_eq!(super::role_of(name).map(i64::from), Some(*role));
+        let names: Vec<String> = cells[3..]
+            .iter()
+            .map(|c| match c {
+                Cell::Text(t) => (*t).to_owned(),
+                other => panic!("a name is TEXT: {other:?}"),
+            })
+            .collect();
+        let physical: Vec<String> = raw(&db)
+            .exec(
+                "SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() \
+                 AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION",
+                (format!("busbar155_{name}"),),
+            )
+            .unwrap();
+        assert_eq!(names, physical, "`{name}` names every column, in row order");
+        assert!(heads
+            .insert((*name).to_owned(), (names.len(), *pk))
+            .is_none());
+    }
+    assert_eq!(
+        heads.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["api_keys", "usage_metering", "usage_windows"]
+    );
+    let mut seen = 0;
+    for (key, value) in rows.iter().filter(|(k, _)| k[0] == table::ROW) {
+        let row = decode(value).unwrap();
+        let Some(Cell::Text(name)) = row.first() else {
+            panic!("a legacy row starts with its table id");
+        };
+        let (width, pk) = heads[*name];
+        assert_eq!(row.len() - 1, width, "`{name}`: the head names every cell");
+        assert_eq!(decode(&key[1..]).unwrap().len() - 1, pk as usize);
+        seen += 1;
+    }
+    assert_eq!(seen, 12);
+}
+
+/// The counter columns of the 1.5.5 usage and metering tables (the reference names).
+const COUNTERS: [&str; 6] = [
+    "requests",
+    "billable_requests",
+    "tokens_input",
+    "tokens_output",
+    "tokens_cache_read",
+    "tokens_cache_write",
+];
+
+/// OP-S1..S3 (ARCH X08, money), server-free: the legacy row encoder copies every value exactly as the server
+/// returns it (a count stays whole up to i64::MAX; nothing is clamped, grouped or dropped), a row's key is the table
+/// id and its primary-key cells, and every counter column's total over the copied rows equals its total over the
+/// rows the server returned. A count above i64::MAX is refused naming the table, never truncated.
+#[test]
+fn r0_rows_round_trip_totals_exact() {
+    use crate::cells::{decode, table, Cell};
+    use crate::wire::Value;
+    use busbar_plugin_abi::store::R0_USAGE;
+    let names = [
+        "window_start",
+        "bucket_scope",
+        "bucket_id",
+        "model",
+        "requests",
+        "billable_requests",
+        "tokens_input",
+        "tokens_output",
+        "tokens_cache_read",
+        "tokens_cache_write",
+    ];
+    let quote = |n: &&str| format!("`{n}`");
+    let legacy = super::Legacy {
+        name: "usage_windows",
+        role: R0_USAGE,
+        names: names.iter().map(|n| (*n).to_owned()).collect(),
+        columns: names.iter().map(quote).collect(),
+        primary: names[..4].iter().map(quote).collect(),
+    };
+    let text = |t: &str| Value::Bytes(t.as_bytes().to_vec());
+    let max = u64::try_from(i64::MAX).unwrap();
+    // Each 1.5.5 row: its columns in table order, as the binary protocol returns them.
+    let source: Vec<Vec<Value>> = vec![
+        vec![
+            Value::UInt(1_700_000_000),
+            text("key"),
+            text(KEY),
+            text(""),
+            Value::UInt(5),
+            Value::UInt(4),
+            Value::UInt(0),
+            Value::UInt(0),
+            Value::UInt(0),
+            Value::UInt(0),
+        ],
+        vec![
+            Value::UInt(1_700_000_000),
+            text("key"),
+            text(KEY),
+            text("m-x08"),
+            Value::UInt(0),
+            Value::UInt(0),
+            Value::UInt(max),
+            Value::UInt(7),
+            Value::UInt(13),
+            Value::UInt(17),
+        ],
+        vec![
+            Value::UInt(1_700_000_000),
+            text("group"),
+            text(KEY),
+            text("m-x08"),
+            Value::UInt(0),
+            Value::UInt(0),
+            Value::UInt(11),
+            Value::UInt(0),
+            Value::UInt(0),
+            Value::Int(1),
+        ],
+    ];
+    let (mut copied, mut want) = ([0_i128; 6], [0_i128; 6]);
+    for row in &source {
+        let mut select = row[..4].to_vec();
+        select.extend_from_slice(row);
+        let (key, value) = legacy.encode(&select).expect("a 1.5.5 row copies");
+        assert_eq!(key[0], table::ROW);
+        let key_cells = decode(&key[1..]).unwrap();
+        let cells = decode(&value).unwrap();
+        assert_eq!(cells[0], Cell::Text("usage_windows"));
+        assert_eq!(key_cells[0], Cell::Text("usage_windows"));
+        assert_eq!(key_cells[1..], cells[1..5], "the key is the primary-key cells");
+        assert_eq!(cells.len() - 1, names.len(), "every column, one cell each");
+        for (i, (copy, stored)) in cells[1..].iter().zip(row).enumerate() {
+            let (expect, whole) = match stored {
+                Value::UInt(u) => (Cell::Int(i64::try_from(*u).unwrap()), i128::from(*u)),
+                Value::Int(v) => (Cell::Int(*v), i128::from(*v)),
+                Value::Bytes(b) => (Cell::Text(std::str::from_utf8(b).unwrap()), 0),
+                other => panic!("no 1.5.5 column holds {other:?}"),
+            };
+            assert_eq!(*copy, expect, "`{}` copied as stored", names[i]);
+            if let Some(at) = COUNTERS.iter().position(|c| *c == names[i]) {
+                let Cell::Int(v) = copy else {
+                    panic!("a count is an INT cell")
+                };
+                copied[at] += i128::from(*v);
+                want[at] += whole;
+            }
+        }
+    }
+    assert_eq!(copied, want, "every counter column's total, exactly");
+    assert_eq!(
+        copied[2],
+        i128::from(i64::MAX) + 11,
+        "the largest counter stays whole"
+    );
+    let mut over = source[1][..4].to_vec();
+    over.extend_from_slice(&source[1]);
+    over[4 + 6] = Value::UInt(max + 1);
+    let refused = legacy.encode(&over).expect_err("a count above i64::MAX");
+    assert!(
+        refused.starts_with("UNKNOWN") && refused.contains("usage_windows"),
         "{refused}"
     );
-    assert_eq!(image(&db), before);
+}
+
+/// OP-S1..S3 on a live server (CI's mysql service, like every data-step case here): after the data step, per legacy
+/// table, IMPORT holds exactly as many legacy rows as the 1.5.5 table holds, and every counter column's total over
+/// those rows (read by the head's names) equals the table's own `SUM`, exactly; the largest count stays whole.
+#[test]
+fn r0_rows_round_trip_totals_exact_on_a_live_server() {
+    use crate::cells::{decode, table, Cell};
+    let Some(url) = server() else { return };
+    let db = store_1_5_5(
+        &url,
+        "totals",
+        &[
+            "INSERT INTO usage_windows (window_start, bucket_scope, bucket_id, model, requests, \
+             tokens_input, tokens_cache_write) VALUES (60, 'key', \
+             'vk_55cb1808aabb09e6e14e517d91ce0c13', 'm-x08', 3, 9223372036854775807, 17)",
+            "INSERT INTO usage_metering (bucket, key_id, provider, model, requests, tokens_output) \
+             VALUES ('0000020409', 'vk_55cb1808aabb09e6e14e517d91ce0c13', 'p-x08', 'm-x08', 2, \
+             9223372036854775807)",
+        ],
+    );
+    step(&db, &never).expect("the 1.5.5 store migrates");
+    let rows = imports(&db);
+    let mut raw = raw(&db);
+    for name in ["usage_windows", "usage_metering"] {
+        let head = rows
+            .iter()
+            .filter(|(k, _)| k[0] == table::HEAD)
+            .map(|(_, v)| decode(v).unwrap())
+            .find(|cells| cells[0] == Cell::Text(name))
+            .expect("the table's head");
+        let names: Vec<&str> = head[3..]
+            .iter()
+            .map(|c| match c {
+                Cell::Text(t) => *t,
+                other => panic!("a name is TEXT: {other:?}"),
+            })
+            .collect();
+        let copied: Vec<Vec<Cell<'_>>> = rows
+            .iter()
+            .filter(|(k, _)| k[0] == table::ROW)
+            .map(|(_, v)| decode(v).unwrap())
+            .filter(|cells| cells[0] == Cell::Text(name))
+            .collect();
+        let held: u64 = raw
+            .query_first(format!("SELECT COUNT(*) FROM busbar155_{name}"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(copied.len() as u64, held, "`{name}`: one legacy row per row");
+        for column in COUNTERS {
+            let at = 1 + names.iter().position(|n| *n == column).expect("a counter");
+            let total: i128 = copied
+                .iter()
+                .map(|cells| match cells[at] {
+                    Cell::Int(v) => i128::from(v),
+                    other => panic!("`{name}.{column}` is an INT cell: {other:?}"),
+                })
+                .sum();
+            let sum: String = raw
+                .query_first(format!(
+                    "SELECT CAST(COALESCE(SUM(`{column}`), 0) AS CHAR) FROM busbar155_{name}"
+                ))
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                total,
+                sum.parse::<i128>().unwrap(),
+                "`{name}.{column}` total, exactly"
+            );
+        }
+        assert!(
+            copied.iter().any(|c| c.contains(&Cell::Int(i64::MAX))),
+            "`{name}`: the largest counter stays whole"
+        );
+    }
 }
