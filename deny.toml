@@ -276,5 +276,4 @@ allow-git = [
     "https://github.com/MattJackson/sonic-rs",
     "https://github.com/MattJackson/olpc-cjson",
     # END RENDERED by `busbar-release plugin heal`
-    "https://github.com/MattJackson/rust_mysql_common",
 ]
