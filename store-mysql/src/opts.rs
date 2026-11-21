@@ -363,6 +363,44 @@ mod tests {
         }
     }
 
+    /// DES-store-zeroizing-residual T4(a), F-1 (busbar#463): the URL password leaves no copy in
+    /// memory once the settled bag and the options read from it drop. It covers the bag's JSON
+    /// reading (a plain bag, and an escaped 1.5.5 one, whose canonical bag is written too) and the
+    /// URL's parsing. The bag is built in a wiping buffer around the canary text, so the test holds
+    /// no copy of its own.
+    #[test]
+    fn the_url_password_leaves_no_copy_after_settle_and_parse() {
+        use busbar_plugin_test::canary_scan::WipeProof;
+        let bags: [(&[u8], &[u8]); 2] = [
+            (
+                br#"{"url":"mysql://u:"#,
+                br#"@db.internal:3307/app?ssl-mode=REQUIRED","input_budget":4096}"#,
+            ),
+            (
+                br#"{"pool_size":8,"url":"mysql:\/\/u:"#,
+                br#"@db.internal:3307\/app","license_key":"x"}"#,
+            ),
+        ];
+        for (head, tail) in bags {
+            let proof = WipeProof::text();
+            {
+                let password = proof.text_payload();
+                let mut bag = SecureVec::new();
+                bag.extend_from_slice(head);
+                bag.extend_from_slice(password.as_bytes());
+                bag.extend_from_slice(tail);
+                let length = password.len();
+                drop(password);
+                let settled = crate::settings::settle(&bag).expect("the bag settles");
+                let text = std::str::from_utf8(&settled.url).expect("the URL is UTF-8");
+                let o = Opts::parse(text).expect("the URL parses");
+                assert_eq!(o.password.len(), length);
+                assert_eq!(o.dial, "db.internal:3307");
+            }
+            proof.assert_absent("mysql settings URL password");
+        }
+    }
+
     #[test]
     fn the_rsa_pin_is_64_hex_digits() {
         let pin = "ab".repeat(32);
