@@ -7,9 +7,10 @@
 //! `input_budget` 1.6 requires is added (64 MiB). A bag that was canonical settles to nothing, so a second `open`
 //! of the returned CONFIG is a fixed point.
 
+use std::collections::BTreeSet;
+
 use busbar_plugin_abi::fail::{refused, Fail};
 use busbar_plugin_abi::secure::SecureVec;
-use serde_json::Value;
 
 /// The JSON Schema of the bag. It covers every shape `open` accepts (round 31): the current one and a 1.5.5 bag,
 /// whose other keys the store drops and states back through CONFIG, so it names no `additionalProperties`.
@@ -37,14 +38,363 @@ fn config(text: impl Into<std::borrow::Cow<'static, str>>) -> Fail {
     Fail::refused_because(refused::R_CONFIG, text)
 }
 
-fn kind_of(value: &Value) -> &'static str {
-    match value {
-        Value::Null => "null",
-        Value::Bool(_) => "a boolean",
-        Value::Number(_) => "a number",
-        Value::String(_) => "a string",
-        Value::Array(_) => "an array",
-        Value::Object(_) => "an object",
+/// Containers a bag may nest: the recursion limit of the serde_json reading the bag had (128
+/// counted down, refused at zero, so 127 levels).
+const DEPTH: usize = 128;
+
+/// The bag is not one JSON document.
+struct Malformed;
+
+/// The bag's top-level value, as `settle` needs it.
+enum Top {
+    /// Not an object: its kind, for the refusal.
+    Other(&'static str),
+    /// An object's members.
+    Object(Members),
+}
+
+/// What an object bag holds. A member named twice keeps its last value, as a JSON map did.
+#[derive(Default)]
+struct Members {
+    /// `url`: `None` absent; `Some(None)` not a string; else the string, decoded into a wiping buffer.
+    url: Option<Option<SecureVec>>,
+    /// `input_budget`: `None` absent; `Some(None)` not a number that reads as a u64.
+    budget: Option<Option<u64>>,
+    /// Every other member's name (sorted, once each).
+    others: BTreeSet<String>,
+}
+
+/// The bag's own JSON reader (busbar#463). A general reader (serde_json) decodes an escaped string
+/// through a plain scratch buffer it drops unwiped, and that string is the URL with its password.
+/// This one checks the whole document in place and decodes only `url`, straight into a
+/// [`SecureVec`] sized from the raw text (an escape never lengthens it), so no plain copy is made.
+/// It accepts what the serde_json reading accepted: one UTF-8 JSON document, any number form,
+/// paired `\u` surrogates, at most 127 nested containers, whitespace around it and nothing else.
+struct Reader<'a> {
+    text: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn peek(&self) -> Option<u8> {
+        self.text.get(self.at).copied()
+    }
+
+    fn space(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            self.at += 1;
+        }
+    }
+
+    fn eat(&mut self, byte: u8) -> Result<(), Malformed> {
+        if self.peek() == Some(byte) {
+            self.at += 1;
+            Ok(())
+        } else {
+            Err(Malformed)
+        }
+    }
+
+    fn word(&mut self, word: &[u8]) -> Result<(), Malformed> {
+        if self
+            .text
+            .get(self.at..)
+            .is_some_and(|rest| rest.starts_with(word))
+        {
+            self.at += word.len();
+            Ok(())
+        } else {
+            Err(Malformed)
+        }
+    }
+
+    /// Four hex digits, as a number.
+    fn hex4(&mut self) -> Result<u32, Malformed> {
+        let digits = self.text.get(self.at..self.at + 4).ok_or(Malformed)?;
+        let mut unit = 0;
+        for digit in digits {
+            unit = unit << 4 | char::from(*digit).to_digit(16).ok_or(Malformed)?;
+        }
+        self.at += 4;
+        Ok(unit)
+    }
+
+    /// One string, the reader at its opening quote: its raw text between the quotes, every escape
+    /// checked (a `\u` surrogate must pair) but nothing decoded or copied.
+    fn string(&mut self) -> Result<&'a [u8], Malformed> {
+        self.eat(b'"')?;
+        let start = self.at;
+        loop {
+            match self.peek().ok_or(Malformed)? {
+                b'"' => {
+                    let raw = self.text.get(start..self.at).ok_or(Malformed)?;
+                    self.at += 1;
+                    return Ok(raw);
+                }
+                b'\\' => {
+                    self.at += 1;
+                    match self.peek().ok_or(Malformed)? {
+                        b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => self.at += 1,
+                        b'u' => {
+                            self.at += 1;
+                            let unit = self.hex4()?;
+                            if (0xD800..0xDC00).contains(&unit) {
+                                self.word(b"\\u")?;
+                                if !(0xDC00..0xE000).contains(&self.hex4()?) {
+                                    return Err(Malformed);
+                                }
+                            } else if (0xDC00..0xE000).contains(&unit) {
+                                return Err(Malformed);
+                            }
+                        }
+                        _ => return Err(Malformed),
+                    }
+                }
+                0x00..=0x1F => return Err(Malformed),
+                _ => self.at += 1,
+            }
+        }
+    }
+
+    /// Digits; how many.
+    fn digits(&mut self) -> usize {
+        let start = self.at;
+        while matches!(self.peek(), Some(b'0'..=b'9')) {
+            self.at += 1;
+        }
+        self.at - start
+    }
+
+    /// One number (JSON's grammar, any size): its raw text.
+    fn number(&mut self) -> Result<&'a [u8], Malformed> {
+        let start = self.at;
+        if self.peek() == Some(b'-') {
+            self.at += 1;
+        }
+        match self.peek() {
+            Some(b'0') => self.at += 1,
+            Some(b'1'..=b'9') => {
+                self.digits();
+            }
+            _ => return Err(Malformed),
+        }
+        if self.peek() == Some(b'.') {
+            self.at += 1;
+            if self.digits() == 0 {
+                return Err(Malformed);
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.at += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.at += 1;
+            }
+            if self.digits() == 0 {
+                return Err(Malformed);
+            }
+        }
+        self.text.get(start..self.at).ok_or(Malformed)
+    }
+
+    /// Check one value and step past it; `depth` is the containers still allowed.
+    fn skip(&mut self, depth: usize) -> Result<(), Malformed> {
+        match self.peek().ok_or(Malformed)? {
+            b'{' => self.container(depth, b'}', true),
+            b'[' => self.container(depth, b']', false),
+            b'"' => self.string().map(drop),
+            b't' => self.word(b"true"),
+            b'f' => self.word(b"false"),
+            b'n' => self.word(b"null"),
+            _ => self.number().map(drop),
+        }
+    }
+
+    /// The separator after a member or element: `true` at the container's end.
+    fn next_or_end(&mut self, close: u8) -> Result<bool, Malformed> {
+        self.space();
+        match self.peek() {
+            Some(b',') => {
+                self.at += 1;
+                self.space();
+                Ok(false)
+            }
+            Some(c) if c == close => {
+                self.at += 1;
+                Ok(true)
+            }
+            _ => Err(Malformed),
+        }
+    }
+
+    /// An array or object, the reader at its opening bracket.
+    fn container(&mut self, depth: usize, close: u8, object: bool) -> Result<(), Malformed> {
+        let depth = depth.checked_sub(1).filter(|d| *d > 0).ok_or(Malformed)?;
+        self.at += 1;
+        self.space();
+        if self.peek() == Some(close) {
+            self.at += 1;
+            return Ok(());
+        }
+        loop {
+            if object {
+                self.string()?;
+                self.space();
+                self.eat(b':')?;
+                self.space();
+            }
+            self.skip(depth)?;
+            if self.next_or_end(close)? {
+                return Ok(());
+            }
+        }
+    }
+
+    /// The bag object, the reader at its `{`: `url` decoded into a wiping buffer, `input_budget`
+    /// read, every other member checked and named.
+    fn members(&mut self) -> Result<Members, Malformed> {
+        let depth = DEPTH - 1;
+        let mut members = Members::default();
+        self.at += 1;
+        self.space();
+        if self.peek() == Some(b'}') {
+            self.at += 1;
+            return Ok(members);
+        }
+        loop {
+            let name = decoded_name(self.string()?);
+            self.space();
+            self.eat(b':')?;
+            self.space();
+            match name.as_str() {
+                URL_KEY if self.peek() == Some(b'"') => {
+                    let raw = self.string()?;
+                    let mut url = SecureVec::zeroed(raw.len());
+                    let n = unescape(raw, &mut url);
+                    url.truncate(n);
+                    members.url = Some(Some(url));
+                }
+                URL_KEY => {
+                    self.skip(depth)?;
+                    members.url = Some(None);
+                }
+                BUDGET_KEY if matches!(self.peek(), Some(b'-' | b'0'..=b'9')) => {
+                    let raw = self.number()?;
+                    let n = std::str::from_utf8(raw).ok().and_then(|n| n.parse().ok());
+                    members.budget = Some(n);
+                }
+                BUDGET_KEY => {
+                    self.skip(depth)?;
+                    members.budget = Some(None);
+                }
+                _ => {
+                    self.skip(depth)?;
+                    members.others.insert(name);
+                }
+            }
+            if self.next_or_end(b'}')? {
+                return Ok(members);
+            }
+        }
+    }
+}
+
+/// Decode a checked string's raw text into `out`, which is at least as long (no escape decodes
+/// longer than it is written); the bytes written.
+fn unescape(raw: &[u8], out: &mut [u8]) -> usize {
+    let hex = |at: usize| {
+        raw.get(at..at + 4).map_or(0, |digits| {
+            digits.iter().fold(0, |unit, digit| {
+                unit << 4 | char::from(*digit).to_digit(16).unwrap_or(0)
+            })
+        })
+    };
+    let mut n = 0;
+    let mut at = 0;
+    while let Some(&byte) = raw.get(at) {
+        if byte != b'\\' {
+            if let Some(slot) = out.get_mut(n) {
+                *slot = byte;
+                n += 1;
+            }
+            at += 1;
+            continue;
+        }
+        let (c, step) = match raw.get(at + 1) {
+            Some(b'b') => ('\u{8}', 2),
+            Some(b'f') => ('\u{c}', 2),
+            Some(b'n') => ('\n', 2),
+            Some(b'r') => ('\r', 2),
+            Some(b't') => ('\t', 2),
+            Some(b'u') => {
+                let unit = hex(at + 2);
+                if (0xD800..0xDC00).contains(&unit) {
+                    // A checked pair: `\uD8xx\uDCxx`, the low unit's digits six bytes on.
+                    let code = 0x10000 + ((unit - 0xD800) << 10) + (hex(at + 8) & 0x3FF);
+                    (
+                        char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER),
+                        12,
+                    )
+                } else {
+                    (
+                        char::from_u32(unit).unwrap_or(char::REPLACEMENT_CHARACTER),
+                        6,
+                    )
+                }
+            }
+            Some(other) => (char::from(*other), 2),
+            None => break,
+        };
+        at += step;
+        if let Some(room) = out.get_mut(n..).filter(|room| room.len() >= c.len_utf8()) {
+            n += c.encode_utf8(room).len();
+        }
+    }
+    n
+}
+
+/// A member name, decoded (names are not secret).
+fn decoded_name(raw: &[u8]) -> String {
+    let mut out = vec![0; raw.len()];
+    let n = unescape(raw, &mut out);
+    out.truncate(n);
+    String::from_utf8(out).unwrap_or_default()
+}
+
+/// Read the bag: one JSON document, an object or the kind it is instead.
+fn read_bag(bytes: &[u8]) -> Result<Top, Malformed> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| Malformed)?
+        .as_bytes();
+    let mut reader = Reader { text, at: 0 };
+    reader.space();
+    let top = match reader.peek().ok_or(Malformed)? {
+        b'{' => Top::Object(reader.members()?),
+        b'[' => {
+            reader.skip(DEPTH)?;
+            Top::Other("an array")
+        }
+        b'"' => {
+            reader.string()?;
+            Top::Other("a string")
+        }
+        b't' | b'f' => {
+            reader.skip(DEPTH)?;
+            Top::Other("a boolean")
+        }
+        b'n' => {
+            reader.skip(DEPTH)?;
+            Top::Other("null")
+        }
+        _ => {
+            reader.number()?;
+            Top::Other("a number")
+        }
+    };
+    reader.space();
+    if reader.at == text.len() {
+        Ok(top)
+    } else {
+        Err(Malformed)
     }
 }
 
@@ -54,37 +404,41 @@ fn kind_of(value: &Value) -> &'static str {
 /// REFUSED R_CONFIG: malformed JSON, a bag that is not an object, a `url` that is missing, not a string or empty,
 /// or an `input_budget` that is not a positive integer. No text quotes the URL.
 pub(crate) fn settle(bytes: &[u8]) -> Result<Settled, Fail> {
-    let value: Value = serde_json::from_slice(bytes)
-        .map_err(|_| config("invalid mysql store config: the settings are not valid JSON"))?;
-    let Value::Object(mut bag) = value else {
-        return Err(config(format!(
-            "invalid mysql store config: expected a JSON object, got {}",
-            kind_of(&value)
-        )));
-    };
-    let url = match bag.remove(URL_KEY) {
-        Some(Value::String(text)) if !text.trim().is_empty() => SecureVec::from(text.into_bytes()),
-        Some(Value::String(text)) => {
-            drop(SecureVec::from(text.into_bytes()));
-            return Err(config("settings.url must not be empty"));
+    let bag = match read_bag(bytes) {
+        Ok(Top::Object(members)) => members,
+        Ok(Top::Other(kind)) => {
+            return Err(config(format!(
+                "invalid mysql store config: expected a JSON object, got {kind}"
+            )))
         }
-        Some(_) => return Err(config("settings.url must be a string")),
+        Err(Malformed) => {
+            return Err(config(
+                "invalid mysql store config: the settings are not valid JSON",
+            ))
+        }
+    };
+    let Members {
+        url,
+        budget: supplied,
+        others: dropped,
+    } = bag;
+    let url = match url {
+        Some(Some(text)) if !std::str::from_utf8(&text).is_ok_and(|t| t.trim().is_empty()) => text,
+        Some(Some(_)) => return Err(config("settings.url must not be empty")),
+        Some(None) => return Err(config("settings.url must be a string")),
         None => {
             return Err(config(
                 "settings.url is required: the mysql:// URL of the server",
             ))
         }
     };
-    let supplied = match bag.remove(BUDGET_KEY) {
+    let supplied = match supplied {
         None => None,
         Some(v) => Some(
-            v.as_u64()
-                .filter(|n| *n > 0)
+            v.filter(|n| *n > 0)
                 .ok_or_else(|| config("settings.input_budget must be a positive integer"))?,
         ),
     };
-    let mut dropped: Vec<String> = bag.keys().cloned().collect();
-    dropped.sort();
     let mut report: Vec<String> = dropped
         .iter()
         .map(|key| {
@@ -158,8 +512,90 @@ fn canonical_bag(url: &str, budget: u64) -> Result<SecureVec, Fail> {
 mod tests {
     use super::*;
     use busbar_plugin_abi::fail::refused;
+    use serde_json::Value;
 
     const URL: &str = "mysql://u:p@127.0.0.1/db";
+
+    /// busbar#463: the bag's own reader refuses as malformed exactly the documents the serde_json
+    /// reading refused (serde_json is a dev-dependency only to prove this).
+    #[test]
+    fn the_bag_reader_refuses_exactly_what_serde_json_refused() {
+        let nested = |n: usize| {
+            format!(
+                r#"{{"url":"{URL}","x":{}{}}}"#,
+                "[".repeat(n),
+                "]".repeat(n)
+            )
+            .into_bytes()
+        };
+        let mut docs: Vec<Vec<u8>> = [
+            r#"{"url":"mysql://u:p@h/db"}"#,
+            " \t\r\n{\"url\":\"x\"} \n",
+            r#"{"url":"x",}"#,
+            r#"{"url":"x"} x"#,
+            r#"{"url":"x"}{}"#,
+            r#"{"url":"a\qb"}"#,
+            r#"{"url":"\ud800"}"#,
+            r#"{"url":"\udc00"}"#,
+            r#"{"url":"\ud800\u0041"}"#,
+            r#"{"url":"\ud83d\ude00"}"#,
+            r#"{"url":"\u00G0"}"#,
+            "{\"url\":\"a\tb\"}",
+            r#"{"url":"x","n":01}"#,
+            r#"{"url":"x","n":-}"#,
+            r#"{"url":"x","n":1.}"#,
+            r#"{"url":"x","n":1e}"#,
+            r#"{"url":"x","n":.5}"#,
+            r#"{"url":"x","n":-0.5E+10}"#,
+            r#"{"url":"x","t":tru}"#,
+            r#"{"url":"x","a":[1,2,]}"#,
+            r#"{"url":"x" "b":1}"#,
+            r#"{"url":"x","o":{"k":}}"#,
+            r#"{"url":"x","o":{"k":1,"k":[true,false,null,"s",{}]}}"#,
+            r#"{"\u0075rl":"x"}"#,
+            r#"{url:"x"}"#,
+            "",
+            "   ",
+            "nope",
+            "[1]",
+            "\"s\"",
+            "7",
+            "null",
+            "true",
+            "{}",
+        ]
+        .iter()
+        .map(|doc| doc.as_bytes().to_vec())
+        .collect();
+        docs.push(b"{\"url\":\"\xff\"}".to_vec());
+        docs.push(b"\xef\xbb\xbf{\"url\":\"x\"}".to_vec());
+        docs.push(nested(126));
+        docs.push(nested(127));
+        for doc in docs {
+            let theirs = serde_json::from_slice::<Value>(&doc).is_ok();
+            let ours = settle(&doc).map_or_else(|e| !e.text().contains("not valid JSON"), |_| true);
+            assert_eq!(ours, theirs, "{}", String::from_utf8_lossy(&doc));
+        }
+    }
+
+    /// busbar#463: the reader decodes every escape of the URL and of a member name.
+    #[test]
+    fn the_bag_reader_decodes_the_url_and_member_names() {
+        let s = settle(
+            br#" { "\u0075rl" : "mysql:\/\/u:p\u00e9\ud83d\ude00\"\\\b\f\n\r\t@h\/db" , "p\u006f\u006fl" : [1, -0.5e+3, {"a": null}] } "#,
+        )
+        .unwrap();
+        assert_eq!(
+            s.url.as_slice(),
+            "mysql://u:p\u{e9}\u{1F600}\"\\\u{8}\u{c}\n\r\t@h/db".as_bytes()
+        );
+        assert_eq!(
+            s.report[0],
+            "removed settings.pool: busbar 1.5.5's mysql store never read it"
+        );
+        let s = settle(br#"{"url":"a","url":"b","input_budget":"x","input_budget":5}"#).unwrap();
+        assert_eq!((s.url.as_slice(), s.budget), (&b"b"[..], 5));
+    }
 
     fn bag(json: &str) -> Vec<u8> {
         json.as_bytes().to_vec()
