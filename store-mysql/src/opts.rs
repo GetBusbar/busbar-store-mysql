@@ -5,8 +5,14 @@
 //! into what a connection needs. Core hands the plugin the resolved URL text (the `url` position is a reference
 //! position, `Describe::ref_path`); the password is kept only in a [`SecureVec`] buffer, and no refusal text here
 //! quotes any part of the URL (a parameter name can be the tail of an unencoded password).
+//!
+//! The URL is split here, in place, over one wiping copy of its text (busbar#463): a general URL parser
+//! (`url::Url`) keeps the whole URL, password included, in a serialization `String` and its query pairs in
+//! plain `String`s, all dropped unwiped. The split reads every part as `url::Url` read a non-special URL
+//! (WHATWG), which the tests check against it.
 
 use std::fmt;
+use std::fmt::Write as _;
 
 use busbar_plugin_abi::secure::SecureVec;
 
@@ -120,104 +126,362 @@ fn hex32(value: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
-fn is_ssl_mode(k: &str) -> bool {
-    ["ssl-mode", "ssl_mode", "sslmode"]
+fn is_ssl_mode(k: &[u8]) -> bool {
+    [&b"ssl-mode"[..], b"ssl_mode", b"sslmode"]
         .into_iter()
         .any(|name| k.eq_ignore_ascii_case(name))
 }
 
-fn is_tls_parameter(k: &str) -> bool {
-    let starts = |prefix: &str| {
-        k.as_bytes()
-            .get(..prefix.len())
-            .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+fn is_tls_parameter(k: &[u8]) -> bool {
+    let starts = |prefix: &[u8]| {
+        k.get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
     };
-    starts("ssl")
-        || starts("tls")
-        || ["require_ssl", "verify_ca", "verify_identity"]
+    starts(b"ssl")
+        || starts(b"tls")
+        || [&b"require_ssl"[..], b"verify_ca", b"verify_identity"]
             .into_iter()
             .any(|name| k.eq_ignore_ascii_case(name))
+}
+
+/// The URL text as `url::Url` read it, in a wiping buffer: trimmed of surrounding whitespace and C0
+/// controls, every ASCII tab and newline inside removed.
+fn held(text: &str) -> SecureVec {
+    let text = text.trim().trim_matches(|c: char| c <= ' ');
+    let mut out = SecureVec::zeroed(text.len());
+    let mut n = 0;
+    let kept = text.bytes().filter(|b| !matches!(b, b'\t' | b'\n' | b'\r'));
+    for (slot, b) in out.iter_mut().zip(kept) {
+        *slot = b;
+        n += 1;
+    }
+    out.truncate(n);
+    out
+}
+
+/// The URL's parts, borrowed from the held text (still percent-encoded).
+struct Parts<'a> {
+    user: &'a str,
+    password: &'a str,
+    /// The host as `url::Url` wrote it (an IPv6 literal compressed, without its brackets; other bytes
+    /// than printable ASCII percent-encoded); `None` when the URL names none.
+    host: Option<String>,
+    port: Option<u16>,
+    /// The path's first segment, its dot segments resolved.
+    db: Option<&'a str>,
+    query: &'a str,
+}
+
+/// Split a URL as WHATWG reads a non-special one: `scheme:[//[user[:password]@]host[:port]]path[?query][#fragment]`.
+fn split(text: &str) -> Result<Parts<'_>, OptsError> {
+    let withheld = || OptsError(WITHHELD);
+    let (scheme, rest) = text.split_once(':').ok_or_else(withheld)?;
+    let mut letters = scheme.bytes();
+    let is_scheme = letters.next().is_some_and(|b| b.is_ascii_alphabetic())
+        && letters.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));
+    if !is_scheme {
+        return Err(withheld());
+    }
+    if !scheme.eq_ignore_ascii_case("mysql") {
+        return Err(OptsError(NOT_MYSQL));
+    }
+    // The fragment is never read; `#` ends every other part.
+    let rest = rest.split_once('#').map_or(rest, |(kept, _)| kept);
+    let (rest, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let (authority, path) = match rest.strip_prefix("//") {
+        Some(after) => after.find('/').map_or((after, ""), |at| after.split_at(at)),
+        None if rest.starts_with('/') => ("", rest),
+        // `mysql:` with no `/` after it cannot be a base.
+        None => return Err(withheld()),
+    };
+    // The LAST `@` ends the userinfo (an earlier one is password text); its first `:` ends the user.
+    let (userinfo, hostport) = match authority.rfind('@') {
+        Some(at) => (authority.get(..at), authority.get(at + 1..).unwrap_or("")),
+        None => (None, authority),
+    };
+    let (user, password) =
+        userinfo.map_or(("", ""), |info| info.split_once(':').unwrap_or((info, "")));
+    // The port follows the first `:` outside an IPv6 literal's brackets.
+    let mut bracketed = false;
+    let end = hostport
+        .bytes()
+        .position(|b| {
+            match b {
+                b'[' => bracketed = true,
+                b']' => bracketed = false,
+                b':' if !bracketed => return true,
+                _ => {}
+            }
+            false
+        })
+        .unwrap_or(hostport.len());
+    let host = hostport.get(..end).unwrap_or("");
+    let port = hostport.get(end + 1..);
+    if host.is_empty() && (port.is_some() || userinfo.is_some()) {
+        return Err(withheld());
+    }
+    let port = match port {
+        None | Some("") => None,
+        Some(p) if p.bytes().all(|b| b.is_ascii_digit()) => {
+            Some(p.parse::<u16>().map_err(|_| withheld())?)
+        }
+        Some(_) => return Err(withheld()),
+    };
+    let host = if host.is_empty() {
+        None
+    } else {
+        Some(opaque_host(host)?)
+    };
+    Ok(Parts {
+        user,
+        password,
+        host,
+        port,
+        db: first_segment(path),
+        query,
+    })
+}
+
+/// A non-special URL's host: an IPv6 literal, or any text without a forbidden host character,
+/// controls and non-ASCII percent-encoded.
+fn opaque_host(raw: &str) -> Result<String, OptsError> {
+    if let Some(inner) = raw.strip_prefix('[') {
+        let inner = inner.strip_suffix(']').ok_or(OptsError(WITHHELD))?;
+        let address: std::net::Ipv6Addr = inner.parse().map_err(|_| OptsError(WITHHELD))?;
+        return Ok(ipv6_text(address));
+    }
+    let forbidden = [
+        '\0', '\t', '\n', '\r', ' ', '#', '/', ':', '<', '>', '?', '@', '[', '\\', ']', '^', '|',
+    ];
+    if raw.contains(forbidden) {
+        return Err(OptsError(WITHHELD));
+    }
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if !(0x20..0x7F).contains(&b) {
+            let _ = write!(out, "%{b:02X}");
+        } else {
+            out.push(char::from(b));
+        }
+    }
+    Ok(out)
+}
+
+/// An IPv6 address as `url::Url` writes one: lowercase hex pieces, the longest run of two or more
+/// zero pieces (the first of equal runs) written `::`.
+fn ipv6_text(address: std::net::Ipv6Addr) -> String {
+    let pieces = address.segments();
+    let (mut start, mut end) = (8, 8);
+    let mut at = 0;
+    while at < 8 {
+        if pieces[at] == 0 {
+            let first = at;
+            while at < 8 && pieces[at] == 0 {
+                at += 1;
+            }
+            if at - first >= 2 && at - first > end - start {
+                (start, end) = (first, at);
+            }
+        } else {
+            at += 1;
+        }
+    }
+    let mut out = String::new();
+    let mut at = 0;
+    while at < 8 {
+        if at == start {
+            out.push_str(if at == 0 { "::" } else { ":" });
+            at = end;
+            if at == 8 {
+                break;
+            }
+        }
+        let _ = write!(out, "{:x}", pieces[at]);
+        if at < 7 {
+            out.push(':');
+        }
+        at += 1;
+    }
+    out
+}
+
+fn is_dot(segment: &str) -> bool {
+    segment == "." || segment.eq_ignore_ascii_case("%2e")
+}
+
+fn is_dot_dot(segment: &str) -> bool {
+    ["..", ".%2e", "%2e.", "%2e%2e"]
+        .into_iter()
+        .any(|dots| segment.eq_ignore_ascii_case(dots))
+}
+
+/// The first segment of a path that starts with `/`, after `.` and `..` segments are resolved.
+fn first_segment(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix('/')?;
+    let segments: Vec<&str> = rest.split('/').collect();
+    let final_index = segments.len().saturating_sub(1);
+    let mut kept: Vec<&str> = Vec::new();
+    for (index, segment) in segments.into_iter().enumerate() {
+        let last = index == final_index;
+        if is_dot_dot(segment) {
+            kept.pop();
+            if last {
+                kept.push("");
+            }
+        } else if is_dot(segment) {
+            if last {
+                kept.push("");
+            }
+        } else {
+            kept.push(segment);
+        }
+    }
+    kept.first().copied()
+}
+
+fn hex_digit(b: u8) -> Option<u8> {
+    char::from(b)
+        .to_digit(16)
+        .and_then(|d| u8::try_from(d).ok())
+}
+
+/// One query name or value, form-decoded (`+` is a space, `%XX` a byte, a `%` without two hex
+/// digits stays) into a wiping buffer: a password written unencoded can reach the query.
+fn form_decoded(raw: &str) -> SecureVec {
+    let bytes = raw.as_bytes();
+    let mut out = SecureVec::zeroed(bytes.len());
+    let mut n = 0;
+    let mut at = 0;
+    while let Some(&b) = bytes.get(at) {
+        let (byte, step) = match b {
+            b'+' => (b' ', 1),
+            b'%' => match (
+                bytes.get(at + 1).copied().and_then(hex_digit),
+                bytes.get(at + 2).copied().and_then(hex_digit),
+            ) {
+                (Some(hi), Some(lo)) => (hi << 4 | lo, 3),
+                _ => (b'%', 1),
+            },
+            _ => (b, 1),
+        };
+        if let Some(slot) = out.get_mut(n) {
+            *slot = byte;
+            n += 1;
+        }
+        at += step;
+    }
+    out.truncate(n);
+    out
+}
+
+/// The query's `name=value` pairs in order (empty pieces skipped), each decoded into a wiping buffer.
+fn query_pairs(query: &str) -> Vec<(SecureVec, SecureVec)> {
+    query
+        .split('&')
+        .filter(|piece| !piece.is_empty())
+        .map(|piece| {
+            let (name, value) = piece.split_once('=').unwrap_or((piece, ""));
+            (form_decoded(name), form_decoded(value))
+        })
+        .collect()
+}
+
+/// A query value kept as text (a user, host, socket path or database name).
+fn lossy(value: &[u8]) -> String {
+    String::from_utf8_lossy(value).into_owned()
+}
+
+/// A query value read as `T`; `None` when it is not UTF-8 or does not read.
+fn read<T: std::str::FromStr>(value: &[u8]) -> Option<T> {
+    std::str::from_utf8(value).ok()?.parse().ok()
 }
 
 impl Opts {
     /// Read the URL. Every refusal is a fixed text; none quotes the URL.
     pub(crate) fn parse(text: &str) -> Result<Opts, OptsError> {
-        let url = url::Url::parse(text.trim()).map_err(|_| OptsError(WITHHELD))?;
-        if url.scheme() != "mysql" {
-            return Err(OptsError(NOT_MYSQL));
-        }
-        if url.cannot_be_a_base() {
-            return Err(OptsError(WITHHELD));
-        }
-        let mut user = Some(url.username()).filter(|u| !u.is_empty()).map(decoded);
-        let password = url.password().map_or_else(SecureVec::new, decoded_password);
-        let has_password = url.password().is_some();
-        let mut host = url
-            .host_str()
-            .map(|h| h.trim_matches(['[', ']']).to_owned());
-        let mut port = url.port().unwrap_or(3306);
-        let mut db_name = url
-            .path_segments()
-            .and_then(|mut s| s.next().filter(|d| !d.is_empty()).map(decoded));
+        let held = held(text);
+        let text = std::str::from_utf8(&held).map_err(|_| OptsError(WITHHELD))?;
+        let parts = split(text)?;
+        let mut user = Some(parts.user).filter(|u| !u.is_empty()).map(decoded);
+        let has_password = !parts.password.is_empty();
+        let password = if has_password {
+            decoded_password(parts.password)
+        } else {
+            SecureVec::new()
+        };
+        let mut host = parts.host;
+        let mut port = parts.port.unwrap_or(3306);
+        let mut db_name = parts.db.filter(|d| !d.is_empty()).map(decoded);
         let mut socket: Option<String> = None;
         let mut enable_cleartext_plugin = false;
         let mut rsa_pin = None;
         let mut max_allowed_packet = None;
         // `ssl-mode`: `Some(true)` verifying, `Some(false)` DISABLED, `None` not written.
         let mut ssl_mode: Option<bool> = None;
-        let pairs: Vec<(String, String)> = url.query_pairs().into_owned().collect();
+        let pairs = query_pairs(parts.query);
         for (index, (key, value)) in pairs.iter().enumerate() {
             // A repeated parameter takes its last value, as the driver's map of them kept it.
-            if pairs[index + 1..].iter().any(|(later, _)| later == key) {
+            if pairs.get(index + 1..).is_some_and(|later| {
+                later
+                    .iter()
+                    .any(|(name, _)| name.as_slice() == key.as_slice())
+            }) {
                 continue;
             }
             let bad = |text: &'static str| OptsError(if has_password { WITHHELD } else { text });
-            match key.as_str() {
-                "pass" => return Err(OptsError(WITHHELD)),
-                "user" => user = Some(value.clone()),
-                "host" => host = Some(value.trim_matches(['[', ']']).to_owned()),
-                "port" => port = value.parse().map_err(|_| bad(BAD_VALUE))?,
-                "socket" => socket = Some(value.clone()),
-                "db_name" => db_name = Some(value.clone()),
-                "enable_cleartext_plugin" => {
-                    enable_cleartext_plugin = value.parse().map_err(|_| bad(BAD_VALUE))?;
+            match key.as_slice() {
+                b"pass" => return Err(OptsError(WITHHELD)),
+                b"user" => user = Some(lossy(value)),
+                b"host" => host = Some(lossy(value).trim_matches(['[', ']']).to_owned()),
+                b"port" => port = read(value).ok_or_else(|| bad(BAD_VALUE))?,
+                b"socket" => socket = Some(lossy(value)),
+                b"db_name" => db_name = Some(lossy(value)),
+                b"enable_cleartext_plugin" => {
+                    enable_cleartext_plugin = read(value).ok_or_else(|| bad(BAD_VALUE))?;
                 }
-                "secure_auth" => {
-                    if value.parse::<bool>().map_err(|_| bad(BAD_VALUE))? {
+                b"secure_auth" => {
+                    if read::<bool>(value).ok_or_else(|| bad(BAD_VALUE))? {
                         // The default; nothing to apply.
                     } else {
                         return Err(bad(OLD_PASSWORD));
                     }
                 }
-                "server_public_key_sha256" => {
-                    rsa_pin = Some(hex32(value).ok_or_else(|| bad(BAD_VALUE))?);
+                b"server_public_key_sha256" => {
+                    let pin = std::str::from_utf8(value).ok().and_then(hex32);
+                    rsa_pin = Some(pin.ok_or_else(|| bad(BAD_VALUE))?);
                 }
-                "max_allowed_packet" => {
-                    let n: usize = value.parse().map_err(|_| bad(BAD_VALUE))?;
+                b"max_allowed_packet" => {
+                    let n: usize = read(value).ok_or_else(|| bad(BAD_VALUE))?;
                     if !(MAX_PACKET_FLOOR..=MAX_PACKET_CEILING).contains(&n) {
                         return Err(OptsError(PACKET_RANGE));
                     }
                     max_allowed_packet = Some(n);
                 }
-                "compress" => return Err(bad(COMPRESSION)),
-                "pool_min"
-                | "pool_max"
-                | "prefer_socket"
-                | "reset_connection"
-                | "check_health"
-                | "tcp_keepalive_time_ms"
-                | "tcp_keepalive_probe_interval_secs"
-                | "tcp_keepalive_probe_count"
-                | "tcp_user_timeout_ms"
-                | "tcp_connect_timeout_ms"
-                | "stmt_cache_size" => return Err(bad(HOST_OWNED)),
+                b"compress" => return Err(bad(COMPRESSION)),
+                b"pool_min"
+                | b"pool_max"
+                | b"prefer_socket"
+                | b"reset_connection"
+                | b"check_health"
+                | b"tcp_keepalive_time_ms"
+                | b"tcp_keepalive_probe_interval_secs"
+                | b"tcp_keepalive_probe_count"
+                | b"tcp_user_timeout_ms"
+                | b"tcp_connect_timeout_ms"
+                | b"stmt_cache_size" => return Err(bad(HOST_OWNED)),
                 k if is_ssl_mode(k) => {
-                    ssl_mode = Some(match value.to_ascii_uppercase().as_str() {
-                        "REQUIRED" | "VERIFY_CA" | "VERIFY_IDENTITY" => true,
-                        "DISABLED" => false,
-                        "PREFERRED" => return Err(OptsError(PREFERRED_REFUSED)),
-                        _ => return Err(bad(BAD_VALUE)),
-                    });
+                    let is = |mode: &str| value.eq_ignore_ascii_case(mode.as_bytes());
+                    ssl_mode = Some(
+                        if is("REQUIRED") || is("VERIFY_CA") || is("VERIFY_IDENTITY") {
+                            true
+                        } else if is("DISABLED") {
+                            false
+                        } else if is("PREFERRED") {
+                            return Err(OptsError(PREFERRED_REFUSED));
+                        } else {
+                            return Err(bad(BAD_VALUE));
+                        },
+                    );
                 }
                 k if is_tls_parameter(k) => return Err(bad(TLS_PARAMETER)),
                 _ => return Err(bad(UNKNOWN_PARAMETER)),
@@ -361,6 +625,140 @@ mod tests {
             let e = Opts::parse(url).unwrap_err().to_string();
             assert!(!e.contains("hunter2") && !e.contains("bogus"), "{url}: {e}");
         }
+    }
+
+    /// DES-store-zeroizing-residual T4(a), F-1 (busbar#463): the URL password leaves no copy in
+    /// memory once the settled bag and the options read from it drop. It covers the bag's JSON
+    /// reading (a plain bag, and an escaped 1.5.5 one, whose canonical bag is written too) and the
+    /// URL's parsing. The bag is built in a wiping buffer around the canary text, so the test holds
+    /// no copy of its own.
+    #[test]
+    fn the_url_password_leaves_no_copy_after_settle_and_parse() {
+        use busbar_plugin_test::canary_scan::WipeProof;
+        let bags: [(&[u8], &[u8]); 2] = [
+            (
+                br#"{"url":"mysql://u:"#,
+                br#"@db.internal:3307/app?ssl-mode=REQUIRED","input_budget":4096}"#,
+            ),
+            (
+                br#"{"pool_size":8,"url":"mysql:\/\/u:"#,
+                br#"@db.internal:3307\/app","license_key":"x"}"#,
+            ),
+        ];
+        for (head, tail) in bags {
+            let proof = WipeProof::text();
+            {
+                let password = proof.text_payload();
+                let mut bag = SecureVec::new();
+                bag.extend_from_slice(head);
+                bag.extend_from_slice(password.as_bytes());
+                bag.extend_from_slice(tail);
+                let length = password.len();
+                drop(password);
+                let settled = crate::settings::settle(&bag).expect("the bag settles");
+                let text = std::str::from_utf8(&settled.url).expect("the URL is UTF-8");
+                let o = Opts::parse(text).expect("the URL parses");
+                assert_eq!(o.password.len(), length);
+                assert_eq!(o.dial, "db.internal:3307");
+            }
+            proof.assert_absent("mysql settings URL password");
+        }
+    }
+
+    /// busbar#463: the hand split reads every part as `url::Url` read it (the parser it replaces, a
+    /// dev-dependency only to prove this), and refuses what it refused.
+    #[test]
+    fn the_split_reads_each_part_as_url_did() {
+        for text in [
+            "mysql://user:p%40ss@db.internal:3307/app",
+            "mysql://u:p@[::1]:3306/db",
+            "mysql://u:p@[0:0:0:0:0:0:0:1]/db",
+            "mysql://u:p@[2001:db8:0:0:1:0:0:1]/db",
+            "mysql://u:p@h/db?ssl-mode=DISABLED&socket=/run/x.sock",
+            "MySQL://U:P@H.Example/DB",
+            "mysql://u:p:q@h/./db/../app",
+            "mysql://u:p@ss@h:0/db",
+            "mysql://h",
+            "mysql://h/",
+            "mysql:///db?socket=/s",
+            "mysql:/db?socket=/s",
+            "mysql://u@h:00080/%64b?a=1+2&b=%2B&&c&d=&e=%zz",
+            "mysql://u:pa ss@h/d b",
+            "mysql://u:p\u{e9}@h\u{e9}st/db",
+            "mysql://u:p@h/db#frag?x=1",
+            "mysql://u:p@h/db?x=1#frag",
+            "mysql://u:p@h/%2e%2E/db",
+            "  mysql://u:p@h/db\n",
+            "mysql://u:p\t@h/db",
+        ] {
+            let url = url::Url::parse(text.trim()).expect(text);
+            let held = held(text);
+            let parts = split(std::str::from_utf8(&held).expect(text)).expect(text);
+            assert_eq!(decoded(parts.user), decoded(url.username()), "{text}");
+            assert_eq!(
+                decoded_password(parts.password).as_slice(),
+                url.password()
+                    .map_or_else(SecureVec::new, decoded_password)
+                    .as_slice(),
+                "{text}"
+            );
+            assert_eq!(
+                parts.host.as_deref(),
+                url.host_str().map(|h| h.trim_matches(['[', ']'])),
+                "{text}"
+            );
+            assert_eq!(parts.port, url.port(), "{text}");
+            assert_eq!(
+                parts.db.map(decoded),
+                url.path_segments().and_then(|mut s| s.next()).map(decoded),
+                "{text}"
+            );
+            let ours: Vec<(Vec<u8>, Vec<u8>)> = query_pairs(parts.query)
+                .iter()
+                .map(|(k, v)| (k.as_slice().to_vec(), v.as_slice().to_vec()))
+                .collect();
+            let theirs: Vec<(Vec<u8>, Vec<u8>)> = url
+                .query_pairs()
+                .map(|(k, v)| (k.as_bytes().to_vec(), v.as_bytes().to_vec()))
+                .collect();
+            assert_eq!(ours, theirs, "{text}");
+        }
+        for refused in [
+            "mysql:db",
+            "mysql:",
+            "nope",
+            "1mysql://h/db",
+            "mysql://h:99999/db",
+            "mysql://h:8x/db",
+            "mysql://:3306/db",
+            "mysql://u:p@/db",
+            "mysql://h^/db",
+            "mysql://[::1/db",
+            "mysql://[zz]/db",
+        ] {
+            assert!(
+                !url::Url::parse(refused).is_ok_and(|u| !u.cannot_be_a_base()),
+                "{refused}"
+            );
+            assert!(Opts::parse(refused).is_err(), "{refused}");
+        }
+    }
+
+    /// busbar#463: a password written unencoded that reaches the query is decoded into a wiping
+    /// buffer and still refused without being quoted.
+    #[test]
+    fn a_query_reading_never_quotes_or_keeps_a_password_tail() {
+        let e = Opts::parse("mysql://u:hun?ter2@h/db")
+            .unwrap_err()
+            .to_string();
+        assert!(!e.contains("ter2"), "{e}");
+        let pairs = query_pairs("a=1+2&b=%2B&&c&d=&e=%zz");
+        let first: &(SecureVec, SecureVec) = &pairs[0];
+        assert_eq!(
+            (first.0.as_slice(), first.1.as_slice()),
+            (&b"a"[..], &b"1 2"[..])
+        );
+        assert_eq!(pairs.len(), 5);
     }
 
     #[test]

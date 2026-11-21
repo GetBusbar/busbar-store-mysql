@@ -28,17 +28,20 @@ mysql_common = { workspace = true }
 # The compressed-packet codec (mysql_common) needs a flate2 backend; fleet policy ships flate2's zlib-rs backend
 # here (fleet/deps.toml zlib-rs row), not the workspace row's miniz_oxide `rust_backend`, so this is a direct spec.
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
-# The `mysql://` URL reading: pure parsing, no socket.
-url = { workspace = true }
+# The `mysql://` URL is split by hand over a wiping buffer (src/opts.rs) and the settings bag is read by the
+# store's own JSON reader (src/settings.rs): a general parser keeps the password in plain buffers it drops
+# unwiped (busbar#463). percent-encoding decodes the userinfo in place.
 percent-encoding = { workspace = true }
 base64 = { workspace = true }
-serde_json = { workspace = true }
 # The canonical settings bag is written with sonic-rs into one presized buffer that a SecureVec adopts
 # (DES-store-zeroizing-residual S2); credentials and stored values are held in the SDK's SecureVec.
 sonic-rs = { workspace = true }
 
 [dev-dependencies]
 jsonschema = { workspace = true }
+# The parsers the store replaced, kept to prove the hand split and the bag reader read as they did.
+url = { workspace = true }
+serde_json = { workspace = true }
 # The live tests drive the client over a plain TCP stream with no host: SHA-256 for their crypto stand-in.
 sha2 = { workspace = true }
 # The safe test host (rule 1b: the only busbar dev-dependency).
