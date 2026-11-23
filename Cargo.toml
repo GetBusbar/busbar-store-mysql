@@ -165,9 +165,6 @@ rusqlite = { version = "0.42", features = ["bundled"] }
 sonic-number = "=0.1.3"
 ulid = "1"
 
-# mysql_common 0.35.5 plus the codec buffer-wiping patch, caller-owned codec buffers (CodecSource/
-# CodecSink, so packets live in SecureVec) and the hash_323 exports (DEPENDENCY-LADDER
-# F8), upstream PRs pending.
 # The one crypto backend busbar-crypto names by URL, taken from the same core commit as the pin.
 [patch.'https://github.com/GetBusbar/busbar']
 busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "fe6e5ecd8343b2c7f510146dc9573f8212d659f7", version = "=1.6.0" }
@@ -193,4 +190,3 @@ sonic-rs = { git = "https://github.com/MattJackson/sonic-rs", rev = "1241c129cef
 # (awslabs/tough). busbar's workspace row turns its default (serde_json) off and takes the sonic-rs formatter.
 olpc-cjson = { git = "https://github.com/MattJackson/olpc-cjson", rev = "0a96a65b1122a2bbb93fd36cae3b36dd2b045c7e" }
 # END RENDERED by `busbar-release plugin heal`
-mysql_common = { git = "https://github.com/MattJackson/rust_mysql_common", rev = "f8e1d4f6dbb61ed46e0cae1f1c451f9ffadded39" }
