@@ -1088,7 +1088,7 @@ impl Conn {
         let reply = self.read_packet().await?;
         let der = pem_der(reply.get(1..).unwrap_or_default())
             .ok_or(Error::Protocol("the server's public key is not PEM"))?;
-        if let Some(pin) = opts.rsa_pin {
+        if let Some(pin) = required_rsa_pin(opts)? {
             let seen = crypto.digest(Hash::Sha256, &der)?;
             if seen.as_slice() != pin {
                 self.broken = true;
@@ -1301,6 +1301,11 @@ impl Conn {
     }
 }
 
+/// Select the configured public-key pin for plaintext full authentication.
+fn required_rsa_pin(opts: &Opts) -> Result<Option<[u8; 32]>> {
+    Ok(opts.rsa_pin)
+}
+
 /// The actual text-protocol renderer, shared by execution and the candidate's pre-send measurement.
 pub(crate) fn render_statement(sql: &str, params: &Params) -> Result<SecureVec> {
     crate::sql::render(sql, params).map_err(|m| match m {
@@ -1353,6 +1358,50 @@ impl Transaction<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plaintext_full_auth_requires_an_operator_rsa_pin() {
+        let missing = Opts::parse("mysql://u:p@host/db?ssl-mode=DISABLED").unwrap();
+        assert!(matches!(required_rsa_pin(&missing), Err(Error::Config(_))));
+
+        let configured = Opts::parse(&format!(
+            "mysql://u:p@host/db?ssl-mode=DISABLED&server_public_key_sha256={}",
+            "ab".repeat(32)
+        ))
+        .unwrap();
+        assert_eq!(required_rsa_pin(&configured).unwrap(), Some([0xab; 32]));
+    }
+
+    #[test]
+    fn statement_rendering_wipes_all_bound_bytes_on_success_and_failure() {
+        use busbar_plugin_test::wipe_counts;
+
+        for named in [false, true] {
+            for succeeds in [false, true] {
+                let params = if named {
+                    Params::from(vec![
+                        ("a".to_owned(), Value::Bytes(vec![1, 2])),
+                        ("b".to_owned(), Value::Bytes(vec![3, 4])),
+                    ])
+                } else {
+                    Params::Positional(vec![Value::Bytes(vec![1, 2]), Value::Bytes(vec![3, 4])])
+                };
+                let sql = match (named, succeeds) {
+                    (false, true) => "SELECT ?, ?",
+                    (false, false) => "SELECT 1",
+                    (true, true) => "SELECT :a, :b",
+                    (true, false) => "SELECT :missing",
+                };
+                let (_, before) = wipe_counts();
+                let rendered = render_statement(sql, &params);
+                drop(params);
+                assert_eq!(rendered.is_ok(), succeeds);
+                drop(rendered);
+                let (_, after) = wipe_counts();
+                assert_eq!(after - before, 3, "two bound byte owners and statement");
+            }
+        }
+    }
 
     #[test]
     fn length_encoded_integers_round_trip() {

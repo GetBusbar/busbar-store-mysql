@@ -1002,3 +1002,46 @@ fn r0_rows_round_trip_totals_exact_on_a_live_server() {
         );
     }
 }
+
+#[test]
+fn core_row_conversion_requires_the_exact_selected_width() {
+    for spec in &super::SPECS {
+        let width = spec.select.split(',').count();
+        for length in [0, width - 1, width + 1] {
+            let values = vec![super::Value::NULL; length];
+            let result = super::encode(spec, &values);
+            assert!(result.is_err(), "{} width {length}", spec.table);
+            assert!(result.unwrap_err().starts_with("UNKNOWN:"));
+        }
+    }
+}
+
+#[test]
+fn legacy_row_conversion_requires_primary_keys_plus_exact_column_width() {
+    let legacy = super::Legacy::new(
+        "api_keys",
+        1,
+        vec!["id".into(), "name".into()],
+        &["id".into()],
+    );
+    for length in [0, 1, 2, 4] {
+        let values = vec![super::Value::NULL; length];
+        let result = legacy.encode(&values);
+        assert!(result.is_err(), "legacy width {length}");
+        assert!(result.unwrap_err().starts_with("UNKNOWN:"));
+    }
+    assert!(legacy.encode(&vec![super::Value::NULL; 3]).is_ok());
+}
+
+#[test]
+fn an_unrelated_orphan_prefix_table_is_refused_and_preserved() {
+    let Some(url) = server() else { return };
+    let db = database(&url, "unrelated_orphan");
+    raw(&db)
+        .query_drop("CREATE TABLE busbar16_orphan_notes (id INT PRIMARY KEY)")
+        .unwrap();
+    let before = image(&db);
+    let refused = step(&db, &never).unwrap_err();
+    assert!(refused.starts_with("UNKNOWN:"), "{refused}");
+    assert_eq!(image(&db), before);
+}

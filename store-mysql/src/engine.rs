@@ -1094,6 +1094,59 @@ mod tests {
         assert!(permits(&guard(8, 0, 0), 0).is_err());
     }
 
+    fn scan_request(max_rows: usize, max_bytes: usize) -> ScanReq {
+        ScanReq {
+            dataset: [1; 16],
+            namespace: [2; 16],
+            max_rows,
+            max_bytes,
+            generation: 0,
+            allow_change: false,
+            pinned: false,
+            prefix: SecureVec::new(),
+            after: None,
+        }
+    }
+
+    #[test]
+    fn scan_selection_keeps_only_the_earliest_byte_bounded_prefix() {
+        let req = scan_request(100, 4);
+        let mut selected = BTreeSet::new();
+        for key in [b"dddd", b"cccc", b"bbbb", b"aaaa"] {
+            select_key(&mut selected, key.to_vec(), &req, 101);
+        }
+        assert_eq!(
+            selected.into_iter().collect::<Vec<_>>(),
+            vec![b"aaaa".to_vec()]
+        );
+    }
+
+    #[test]
+    fn scan_selection_preserves_empty_keys_and_byte_order() {
+        let req = scan_request(2, 100);
+        let mut selected = BTreeSet::new();
+        for key in [b"b".as_slice(), b"", b"a", b"c"] {
+            select_key(&mut selected, key.to_vec(), &req, 3);
+        }
+        assert_eq!(
+            selected.into_iter().collect::<Vec<_>>(),
+            vec![b"".to_vec(), b"a".to_vec(), b"b".to_vec()]
+        );
+    }
+
+    #[test]
+    fn scan_selection_retains_an_unfit_first_key_for_page_refusal() {
+        let req = scan_request(100, 1);
+        let mut selected = BTreeSet::new();
+        for key in [b"zz", b"aa", b"bb"] {
+            select_key(&mut selected, key.to_vec(), &req, 101);
+        }
+        assert_eq!(
+            selected.into_iter().collect::<Vec<_>>(),
+            vec![b"aa".to_vec()]
+        );
+    }
+
     #[test]
     fn a_dataset_is_exactly_sixteen_bytes() {
         assert!(decode_dataset(&[0; 16], usize::MAX).is_ok());
