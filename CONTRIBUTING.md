@@ -39,7 +39,7 @@ this does not make the two complete dependency graphs or every resolved version 
 ```bash
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo build --release --locked -p busbar-store-mysql-plugin --lib
+cargo build --release --locked -p busbar-store-mysql-plugin --features dropped-in --lib
 BUSBAR_PLUGIN_CDYLIB="$PWD/target/release/libbusbar_store_mysql_plugin.so" cargo test --release --workspace --locked
 ```
 

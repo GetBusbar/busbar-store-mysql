@@ -15,13 +15,13 @@
 //! `GENERATION_NS`, written only here and never by a mutation. A `scan` is one consistent-snapshot read-only
 //! transaction, so its generation and its rows agree.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 use busbar_plugin_abi::fail::{failed, refused, Fail};
 use busbar_plugin_abi::kinds::store::plumbing::{
     self as slot, CommitErr, CommitSlot, Judgement, SlotRow, Use, Verdict,
 };
-use busbar_plugin_abi::records::{tag, Rec, RecErr, Records, Reply, Writer};
+use busbar_plugin_abi::records::{record_size, tag, Rec, RecErr, Records, Reply, Writer};
 use busbar_plugin_abi::secure::SecureVec;
 use busbar_plugin_abi::store as wire;
 
@@ -34,12 +34,14 @@ type Result<T, E = Fail> = std::result::Result<T, E>;
 const FETCH_ROWS: usize = 128;
 /// The most keys one value statement asks for.
 const VALUE_BATCH: usize = 64;
+const REPLY_BYTES: usize = 16 * 1024 * 1024;
 /// The byte target of one key batch (only changes batching: a larger first key is still fetched).
 const BATCH_BYTES: u64 = 8 * 1024 * 1024;
 
 const READ_COMMITTED: &str = "SET TRANSACTION ISOLATION LEVEL READ COMMITTED";
 const LOCK_X: &str = "INSERT INTO busbar_v4_locks VALUES(?) ON DUPLICATE KEY UPDATE ns=ns";
 const LOCK_S: &str = "SELECT ns FROM busbar_v4_locks WHERE ns=? LOCK IN SHARE MODE";
+const GET_KEY: &str = "SELECT raw_key FROM busbar_v4_records WHERE namespace=? AND address_hash=?";
 const GET: &str =
     "SELECT raw_key,value FROM busbar_v4_records WHERE namespace=? AND address_hash=?";
 const PUT: &str = "INSERT INTO busbar_v4_records(namespace,address_hash,raw_key,value) VALUES(?,?,?,?) ON DUPLICATE KEY UPDATE value=VALUES(value)";
@@ -440,25 +442,12 @@ async fn get(
 
 async fn put(
     conn: &mut Conn,
-    crypto: &dyn Crypto,
+    hash: &[u8; 32],
     namespace: &[u8; 16],
     key: &[u8],
     value: &[u8],
 ) -> Result<()> {
-    let hash = hash_parts(crypto, namespace, key)?;
     conn.exec_drop(PUT, (namespace.as_slice(), hash.as_slice(), key, value))
-        .await
-        .map_err(db)
-}
-
-async fn delete(
-    conn: &mut Conn,
-    crypto: &dyn Crypto,
-    namespace: &[u8; 16],
-    key: &[u8],
-) -> Result<()> {
-    let hash = hash_parts(crypto, namespace, key)?;
-    conn.exec_drop(DELETE, (namespace.as_slice(), hash.as_slice()))
         .await
         .map_err(db)
 }
@@ -566,12 +555,20 @@ pub(crate) async fn read(
     conn.query_drop(READ_COMMITTED).await.map_err(db)?;
     let mut tx = conn.start_transaction().await.map_err(db)?;
     lock_namespaces(&mut tx, &order).await?;
-    let mut values = Vec::new();
-    values
-        .try_reserve_exact(req.addresses.len())
-        .map_err(|_| limit())?;
+    // Reply supplies the ABI's exact record framing and padding budget, including READ_DONE.
+    let mut values = Some(Reply::new());
+    values.as_mut().ok_or_else(limit)?.put_pod(
+        wire::tag::READ_DONE,
+        &wire::ReadDone {
+            code: wire::READ_VALUES,
+            _r: 0,
+            observed_at: 0,
+            authority: facts.clock_authority,
+        },
+    )?;
     for (ns, key) in &req.addresses {
-        values.push(get(&mut tx, crypto, ns, key).await?);
+        let value = get(&mut tx, crypto, ns, key).await?;
+        retain_read_value(&mut values, value.as_deref(), REPLY_BYTES);
     }
     let observed_at = clock_now(&mut tx).await?;
     tx.commit().await.map_err(db)?;
@@ -585,36 +582,197 @@ pub(crate) async fn read(
         out.put_pod(wire::tag::READ_DONE, &done(wire::READ_TIME_GUARD_FAILED))?;
         return Ok(());
     }
+    let values = values.ok_or_else(limit)?;
     out.put_pod(wire::tag::READ_DONE, &done(wire::READ_VALUES))?;
-    for value in &values {
-        match value {
-            Some(value) => {
-                out.put_pod_tail(wire::tag::VALUE, &wire::ValueRec { found: 1, _r: 0 }, value)?
-            }
-            None => out.put_pod(wire::tag::VALUE, &wire::ValueRec { found: 0, _r: 0 })?,
-        }
+    for rec in Records::new(values.as_bytes()).skip(1) {
+        let rec = rec?;
+        out.put(rec.tag, rec.body)?;
     }
     Ok(())
 }
 
-fn select_key(selected: &mut BTreeSet<Vec<u8>>, key: Vec<u8>, req: &ScanReq, keep: usize) {
-    if key.starts_with(&req.prefix)
-        && req
-            .after
-            .as_deref()
-            .is_none_or(|after| key.as_slice() > after)
+/// On overflow, release the prefix immediately and keep evaluating later reads for errors.
+fn retain_read_value(values: &mut Option<Reply>, value: Option<&[u8]>, bound: usize) {
+    let Some(reply) = values.as_mut() else {
+        return;
+    };
+    let body = std::mem::size_of::<wire::ValueRec>().checked_add(value.map_or(0, <[u8]>::len));
+    let fits = body
+        .and_then(record_size)
+        .and_then(|n| reply.len().checked_add(n))
+        .is_some_and(|n| n <= bound);
+    if !fits
+        || reply
+            .put_pod_tail(
+                wire::tag::VALUE,
+                &wire::ValueRec {
+                    found: u32::from(value.is_some()),
+                    _r: 0,
+                },
+                value.unwrap_or_default(),
+            )
+            .is_err()
     {
-        selected.insert(key);
-        if selected.len() > keep {
-            selected.pop_last();
+        *values = None;
+    }
+}
+
+struct Selection {
+    keys: BTreeMap<Vec<u8>, u64>,
+    bytes: u64,
+    encoded: u64,
+    more: bool,
+    cutoff: Option<Vec<u8>>,
+}
+
+impl Selection {
+    fn new() -> Self {
+        Self {
+            keys: BTreeMap::new(),
+            bytes: 0,
+            encoded: 0,
+            more: false,
+            cutoff: None,
         }
     }
+    fn insert(&mut self, key: Vec<u8>, value_len: u64, req: &ScanReq) -> Result<()> {
+        if !key.starts_with(&req.prefix)
+            || req
+                .after
+                .as_deref()
+                .is_some_and(|after| key.as_slice() <= after)
+        {
+            return Ok(());
+        }
+        if self
+            .cutoff
+            .as_ref()
+            .is_some_and(|cutoff| key.as_slice() >= cutoff.as_slice())
+        {
+            self.more = true;
+            return Ok(());
+        }
+        let payload = (key.len() as u64)
+            .checked_add(value_len)
+            .ok_or_else(limit)?;
+        let encoded = row_size(payload);
+        if self.keys.contains_key(&key) {
+            return Err(corrupt());
+        }
+        self.bytes = self.bytes.checked_add(payload).ok_or_else(limit)?;
+        self.encoded = self.encoded.checked_add(encoded).ok_or_else(limit)?;
+        self.keys.insert(key, value_len);
+        let overhead = record_size(std::mem::size_of::<wire::ScanDone>()).ok_or_else(limit)? as u64;
+        // Keep a lone unfit first key so its page refusal preserves lexicographic order.
+        while self.keys.len() > 1
+            && (self.keys.len() > req.max_rows
+                || self.bytes > req.max_bytes as u64
+                || self.encoded > REPLY_BYTES as u64 - overhead)
+        {
+            let (key, value_len) = self.keys.pop_last().ok_or_else(corrupt)?;
+            let payload = (key.len() as u64)
+                .checked_add(value_len)
+                .ok_or_else(limit)?;
+            self.bytes -= payload;
+            self.encoded -= row_size(payload);
+            if self
+                .cutoff
+                .as_ref()
+                .is_none_or(|cutoff| key.as_slice() < cutoff.as_slice())
+            {
+                self.cutoff = Some(key);
+            }
+            self.more = true;
+        }
+        Ok(())
+    }
+}
+
+fn row_size(payload: u64) -> u64 {
+    let body = usize::try_from(payload)
+        .ok()
+        .and_then(|n| n.checked_add(std::mem::size_of::<wire::RowRec>()));
+    // An unencodable row is still ordering metadata: a later large row must not refuse an earlier page.
+    body.and_then(record_size).map_or_else(
+        || (REPLY_BYTES as u64).saturating_add(payload),
+        |n| n as u64,
+    )
+}
+
+/// Fetch key lengths and value lengths before asking the driver to retain any large cells.
+async fn scan_key_batch(
+    conn: &mut Conn,
+    namespace: &[u8; 16],
+    after: Option<&[u8]>,
+) -> Result<Vec<(Vec<u8>, Vec<u8>, u64)>> {
+    let at = usize::from(after.is_some());
+    let params = || {
+        let mut values = vec![Value::Bytes(namespace.to_vec())];
+        if let Some(cursor) = after {
+            values.push(Value::Bytes(cursor.to_vec()));
+        }
+        Params::Positional(values)
+    };
+    let sql = LENGTHS[at].replace(
+        "OCTET_LENGTH(raw_key)",
+        "OCTET_LENGTH(raw_key),OCTET_LENGTH(value)",
+    );
+    let lengths: Vec<(Vec<u8>, u64, u64)> = conn
+        .exec(key_statement(&sql, FETCH_ROWS), params())
+        .await
+        .map_err(db)?;
+    let mut fetch = 0;
+    let mut size = 0u64;
+    for (_, length, _) in &lengths {
+        let next = size.saturating_add(*length).saturating_add(256);
+        if fetch != 0 && next > BATCH_BYTES {
+            break;
+        }
+        fetch += 1;
+        size = next;
+    }
+    if fetch == 0 {
+        return Ok(Vec::new());
+    }
+    let rows: Vec<(Vec<u8>, Vec<u8>)> = conn
+        .exec(key_statement(KEYS[at], fetch), params())
+        .await
+        .map_err(db)?;
+    if rows.len() != fetch {
+        return Err(corrupt());
+    }
+    rows.into_iter()
+        .zip(lengths)
+        .map(|((digest, key), (expected, len, value_len))| {
+            if digest != expected || key.len() as u64 != len {
+                return Err(corrupt());
+            }
+            Ok((digest, key, value_len))
+        })
+        .collect()
+}
+
+fn value_batch_end(keys: &[(Vec<u8>, u64)], start: usize) -> usize {
+    let mut end = start;
+    let mut bytes = 0u64;
+    for (key, value_len) in keys.iter().skip(start).take(VALUE_BATCH) {
+        let next = bytes
+            .saturating_add(key.len() as u64)
+            .saturating_add(*value_len)
+            .saturating_add(256);
+        if end != start && next > BATCH_BYTES {
+            break;
+        }
+        bytes = next;
+        end += 1;
+    }
+    end
 }
 
 /// `scan`: SCAN_DONE, ROW* (at most `max_rows`, at most `max_bytes` of key plus value), NEXT when more remain.
 ///
 /// The hash index is independent of raw-key order: the page is chosen by visiting the whole namespace in one
-/// snapshot and keeping only the lowest `max_rows + 1` matching keys.
+/// snapshot and retaining the lowest prefix bounded by both page bytes and ABI record bytes.
 pub(crate) async fn scan(
     conn: &mut Conn,
     crypto: &dyn Crypto,
@@ -623,7 +781,6 @@ pub(crate) async fn scan(
     out: &mut Reply,
 ) -> Result<()> {
     bind(facts, req.dataset)?;
-    let keep = req.max_rows.checked_add(1).ok_or_else(limit)?;
     let mut tx = conn.start_snapshot().await.map_err(db)?;
     let current = generation(&mut tx, crypto, &req.namespace).await?;
     if !req.allow_change && req.pinned && req.generation != current {
@@ -638,30 +795,60 @@ pub(crate) async fn scan(
         )?;
         return Ok(());
     }
-    let mut selected = BTreeSet::new();
+    let mut selected = Selection::new();
     let mut cursor: Option<Vec<u8>> = None;
     loop {
-        let batch = key_batch(&mut tx, &req.namespace, cursor.as_deref()).await?;
+        let batch = scan_key_batch(&mut tx, &req.namespace, cursor.as_deref()).await?;
         if batch.is_empty() {
             break;
         }
-        for (digest, key) in batch {
+        for (digest, key, value_len) in batch {
             check_key(crypto, &req.namespace, &digest, &key)?;
             cursor = Some(digest);
-            select_key(&mut selected, key, req, keep);
+            selected.insert(key, value_len, req)?;
         }
     }
-    let keys: Vec<Vec<u8>> = selected.into_iter().collect();
-    let fetch = keys.len().min(req.max_rows);
-    let mut more = keys.len() > fetch;
+    let mut more = selected.more;
+    let mut keys: Vec<(Vec<u8>, u64)> = selected.keys.into_iter().collect();
+    if keys
+        .first()
+        .is_some_and(|(key, value_len)| key.len() as u64 + value_len > req.max_bytes as u64)
+    {
+        return Err(invalid(
+            "one row is larger than the scan's max_bytes, so no page can hold it",
+        ));
+    }
+    let done_size = record_size(std::mem::size_of::<wire::ScanDone>()).ok_or_else(limit)? as u64;
+    let mut encoded = selected.encoded;
+    while let Some((key, value_len)) = keys.last() {
+        let next = if more {
+            record_size(key.len()).ok_or_else(limit)? as u64
+        } else {
+            0
+        };
+        if done_size + encoded + next <= REPLY_BYTES as u64 {
+            break;
+        }
+        if keys.len() == 1 {
+            return Err(limit());
+        }
+        encoded -= row_size(key.len() as u64 + value_len);
+        keys.pop();
+        more = true;
+    }
+    let fetch = keys.len();
     let mut page: Vec<(SecureVec, SecureVec)> = Vec::new();
     page.try_reserve_exact(fetch).map_err(|_| limit())?;
     let mut used = 0usize;
-    'page: for chunk in keys[..fetch].chunks(VALUE_BATCH) {
+    let mut at = 0;
+    'page: while at < keys.len() {
+        let end = value_batch_end(&keys, at);
+        let chunk = &keys[at..end];
+        at = end;
         let mut marks = String::with_capacity(2 * chunk.len());
         let mut params = Vec::with_capacity(1 + chunk.len());
         params.push(Value::Bytes(req.namespace.to_vec()));
-        for key in chunk {
+        for (key, _) in chunk {
             let hash = hash_parts(crypto, &req.namespace, key)?;
             params.push(Value::Bytes(hash.to_vec()));
             marks.push_str(if marks.is_empty() { "?" } else { ",?" });
@@ -672,8 +859,11 @@ pub(crate) async fn scan(
         let rows: Vec<(Vec<u8>, Vec<u8>)> =
             tx.exec(sql, Params::Positional(params)).await.map_err(db)?;
         let mut adopted = adopt_rows(rows)?;
-        for key in chunk {
+        for (key, expected_len) in chunk {
             let (stored, value) = take_row(&mut adopted, key).ok_or_else(corrupt)?;
+            if value.len() as u64 != *expected_len {
+                return Err(corrupt());
+            }
             let size = key.len().checked_add(value.len()).ok_or_else(limit)?;
             if size > req.max_bytes - used {
                 more = true;
@@ -769,7 +959,7 @@ async fn record_slot(
 fn candidate_fits(req: &CommitReq, bound: usize) -> Result<bool> {
     let mut fits = true;
     let mut statement = |sql: &str, params: Params| -> Result<()> {
-        let rendered = crate::wire::render_statement(sql, &params).map_err(db)?;
+        let rendered = crate::wire::render_statement(sql, params).map_err(db)?;
         fits &= !slot::capacity_exceeded([1, rendered.len()], bound);
         Ok(())
     };
@@ -826,6 +1016,9 @@ fn candidate_fits(req: &CommitReq, bound: usize) -> Result<bool> {
         statement(GET, (c.ns.as_slice(), hash.as_slice()).into())?;
     }
     for m in &req.mutations {
+        if matches!(m.tag, wire::MUTATION_PUT | wire::MUTATION_DELETE) {
+            statement(GET_KEY, (m.ns.as_slice(), hash.as_slice()).into())?;
+        }
         match m.tag {
             wire::MUTATION_PUT => statement(
                 PUT,
@@ -952,9 +1145,43 @@ pub(crate) async fn commit(
     // Step 5: apply the mutations in order (a SLOT_NS DeleteRange is G1's per-writer delete), bump each mutated
     // namespace's generation, write the slot record.
     for m in &req.mutations {
+        let hash = if matches!(m.tag, wire::MUTATION_PUT | wire::MUTATION_DELETE) {
+            let hash = hash_parts(crypto, &m.ns, &m.key)?;
+            let existing: Option<Vec<u8>> = tx
+                .exec_first(GET_KEY, (m.ns.as_slice(), hash.as_slice()))
+                .await
+                .map_err(db)?;
+            if let Some(existing) = existing {
+                let existing = SecureVec::from(existing);
+                if existing.as_slice() != m.key.as_slice() {
+                    return Err(corrupt());
+                }
+            }
+            Some(hash)
+        } else {
+            None
+        };
         match m.tag {
-            wire::MUTATION_PUT => put(&mut tx, crypto, &m.ns, &m.key, &m.value).await?,
-            wire::MUTATION_DELETE => delete(&mut tx, crypto, &m.ns, &m.key).await?,
+            wire::MUTATION_PUT => {
+                put(
+                    &mut tx,
+                    hash.as_ref().ok_or_else(corrupt)?,
+                    &m.ns,
+                    &m.key,
+                    &m.value,
+                )
+                .await?
+            }
+            wire::MUTATION_DELETE => tx
+                .exec_drop(
+                    DELETE,
+                    (
+                        m.ns.as_slice(),
+                        hash.as_ref().ok_or_else(corrupt)?.as_slice(),
+                    ),
+                )
+                .await
+                .map_err(db)?,
             wire::MUTATION_DELETE_RANGE if m.ns == wire::SLOT_NS => {
                 // The decode guarantees a 16-byte writer prefix (G2).
                 let writer: [u8; 16] = m.key.as_slice().try_into().map_err(|_| corrupt())?;
@@ -975,9 +1202,10 @@ pub(crate) async fn commit(
             .await?
             .checked_add(1)
             .ok_or_else(|| invalid("a namespace's generation counter is exhausted"))?;
+        let hash = hash_parts(crypto, &wire::GENERATION_NS, ns)?;
         put(
             &mut tx,
-            crypto,
+            &hash,
             &wire::GENERATION_NS,
             ns,
             &next.to_le_bytes(),
@@ -1111,25 +1339,25 @@ mod tests {
     #[test]
     fn scan_selection_keeps_only_the_earliest_byte_bounded_prefix() {
         let req = scan_request(100, 4);
-        let mut selected = BTreeSet::new();
+        let mut selected = Selection::new();
         for key in [b"dddd", b"cccc", b"bbbb", b"aaaa"] {
-            select_key(&mut selected, key.to_vec(), &req, 101);
+            selected.insert(key.to_vec(), 0, &req).unwrap();
         }
         assert_eq!(
-            selected.into_iter().collect::<Vec<_>>(),
+            selected.keys.into_keys().collect::<Vec<_>>(),
             vec![b"aaaa".to_vec()]
         );
     }
 
     #[test]
     fn scan_selection_preserves_empty_keys_and_byte_order() {
-        let req = scan_request(2, 100);
-        let mut selected = BTreeSet::new();
+        let req = scan_request(3, 100);
+        let mut selected = Selection::new();
         for key in [b"b".as_slice(), b"", b"a", b"c"] {
-            select_key(&mut selected, key.to_vec(), &req, 3);
+            selected.insert(key.to_vec(), 0, &req).unwrap();
         }
         assert_eq!(
-            selected.into_iter().collect::<Vec<_>>(),
+            selected.keys.into_keys().collect::<Vec<_>>(),
             vec![b"".to_vec(), b"a".to_vec(), b"b".to_vec()]
         );
     }
@@ -1137,14 +1365,92 @@ mod tests {
     #[test]
     fn scan_selection_retains_an_unfit_first_key_for_page_refusal() {
         let req = scan_request(100, 1);
-        let mut selected = BTreeSet::new();
+        let mut selected = Selection::new();
         for key in [b"zz", b"aa", b"bb"] {
-            select_key(&mut selected, key.to_vec(), &req, 101);
+            selected.insert(key.to_vec(), 0, &req).unwrap();
         }
         assert_eq!(
-            selected.into_iter().collect::<Vec<_>>(),
+            selected.keys.into_keys().collect::<Vec<_>>(),
             vec![b"aa".to_vec()]
         );
+    }
+
+    #[test]
+    fn read_retention_accounts_for_framing_and_discards_the_entire_prefix() {
+        let mut expected = Reply::new();
+        expected
+            .put_pod_tail(wire::tag::VALUE, &wire::ValueRec { found: 1, _r: 0 }, b"a")
+            .unwrap();
+        expected
+            .put_pod(wire::tag::VALUE, &wire::ValueRec { found: 0, _r: 0 })
+            .unwrap();
+        let bound = expected.len();
+        let mut retained = Some(Reply::new());
+        retain_read_value(&mut retained, Some(b"a"), bound);
+        retain_read_value(&mut retained, None, bound);
+        assert_eq!(retained.as_ref().unwrap().as_bytes(), expected.as_bytes());
+        retain_read_value(&mut retained, Some(b""), bound);
+        assert!(retained.is_none());
+        retain_read_value(&mut retained, None, bound);
+        assert!(
+            retained.is_none(),
+            "overflow is sticky for subsequent reads"
+        );
+    }
+
+    #[test]
+    fn scan_selection_preserves_the_first_unfit_boundary_after_earlier_insertions() {
+        let req = scan_request(100, 4);
+        let mut selected = Selection::new();
+        selected.insert(b"b".to_vec(), 4, &req).unwrap();
+        selected.insert(b"c".to_vec(), 0, &req).unwrap();
+        selected.insert(b"a".to_vec(), 0, &req).unwrap();
+        selected.insert(b"d".to_vec(), 0, &req).unwrap();
+        assert_eq!(
+            selected.keys.into_keys().collect::<Vec<_>>(),
+            vec![b"a".to_vec()]
+        );
+        assert!(selected.more);
+    }
+
+    #[test]
+    fn scan_selection_counts_value_bytes_and_retains_empty_rows() {
+        let req = scan_request(100, 4);
+        let mut selected = Selection::new();
+        selected.insert(b"".to_vec(), 0, &req).unwrap();
+        selected.insert(b"a".to_vec(), 3, &req).unwrap();
+        selected.insert(b"b".to_vec(), 0, &req).unwrap();
+        assert_eq!(
+            selected.keys.into_keys().collect::<Vec<_>>(),
+            vec![b"".to_vec(), b"a".to_vec()]
+        );
+        assert!(selected.more);
+    }
+
+    #[test]
+    fn scan_row_accounting_matches_abi_padding_even_for_empty_rows() {
+        for (key, value) in [(b"".as_slice(), b"".as_slice()), (b"k", b"value")] {
+            let mut reply = Reply::new();
+            slot::write_row(&mut reply, &mut SecureVec::new(), key, value).unwrap();
+            assert_eq!(
+                row_size((key.len() + value.len()) as u64),
+                reply.len() as u64
+            );
+            assert!(reply.len() > key.len() + value.len());
+        }
+    }
+
+    #[test]
+    fn scan_value_batches_bound_metadata_bytes_and_preserve_small_row_batching() {
+        let small = (0..100).map(|_| (b"k".to_vec(), 4)).collect::<Vec<_>>();
+        assert_eq!(value_batch_end(&small, 0), VALUE_BATCH);
+        let large = vec![
+            (b"a".to_vec(), BATCH_BYTES / 2),
+            (b"b".to_vec(), BATCH_BYTES / 2),
+            (b"c".to_vec(), 0),
+        ];
+        assert_eq!(value_batch_end(&large, 0), 1);
+        assert_eq!(value_batch_end(&large, 1), 3);
     }
 
     #[test]

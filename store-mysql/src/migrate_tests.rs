@@ -1045,3 +1045,26 @@ fn an_unrelated_orphan_prefix_table_is_refused_and_preserved() {
     assert!(refused.starts_with("UNKNOWN:"), "{refused}");
     assert_eq!(image(&db), before);
 }
+
+#[test]
+fn quarantine_names_and_authoritative_counts_are_exact() {
+    for base in &super::OLD[1..] {
+        assert_eq!(
+            super::orphan_base(&format!("busbar16_orphan_{base}_1791956529")),
+            Some(*base)
+        );
+    }
+    for name in [
+        "busbar16_orphan_notes",
+        "busbar16_orphan_store_meta_1",
+        "busbar16_orphan_api_keys_",
+        "busbar16_orphan_api_keys_backup",
+    ] {
+        assert_eq!(super::orphan_base(name), None);
+    }
+    assert_eq!(super::authoritative(Some(0u64)).unwrap(), 0);
+    assert!(super::authoritative::<u64>(None)
+        .unwrap_err()
+        .starts_with("UNKNOWN:"));
+    assert_eq!(super::quote_identifier("display`name"), "`display``name`");
+}

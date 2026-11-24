@@ -82,6 +82,30 @@ fn is_name(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_'
 }
 
+/// Bindings retain their original allocations until rendering completes; every byte value,
+/// including unused bindings and errors, then passes to the SDK's wiping owner.
+struct BoundParams(Params);
+
+impl Drop for BoundParams {
+    fn drop(&mut self) {
+        let wipe = |value: &mut Value| {
+            if let Value::Bytes(bytes) = value {
+                drop(SecureVec::from(std::mem::take(bytes)));
+            }
+        };
+        match &mut self.0 {
+            Params::Empty => {}
+            Params::Positional(values) => values.iter_mut().for_each(wipe),
+            Params::Named(values) => values.values_mut().for_each(wipe),
+        }
+    }
+}
+
+pub(crate) fn render_owned(sql: &str, params: Params) -> Result<SecureVec, Mismatch> {
+    let params = BoundParams(params);
+    render(sql, &params.0)
+}
+
 /// Replace every `?` and `:name` outside a quoted run with its literal. A quoted run (`'..'`, `".."` or
 /// `` `..` ``) is copied whole; a doubled quote closes and reopens it, which this scan reads the same way.
 pub(crate) fn render(sql: &str, params: &Params) -> Result<SecureVec, Mismatch> {

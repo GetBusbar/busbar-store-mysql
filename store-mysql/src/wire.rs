@@ -1084,11 +1084,12 @@ impl Conn {
         if self.sess.socket || self.sess.tls {
             return self.send(None, &Self::password_nul(opts)?).await;
         }
+        let pin = required_rsa_pin(opts)?;
         self.send(None, &[0x02]).await?;
         let reply = self.read_packet().await?;
         let der = pem_der(reply.get(1..).unwrap_or_default())
             .ok_or(Error::Protocol("the server's public key is not PEM"))?;
-        if let Some(pin) = required_rsa_pin(opts)? {
+        {
             let seen = crypto.digest(Hash::Sha256, &der)?;
             if seen.as_slice() != pin {
                 self.broken = true;
@@ -1243,8 +1244,7 @@ impl Conn {
     }
 
     async fn exec_rows(&mut self, sql: &str, params: Params, keep: usize) -> Result<Vec<Row>> {
-        let text = render_statement(sql, &params)?;
-        drop(params);
+        let text = render_statement(sql, params)?;
         self.query_rows(text, keep).await
     }
 
@@ -1302,13 +1302,16 @@ impl Conn {
 }
 
 /// Select the configured public-key pin for plaintext full authentication.
-fn required_rsa_pin(opts: &Opts) -> Result<Option<[u8; 32]>> {
-    Ok(opts.rsa_pin)
+fn required_rsa_pin(opts: &Opts) -> Result<[u8; 32]> {
+    opts.rsa_pin.ok_or(Error::Config(
+        "plaintext MySQL full authentication requires an operator \
+         `server_public_key_sha256` pin before requesting the server's RSA key",
+    ))
 }
 
 /// The actual text-protocol renderer, shared by execution and the candidate's pre-send measurement.
-pub(crate) fn render_statement(sql: &str, params: &Params) -> Result<SecureVec> {
-    crate::sql::render(sql, params).map_err(|m| match m {
+pub(crate) fn render_statement(sql: &str, params: Params) -> Result<SecureVec> {
+    crate::sql::render_owned(sql, params).map_err(|m| match m {
         crate::sql::Mismatch::Allocation => allocation(busbar_plugin_abi::secure::Overflow),
         other => Error::Sql(other.to_string()),
     })
@@ -1369,7 +1372,7 @@ mod tests {
             "ab".repeat(32)
         ))
         .unwrap();
-        assert_eq!(required_rsa_pin(&configured).unwrap(), Some([0xab; 32]));
+        assert_eq!(required_rsa_pin(&configured).unwrap(), [0xab; 32]);
     }
 
     #[test]
@@ -1393,8 +1396,7 @@ mod tests {
                     (true, false) => "SELECT :missing",
                 };
                 let (_, before) = wipe_counts();
-                let rendered = render_statement(sql, &params);
-                drop(params);
+                let rendered = render_statement(sql, params);
                 assert_eq!(rendered.is_ok(), succeeds);
                 drop(rendered);
                 let (_, after) = wipe_counts();

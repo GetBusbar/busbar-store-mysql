@@ -80,7 +80,7 @@ retention and its money belong to core.
   candidate fingerprint, verdict and observation (G1). A lower sequence answers STALE, an equal one
   replays the recorded verdict.
 - `busbar_v4_locks`: one row per namespace, the lock its readers (shared) and writers (exclusive)
-  take. Every transaction runs under READ COMMITTED, so there are no gap locks.
+  take. Point reads and commits run under READ COMMITTED. Scans use a read-only REPEATABLE READ snapshot.
 
 Every binary column is `BINARY`/`VARBINARY`/`LONGBLOB`: MySQL's default collation is
 case-insensitive and its `_bin` collations are PAD SPACE, either of which would let two different
@@ -99,8 +99,7 @@ format this build writes is **3** (the marker in `busbar_v4_meta`).
 ## Upgrading from busbar 1.5.5
 
 The store upgrades itself in place, as the first thing its open does (MIGRATE-ON-BOOT §5,
-`store-mysql/src/migrate.rs`). A current store costs one read of its native marker
-(`busbar_v4_meta`) and nothing else. A marker from a newer busbar is refused (NEWER), an older
+`store-mysql/src/migrate.rs`). The migration step reads the native marker (`busbar_v4_meta`) once for a current store. Open also checks server posture and the native schema. A marker from a newer busbar is refused (NEWER), an older
 pre-release one is refused (UNSUPPORTED), and an unreadable one is refused (UNKNOWN).
 
 Without a marker the store reads its database once and takes one arm:
@@ -112,17 +111,17 @@ Without a marker the store reads its database once and takes one arm:
   connection on the database, idle or not, under the same user; grant `PROCESS` to see other
   users), preflights the whole conversion read-only, asks core to admit any recoverable credential
   secrets, checks again, and in one atomic `RENAME TABLE` moves the eight tables to
-  `busbar155_*` and puts the stub in as `store_meta`. One InnoDB transaction then copies every row
-  of every `busbar155_*` table, cell for cell and with no meaning attached, as an opaque legacy row
-  (table, then cells) under the import namespace, verifies the copy both ways against
-  `busbar155_*`, and writes the marker. Each copied table is first named by one head row (its role, its key
-  cells and every column name), so core's migration reads the rows by name and gives them their meaning.
+  `busbar155_*` and puts the stub in as `store_meta`. One InnoDB transaction copies credentials, sequence, denylist and audit rows into their
+  fixed R0 record layouts. It copies API keys, usage windows and metering as opaque rows, with a
+  header naming each table's columns and primary-key width. It verifies the import against the
+  saved source tables before writing the marker. The saved `store_meta` remains available for rollback.
 - **resume** / **fresh-resume**: a run stopped after its RENAME finishes from there on the next
   start. A run stopped before it starts again. Either way the result is the same.
 
 A schema below 3 is refused: start busbar 1.5.5 once on the database, stop it, then start 1.6.0.
-Tables a 1.5.5 node recreates after the RENAME are quarantined as `busbar16_orphan_<t>_<ts>`. If
-one holds a row, every start is refused until you reconcile it and drop it. That can happen on
+During migration and resume, tables a 1.5.5 node recreated after the RENAME are quarantined as
+`busbar16_orphan_<t>_<ts>`. A non-seed row stops migration until you reconcile and drop the
+quarantined table. After the native marker is committed, the migration step skips this scan. That can happen on
 MariaDB only: MySQL 8 names CHECK constraints per database, the renamed `busbar155_*` tables keep
 theirs, so a 1.5.5 node that tries to recreate its tables after the upgrade fails with
 `ERROR 3822 (HY000): Duplicate check constraint name 'ck_seq_singleton'` and creates nothing. That
@@ -180,22 +179,22 @@ refused at open.
 ## Build
 
 ```bash
-cargo build --release -p busbar-store-mysql-plugin
+cargo build --release --locked -p busbar-store-mysql-plugin --features dropped-in --lib
 ```
 
 ## Tests
 
-```
-docker run -d -p 3306:3306 \
-  -e MYSQL_ROOT_PASSWORD=busbar -e MYSQL_USER=busbar -e MYSQL_PASSWORD=busbar \
-  -e MYSQL_DATABASE=busbar_test mysql:8
-BUSBAR_TEST_MYSQL_URL=mysql://busbar:busbar@127.0.0.1:3306/busbar_test cargo test
+The live tests use a dedicated MySQL instance and a loopback socket address. Set
+`BUSBAR_TEST_MYSQL_V4_URL` to its connection URL and `BUSBAR_TEST_MYSQL_ROOT_PASSWORD` to its
+root password (default `busbar`). The root account must be able to create sibling test databases
+and grant the store user access. For a TLS connection set `BUSBAR_TEST_MYSQL_CA_FILE` to the
+PEM CA bundle and configure a server certificate valid for the URL host.
+
+```bash
+cargo test --workspace --locked
 ```
 
-The tests read the server from `BUSBAR_TEST_MYSQL_URL`. Policy: locally, with the variable unset,
-most tests skip cleanly; in CI (`CI` set) an unset variable FAILS the run. CI always sets the URL via the `mysql:8` service
-container in the shared `plugin-ci.yml` workflow. The migration tests also need the server's `root`
-account (`BUSBAR_TEST_MYSQL_ROOT_PASSWORD`, default `busbar`).
+With the URL unset, the live cases skip locally and fail when `CI` is set.
 
 ### Status
 
@@ -216,7 +215,7 @@ authoritative time, and a commit's time guard is judged against it inside the co
 Host-owned pool and socket options listed above are now explicitly refused instead of being
 silently ineffective. Invalid packet-size settings and compression levels outside 0–9 are
 refused. Incoming results are bounded to 1,000,000 rows and 256 MiB of row payload per statement,
-64 result sets, and 1024 consecutive progress packets. Without an explicit packet-size setting,
+one result set per statement, and a bounded run of MariaDB progress packets. Without an explicit packet-size setting,
 the client advertises 64 MiB in its handshake; that is not an observed server request limit. Exceeding these bounds discards the
 connection instead of permitting unbounded allocation. A pre-Unix-epoch system clock is an
 error rather than a zero timestamp. Transient credential parameter and packet copies are wiped.

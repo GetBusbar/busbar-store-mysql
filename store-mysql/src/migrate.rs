@@ -169,7 +169,6 @@ pub(crate) async fn data(
     if marker(c).await? {
         return Ok(Done::bare(Arm::Current));
     }
-    detect(c).await?;
     let locked_now = c
         .query_first::<Option<i64>>(LOCK)
         .await
@@ -244,7 +243,7 @@ async fn detect(c: &mut Conn) -> Result<Arm, String> {
         !OLD.contains(&n.as_str())
             && !schema::NATIVE_TABLES.contains(&n.as_str())
             && n.as_str() != "busbar16_poison"
-            && !n.starts_with(ORPHAN)
+            && orphan_base(n).is_none()
             && !n.strip_prefix(SAVED).is_some_and(|t| OLD.contains(&t))
     }) {
         return Err(format!(
@@ -410,7 +409,7 @@ async fn count_recoverable(c: &mut Conn, prefix: &str) -> Result<u64, String> {
     ))
     .await
     .map_err(lost)
-    .map(Option::unwrap_or_default)
+    .and_then(authoritative)
 }
 
 /// The preflight (§A5): the whole conversion read-only in one snapshot, so every refusal the
@@ -492,6 +491,47 @@ async fn rename(c: &mut Conn) -> Result<(), String> {
     }
 }
 
+fn missing_count() -> String {
+    "UNKNOWN: the server omitted an authoritative count or timestamp; nothing further was written"
+        .into()
+}
+
+fn authoritative<T>(value: Option<T>) -> Result<T, String> {
+    value.ok_or_else(missing_count)
+}
+
+fn quote_identifier(name: &str) -> String {
+    format!("`{}`", name.replace('`', "``"))
+}
+
+/// Only the exact names this plugin creates are eligible for quarantine cleanup.
+fn orphan_base(name: &str) -> Option<&'static str> {
+    let suffix = name.strip_prefix(ORPHAN)?;
+    OLD[1..].iter().copied().find(|base| {
+        suffix
+            .strip_prefix(base)
+            .and_then(|s| s.strip_prefix('_'))
+            .is_some_and(|stamp| {
+                !stamp.is_empty()
+                    && stamp.bytes().all(|b| b.is_ascii_digit())
+                    && stamp.parse::<u64>().is_ok()
+            })
+    })
+}
+
+fn validate_orphans(names: &[String]) -> Result<(), String> {
+    if names
+        .iter()
+        .any(|n| n.starts_with(ORPHAN) && orphan_base(n).is_none())
+    {
+        return Err(
+            "UNKNOWN: an unrelated table uses the quarantine prefix; nothing further was written"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 /// The recreated-table rule (§A5 mysql): a 1.5.5 open that read `schema_version` before the
 /// RENAME may recreate its tables later. Quarantine first (one RENAME each), count second: a
 /// seed-only orphan is dropped; one with any other row refuses, every boot, and is kept.
@@ -500,14 +540,19 @@ async fn quarantine(c: &mut Conn) -> Result<(), String> {
         .query_first("SELECT UNIX_TIMESTAMP()")
         .await
         .map_err(lost)?
-        .unwrap_or_default();
+        .ok_or_else(missing_count)?;
     let names = catalog(c).await?;
+    validate_orphans(&names)?;
     for t in OLD[1..].iter().filter(|t| names.iter().any(|n| n == *t)) {
         c.query_drop("SET SESSION lock_wait_timeout = 10")
             .await
             .map_err(lost)?;
         let moved = c
-            .query_drop(format!("RENAME TABLE {t} TO {ORPHAN}{t}_{now}"))
+            .query_drop(format!(
+                "RENAME TABLE {} TO {}",
+                quote_identifier(t),
+                quote_identifier(&format!("{ORPHAN}{t}_{now}"))
+            ))
             .await;
         let _ = c
             .query_drop("SET SESSION lock_wait_timeout = DEFAULT")
@@ -524,22 +569,26 @@ async fn quarantine(c: &mut Conn) -> Result<(), String> {
         }
     }
     let mut orphans: Vec<String> = catalog(c).await?;
-    orphans.retain(|n| n.starts_with(ORPHAN));
+    validate_orphans(&orphans)?;
+    orphans.retain(|n| orphan_base(n).is_some());
     // `api_keys` last: the recreated `credentials` and `usage_metering` name it in their
     // foreign keys, so it can be dropped only after them.
-    orphans.sort_by_key(|n| n.starts_with(&format!("{ORPHAN}api_keys_")));
+    orphans.sort_by_key(|n| orphan_base(n) == Some("api_keys"));
     for orphan in &orphans {
         // Seed only: `store_sequence` empty or exactly (1, 0); every other table empty.
-        let seed = if orphan.starts_with(&format!("{ORPHAN}store_sequence_")) {
+        let seed = if orphan_base(orphan) == Some("store_sequence") {
             "COALESCE(SUM(id = 1 AND revision = 0), 0)"
         } else {
             "0"
         };
         let (rows, seed): (u64, u64) = c
-            .query_first(format!("SELECT COUNT(*), {seed} FROM `{orphan}`"))
+            .query_first(format!(
+                "SELECT COUNT(*), {seed} FROM {}",
+                quote_identifier(orphan)
+            ))
             .await
             .map_err(lost)?
-            .unwrap_or_default();
+            .ok_or_else(missing_count)?;
         if rows > seed {
             return Err(format!(
                 "LIVE_WRITER: a client wrote {rows} rows into a 1.5.5 table after the upgrade \
@@ -548,7 +597,7 @@ async fn quarantine(c: &mut Conn) -> Result<(), String> {
                  DROP TABLE `{orphan}`, and start 1.6.0 again"
             ));
         }
-        c.query_drop(format!("DROP TABLE `{orphan}`"))
+        c.query_drop(format!("DROP TABLE {}", quote_identifier(orphan)))
             .await
             .map_err(lost)?;
     }
@@ -756,6 +805,12 @@ impl Legacy {
     /// One row's legacy key and value from its `select` values.
     fn encode(&self, values: &[Value]) -> Result<(Vec<u8>, Vec<u8>), String> {
         let n = self.key_columns;
+        if values.len() != n + self.names.len() {
+            return Err(format!(
+                "UNKNOWN: a `{}` row has an unexpected column count",
+                self.name
+            ));
+        }
         let cells: Option<Vec<Cell<'_>>> = values.iter().map(cell).collect();
         let Some(cells) = cells else {
             return Err(format!(
@@ -797,6 +852,26 @@ fn param(cell: Cell<'_>) -> Value {
 /// The R0 tags SUMMARY counts, 0 (SUMMARY itself) through [`table::LAST`].
 pub(crate) const TAG_COUNT: usize = table::LAST as usize + 1;
 
+/// SDK rows own ordinary byte vectors; adopt every byte value into wiping custody on drop.
+struct Values(Vec<Value>);
+impl Drop for Values {
+    fn drop(&mut self) {
+        for value in &mut self.0 {
+            if let Value::Bytes(bytes) = value {
+                drop(SecureVec::from(std::mem::take(bytes)));
+            }
+        }
+    }
+}
+struct Rows(Vec<Row>);
+impl Drop for Rows {
+    fn drop(&mut self) {
+        for row in self.0.drain(..) {
+            drop(Values(row.unwrap()));
+        }
+    }
+}
+
 /// One conversion pass: what it emitted per tag and per legacy table, and the digest.
 struct Pass<'a> {
     crypto: &'a dyn Crypto,
@@ -823,6 +898,8 @@ impl Pass<'_> {
     }
 
     async fn emit(&mut self, c: &mut Conn, key: Vec<u8>, value: Vec<u8>) -> Result<(), String> {
+        let key = SecureVec::from(key);
+        let value = SecureVec::from(value);
         #[cfg(test)]
         if self.write && SKIP.with(|s| s.replace(false)) {
             return Ok(());
@@ -833,7 +910,7 @@ impl Pass<'_> {
             None => self.heads += 1,
         }
         let mut row = std::mem::take(&mut self.digest);
-        for part in [&key, &value] {
+        for part in [key.as_slice(), value.as_slice()] {
             row.extend_from_slice(&(part.len() as u64).to_le_bytes());
             row.extend_from_slice(part);
         }
@@ -865,14 +942,17 @@ impl Pass<'_> {
             );
             let rows: Vec<Row> = c.exec(sql, params).await.map_err(lost)?;
             let full = rows.len() == PAGE;
-            for (index, row) in rows.into_iter().enumerate() {
-                let mut values = row.unwrap();
-                let (key, value) = encode(spec, &values)?;
+            let mut rows = Rows(rows);
+            rows.0.reverse();
+            let mut index = 0;
+            while let Some(row) = rows.0.pop() {
+                let values = Values(row.unwrap());
+                let (key, value) = encode(spec, &values.0)?;
                 if index + 1 == PAGE {
-                    values.truncate(n);
-                    after = Some(values);
+                    after = Some(values.0[..n].to_vec());
                 }
                 self.emit(c, key, value).await?;
+                index += 1;
             }
             if !full {
                 return Ok(());
@@ -907,15 +987,18 @@ impl Pass<'_> {
             );
             let rows: Vec<Row> = c.exec(sql, params).await.map_err(lost)?;
             let full = rows.len() == PAGE;
-            for (index, row) in rows.into_iter().enumerate() {
-                let mut values = row.unwrap();
-                let (key, value) = table.encode(&values)?;
+            let mut rows = Rows(rows);
+            rows.0.reverse();
+            let mut index = 0;
+            while let Some(row) = rows.0.pop() {
+                let values = Values(row.unwrap());
+                let (key, value) = table.encode(&values.0)?;
                 if index + 1 == PAGE {
-                    values.truncate(n);
-                    after = Some(values);
+                    after = Some(values.0[..n].to_vec());
                 }
                 self.per_table[at] += 1;
                 self.emit(c, key, value).await?;
+                index += 1;
             }
             if !full {
                 return Ok(());
@@ -938,6 +1021,12 @@ impl Pass<'_> {
 /// One core-kind table row's R0 key and value.
 fn encode(spec: &Spec, values: &[Value]) -> Result<(Vec<u8>, Vec<u8>), String> {
     let n = spec.order_len();
+    if values.len() != spec.select.split(',').count() {
+        return Err(format!(
+            "UNKNOWN: a `{}` row has an unexpected column count",
+            spec.table
+        ));
+    }
     let unknown = || {
         // The row's first key column (an id, a sub or a seq; never a secret).
         let id = match values.first() {
@@ -997,9 +1086,9 @@ async fn convert(
         summary.extend([int(read), int(emitted), Cell::Int(0)]);
     }
     summary.extend([Cell::Int(0), Cell::Int(0), Cell::Blob(&digest)]);
-    let value = cells::value(&summary);
+    let value = SecureVec::from(cells::value(&summary));
     drop(summary);
-    let key = cells::key(table::SUMMARY, &[]);
+    let key = SecureVec::from(cells::key(table::SUMMARY, &[]));
     put_import(&mut tx, crypto, key, value).await?;
     tx.exec_drop(MARK, (facts(crypto)?,)).await.map_err(lost)?;
     boundary("commit")?;
@@ -1024,14 +1113,14 @@ async fn verify(
             .query_first(format!("SELECT COUNT(*) FROM {SAVED}{}", spec.table))
             .await
             .map_err(lost)?;
-        source[usize::from(spec.tag)] = rows.unwrap_or_default();
+        source[usize::from(spec.tag)] = authoritative(rows)?;
     }
     for (table, &held) in tables.iter().zip(&pass.per_table) {
         let rows: u64 = c
             .query_first(format!("SELECT COUNT(*) FROM {SAVED}{}", table.name))
             .await
             .map_err(lost)?
-            .unwrap_or_default();
+            .ok_or_else(missing_count)?;
         if rows != held {
             return Err(refuse(format!(
                 "the 1.5.5 table `{}` holds {rows} rows and {held} were copied",
@@ -1070,9 +1159,14 @@ async fn verify(
             .await
             .map_err(lost)?;
         let full = page.len() == PAGE;
+        let page: Vec<_> = page
+            .into_iter()
+            .map(|(hash, key, value)| (hash, SecureVec::from(key), SecureVec::from(value)))
+            .collect();
         for (hash, key, value) in page {
             seen += 1;
-            if derive(c, &key, tables).await?.as_deref() != Some(value.as_slice()) {
+            let derived = derive(c, &key, tables).await?.map(SecureVec::from);
+            if derived.as_deref() != Some(value.as_slice()) {
                 let tag = usize::from(key.first().copied().unwrap_or(0));
                 return Err(refuse(format!(
                     "an IMPORT row of R0 table {} is not what its source row reads",
@@ -1131,13 +1225,19 @@ async fn derive(c: &mut Conn, key: &[u8], tables: &[Legacy]) -> Result<Option<Ve
             .await
             .map_err(lost)?;
         return match row {
-            Some(row) => Ok(Some(table.encode(&row.unwrap())?.1)),
+            Some(row) => {
+                let values = Values(row.unwrap());
+                Ok(Some(table.encode(&values.0)?.1))
+            }
             None => Ok(None),
         };
     }
     let Some(spec) = SPECS.iter().find(|s| s.tag == tag) else {
         return Ok(None);
     };
+    if primary.len() != spec.keys {
+        return Ok(None);
+    }
     let n = spec.order_len();
     let (filter, params) = if spec.keys == 0 {
         (String::new(), Params::Empty)
@@ -1155,7 +1255,10 @@ async fn derive(c: &mut Conn, key: &[u8], tables: &[Legacy]) -> Result<Option<Ve
         .await
         .map_err(lost)?;
     match row {
-        Some(row) => Ok(Some(encode(spec, &row.unwrap())?.1)),
+        Some(row) => {
+            let values = Values(row.unwrap());
+            Ok(Some(encode(spec, &values.0)?.1))
+        }
         None => Ok(None),
     }
 }
@@ -1171,17 +1274,20 @@ fn digest_lost() -> String {
 async fn put_import(
     c: &mut Conn,
     crypto: &dyn Crypto,
-    key: Vec<u8>,
-    value: Vec<u8>,
+    key: SecureVec,
+    value: SecureVec,
 ) -> Result<(), String> {
     let mut address = IMPORT_NS.to_vec();
     address.extend_from_slice(&key);
     let hash = crypto
         .digest(Hash::Sha256, &address)
         .map_err(|_| digest_lost())?;
-    c.exec_drop(PUT, (IMPORT_NS.to_vec(), hash.as_slice(), key, value))
-        .await
-        .map_err(lost)
+    c.exec_drop(
+        PUT,
+        (IMPORT_NS, hash.as_slice(), key.as_slice(), value.as_slice()),
+    )
+    .await
+    .map_err(lost)
 }
 
 /// A refusal of the data step as the plugin answer it is (IF §7.2): its word says which. A lost server is a

@@ -324,3 +324,186 @@ fn failed_session_stays_unknown_without_candidate_effect() {
         assert_eq!(image(&db), before);
     });
 }
+
+#[test]
+fn ordinary_commit_read_clock_and_scan_pages_agree() {
+    let Some(url) = server() else { return };
+    let db = empty_database(&url, "ordinary_engine");
+    run(async {
+        let mut conn = connection(&db, None).await;
+        let committed = answer(&mut conn, &candidate(b"payload", true, 1)).await;
+        assert_eq!(committed.code, wire::COMMIT_APPLIED);
+
+        let mut out = Reply::new();
+        engine::clock(&mut conn, &facts(), facts().dataset, &mut out)
+            .await
+            .unwrap();
+        let mut records = Records::new(out.as_bytes());
+        let record = records.next_rec().unwrap().unwrap();
+        assert_eq!(record.tag, wire::tag::CLOCK);
+        let clock = record.pod::<wire::ClockRec>().unwrap();
+        assert_eq!(clock.authority, facts().clock_authority);
+        assert!(clock.observed_at > 0);
+        assert!(records.next_rec().is_none());
+
+        let mut request = Reply::new();
+        request
+            .put_pod(
+                wire::tag::READ_HEAD,
+                &wire::ReadHead {
+                    dataset: facts().dataset,
+                    guard: wire::TimeGuard {
+                        flags: 0,
+                        _r: 0,
+                        not_before: 0,
+                        before: 0,
+                    },
+                },
+            )
+            .unwrap();
+        for key in [b"large".as_slice(), b"absent", b"first", b"large"] {
+            request
+                .put_pod_tail(
+                    wire::tag::ADDRESS,
+                    &wire::AddressRec { namespace: [4; 16] },
+                    key,
+                )
+                .unwrap();
+        }
+        let request = engine::ReadReq::decode(request.as_bytes(), usize::MAX).unwrap();
+        let mut out = Reply::new();
+        engine::read(&mut conn, &LocalCrypto, &facts(), &request, &mut out)
+            .await
+            .unwrap();
+        let mut records = Records::new(out.as_bytes());
+        let record = records.next_rec().unwrap().unwrap();
+        assert_eq!(record.tag, wire::tag::READ_DONE);
+        let done = record.pod::<wire::ReadDone>().unwrap();
+        assert_eq!(done.code, wire::READ_VALUES);
+        assert_eq!(done.authority, facts().clock_authority);
+        assert!(done.observed_at > 0);
+        for expected in [
+            Some(b"payload".as_slice()),
+            None,
+            Some(b"small".as_slice()),
+            Some(b"payload".as_slice()),
+        ] {
+            let record = records.next_rec().unwrap().unwrap();
+            assert_eq!(record.tag, wire::tag::VALUE);
+            let (value, bytes) = record.pod_tail::<wire::ValueRec>().unwrap();
+            assert_eq!(value.found, u32::from(expected.is_some()));
+            assert_eq!(bytes, expected.unwrap_or_default());
+        }
+        assert!(records.next_rec().is_none());
+
+        let mut generation = 0;
+        let mut after: Option<Vec<u8>> = None;
+        for (index, (key, value)) in [
+            (b"first".as_slice(), b"small".as_slice()),
+            (b"large".as_slice(), b"payload".as_slice()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut request = Reply::new();
+            request
+                .put_pod(
+                    wire::tag::SCAN_HEAD,
+                    &wire::ScanHead {
+                        dataset: facts().dataset,
+                        namespace: [4; 16],
+                        flags: if after.is_some() {
+                            wire::SCAN_FLAG_AFTER | wire::SCAN_FLAG_GENERATION
+                        } else {
+                            0
+                        },
+                        max_rows: 1,
+                        max_bytes: 1024,
+                        generation,
+                    },
+                )
+                .unwrap();
+            request.put(wire::tag::SCAN_PREFIX, b"").unwrap();
+            if let Some(after) = &after {
+                request.put(wire::tag::SCAN_AFTER, after).unwrap();
+            }
+            let request = engine::ScanReq::decode(request.as_bytes(), usize::MAX).unwrap();
+            let mut out = Reply::new();
+            engine::scan(&mut conn, &LocalCrypto, &facts(), &request, &mut out)
+                .await
+                .unwrap();
+            let mut records = Records::new(out.as_bytes());
+            let record = records.next_rec().unwrap().unwrap();
+            assert_eq!(record.tag, wire::tag::SCAN_DONE);
+            let done = record.pod::<wire::ScanDone>().unwrap();
+            assert_eq!(done.code, wire::SCAN_PAGE);
+            if index == 0 {
+                generation = done.generation;
+            } else {
+                assert_eq!(done.generation, generation);
+            }
+            assert_eq!(
+                done.continuation,
+                if index == 0 {
+                    wire::SCAN_CONTINUE
+                } else {
+                    wire::SCAN_EXHAUSTED
+                }
+            );
+            let record = records.next_rec().unwrap().unwrap();
+            assert_eq!(record.tag, wire::tag::ROW);
+            let (row, bytes) = record.pod_tail::<wire::RowRec>().unwrap();
+            assert_eq!(row.key_len as usize, key.len());
+            assert_eq!(&bytes[..key.len()], key);
+            assert_eq!(&bytes[key.len()..], value);
+            if index == 0 {
+                let next = records.next_rec().unwrap().unwrap();
+                assert_eq!(next.tag, wire::tag::NEXT);
+                assert_eq!(next.body, key);
+                after = Some(next.body.to_vec());
+            }
+            assert!(records.next_rec().is_none());
+        }
+    });
+}
+
+#[test]
+fn point_mutation_refuses_mismatched_stored_identity_without_changing_rows() {
+    let Some(url) = server() else { return };
+    let db = empty_database(&url, "ordinary_identity");
+    run(async {
+        let mut conn = connection(&db, None).await;
+        assert_eq!(
+            answer(&mut conn, &candidate(b"original", false, 1))
+                .await
+                .code,
+            wire::COMMIT_APPLIED
+        );
+        // Model an accidentally corrupted key while retaining the original address index.
+        raw(&db)
+            .query_drop(
+                "UPDATE busbar_v4_records SET raw_key=X'6f74686572' WHERE raw_key=X'6c61726765'",
+            )
+            .unwrap();
+        let before = image(&db);
+        let mut out = Reply::new();
+        assert!(engine::commit(
+            &mut conn,
+            &LocalCrypto,
+            &facts(),
+            &candidate(b"replacement", true, 2),
+            &mut out
+        )
+        .await
+        .is_err());
+        assert!(out.as_bytes().is_empty());
+        // Drain the transaction's deferred rollback before inspecting through another connection.
+        let ready: Option<u64> = conn.query_first("SELECT 1").await.unwrap();
+        assert_eq!(ready, Some(1));
+        assert_eq!(
+            image(&db),
+            before,
+            "the corrupt row and all preceding candidate effects must remain unchanged"
+        );
+    });
+}
