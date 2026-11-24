@@ -867,7 +867,7 @@ struct Rows(Vec<Row>);
 impl Drop for Rows {
     fn drop(&mut self) {
         for row in self.0.drain(..) {
-            drop(Values(row.unwrap()));
+            crate::wire::wipe_row(row);
         }
     }
 }

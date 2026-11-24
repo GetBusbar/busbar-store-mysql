@@ -190,6 +190,12 @@ root password (default `busbar`). The root account must be able to create siblin
 and grant the store user access. For a TLS connection set `BUSBAR_TEST_MYSQL_CA_FILE` to the
 PEM CA bundle and configure a server certificate valid for the URL host.
 
+The independent fixture driver uses plaintext on a literal loopback IP to create and inspect test
+data. If the plugin URL explicitly requires TLS, supply a separate `BUSBAR_TEST_MYSQL_OBSERVER_URL`
+with `ssl-mode=DISABLED` for that driver. The observer must reach the same MySQL instance and
+have access to the test databases. The plugin keeps the transport mode and trust configuration
+from `BUSBAR_TEST_MYSQL_V4_URL`.
+
 ```bash
 cargo test --workspace --locked
 ```
@@ -215,7 +221,8 @@ authoritative time, and a commit's time guard is judged against it inside the co
 Host-owned pool and socket options listed above are now explicitly refused instead of being
 silently ineffective. Invalid packet-size settings and compression levels outside 0–9 are
 refused. Incoming results are bounded to 1,000,000 rows and 256 MiB of row payload per statement,
-one result set per statement, and a bounded run of MariaDB progress packets. Without an explicit packet-size setting,
+one result set per statement, and a bounded run of MariaDB progress packets. The client also limits
+column metadata and the estimated storage for retained rows to 256 MiB per statement. Without an explicit packet-size setting,
 the client advertises 64 MiB in its handshake; that is not an observed server request limit. Exceeding these bounds discards the
 connection instead of permitting unbounded allocation. A pre-Unix-epoch system clock is an
 error rather than a zero timestamp. Transient credential parameter and packet copies are wiped.

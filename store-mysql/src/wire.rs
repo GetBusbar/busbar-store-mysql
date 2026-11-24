@@ -54,6 +54,9 @@ const INIT_BATCH: &str = "SET SESSION sql_mode = CONCAT(@@sql_mode, ',STRICT_ALL
 const MAX_COLUMNS: usize = 4096;
 const MAX_RESULT_ROWS: usize = 1_000_000;
 const MAX_RESULT_BYTES: usize = 256 * 1024 * 1024;
+/// In addition to the row-payload budget, column definitions plus retained Row/Option<Value>
+/// structures share a 256 MiB per-statement budget. Streamed/discarded rows add no retained cost.
+const MAX_RESULT_STORAGE: usize = 256 * 1024 * 1024;
 /// A full three-byte MySQL frame length signals a continuation frame.
 const MAX_FRAME_BODY: usize = 0xff_ffff;
 const FRAME_HEADER: usize = 4;
@@ -81,34 +84,8 @@ const DECLINED_TLS: &str = "BUSBAR-3142: the mysql server does not offer TLS, an
 #[derive(Eq, PartialEq, Clone)]
 pub(crate) struct MySqlError {
     pub(crate) state: [u8; 5],
-    pub(crate) message: String,
+    pub(crate) message: &'static str,
     pub(crate) code: u16,
-}
-
-impl MySqlError {
-    /// The server's text with any stored or offered VALUE left out: a duplicate entry names the key it hit, an
-    /// incorrect-value error the column.
-    fn write_rendered(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.code {
-            ER_DUP_ENTRY => match self
-                .message
-                .strip_suffix('\'')
-                .and_then(|m| m.rfind('\'').map(|at| &m[at + 1..]))
-            {
-                Some(key) => write!(f, "duplicate {key}"),
-                None => f.write_str("duplicate key"),
-            },
-            1292 | 1366 => match self.message.rfind(" for column ") {
-                Some(at) => {
-                    let column = &self.message[at + " for column ".len()..];
-                    let column = column.split(" at row ").next().unwrap_or(column);
-                    write!(f, "invalid value for column {column}")
-                }
-                None => f.write_str("invalid value"),
-            },
-            _ => f.write_str(&self.message),
-        }
-    }
 }
 
 impl fmt::Display for MySqlError {
@@ -119,7 +96,7 @@ impl fmt::Display for MySqlError {
             self.code,
             String::from_utf8_lossy(&self.state)
         )?;
-        self.write_rendered(f)
+        f.write_str(self.message)
     }
 }
 
@@ -412,17 +389,30 @@ fn parse_err(payload: &[u8]) -> Option<MySqlError> {
     if code == 0xffff {
         return None;
     }
-    let (state, message) = match payload.get(3) {
-        Some(b'#') => {
-            let mut state = [0u8; 5];
-            state.copy_from_slice(payload.get(4..9).unwrap_or(b"HY000"));
-            (state, payload.get(9..).unwrap_or_default())
-        }
-        _ => (*b"HY000", payload.get(3..).unwrap_or_default()),
+    let state = payload
+        .get(4..9)
+        .filter(|_| payload.get(3) == Some(&b'#'))
+        .filter(|state| {
+            state
+                .iter()
+                .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+        })
+        .and_then(|state| <[u8; 5]>::try_from(state).ok())
+        .unwrap_or(*b"HY000");
+    let text = payload
+        .get(if payload.get(3) == Some(&b'#') { 9 } else { 3 }..)
+        .unwrap_or_default();
+    let message = match code {
+        ER_DUP_ENTRY if text.ends_with(b" for key 'PRIMARY'") => "duplicate PRIMARY",
+        ER_DUP_ENTRY => "duplicate key",
+        1292 | 1366 => "invalid value",
+        ER_LOCK_WAIT_TIMEOUT => "lock wait timeout",
+        ER_LOCK_DEADLOCK => "deadlock",
+        _ => "server error",
     };
     Some(MySqlError {
         state,
-        message: String::from_utf8_lossy(message).into_owned(),
+        message,
         code,
     })
 }
@@ -430,13 +420,14 @@ fn parse_err(payload: &[u8]) -> Option<MySqlError> {
 /// An OK packet's status flags (the packet starts `0x00`).
 fn ok_status(payload: &[u8]) -> Result<StatusFlags> {
     let bad = || Error::Protocol("a malformed OK packet");
+    if payload.first() != Some(&0x00) {
+        return Err(bad());
+    }
     let (_, a) = lenenc(payload.get(1..).ok_or_else(bad)?).ok_or_else(bad)?;
     let (_, b) = lenenc(payload.get(1 + a..).ok_or_else(bad)?).ok_or_else(bad)?;
     let at = 1 + a + b;
-    let bytes = payload.get(at..at + 2).ok_or_else(bad)?;
-    Ok(StatusFlags::from_bits_truncate(u16::from_le_bytes([
-        bytes[0], bytes[1],
-    ])))
+    let bytes = payload.get(at..at + 4).ok_or_else(bad)?;
+    single_result_status(u16::from_le_bytes([bytes[0], bytes[1]]))
 }
 
 /// In a text result, 0xfe also starts an eight-byte length. Only the shorter packet is EOF.
@@ -446,9 +437,18 @@ fn is_eof(payload: &[u8]) -> bool {
 
 /// An EOF packet's status flags (`0xfe`, warnings u16, status u16).
 fn eof_status(payload: &[u8]) -> Result<StatusFlags> {
-    Ok(payload.get(3..5).map_or(StatusFlags::empty(), |b| {
-        StatusFlags::from_bits_truncate(u16::from_le_bytes([b[0], b[1]]))
-    }))
+    if payload.len() != 5 || payload.first() != Some(&0xfe) {
+        return Err(Error::Protocol("a malformed PROTOCOL_41 EOF packet"));
+    }
+    single_result_status(u16::from_le_bytes([payload[3], payload[4]]))
+}
+
+fn single_result_status(bits: u16) -> Result<StatusFlags> {
+    let status = StatusFlags::from_bits_truncate(bits);
+    if status.contains(StatusFlags::SERVER_MORE_RESULTS_EXISTS) {
+        return Err(Error::Protocol("an unexpected further result set"));
+    }
+    Ok(status)
 }
 
 /// A text-protocol value as the binary protocol would have typed it: an integer column is an `Int` (or a `UInt`
@@ -482,7 +482,10 @@ fn typed(column: &Column, bytes: RawBytes<'_, LenEnc>) -> Value {
 fn account_result_bytes(current: usize, extra: usize) -> Result<usize> {
     current
         .checked_add(extra)
-        .ok_or(Error::Protocol("a result set over the client's limit"))
+        .filter(|&total| total <= MAX_RESULT_STORAGE)
+        .ok_or(Error::Protocol(
+            "result metadata or retained row structures over the client's limit",
+        ))
 }
 
 fn retained_row_cost(columns: usize) -> Result<usize> {
@@ -492,10 +495,55 @@ fn retained_row_cost(columns: usize) -> Result<usize> {
         .ok_or(Error::Protocol("a result set over the client's limit"))
 }
 
+/// Raw byte fields retain their original allocations and enter SDK wiping custody on drop.
+struct RawValues(Vec<Option<Value>>);
+impl Drop for RawValues {
+    fn drop(&mut self) {
+        for value in self.0.iter_mut().flatten() {
+            if let Value::Bytes(bytes) = value {
+                drop(SecureVec::from(std::mem::take(bytes)));
+            }
+        }
+    }
+}
+
+/// Dispose of a complete or partially taken native row without requiring every field to be present.
+pub(crate) fn wipe_row(row: Row) {
+    drop(RawValues(row.unwrap_raw()));
+}
+
+struct RawRows(Vec<Row>);
+impl Drop for RawRows {
+    fn drop(&mut self) {
+        for row in self.0.drain(..) {
+            wipe_row(row);
+        }
+    }
+}
+
+struct RemainingRows(std::vec::IntoIter<Row>);
+impl Iterator for RemainingRows {
+    type Item = Row;
+    fn next(&mut self) -> Option<Row> {
+        self.0.next()
+    }
+}
+impl Drop for RemainingRows {
+    fn drop(&mut self) {
+        for row in self.0.by_ref() {
+            wipe_row(row);
+        }
+    }
+}
+
+fn convert_rows<T: FromRow>(rows: Vec<Row>) -> Result<Vec<T>> {
+    RemainingRows(rows.into_iter()).map(convert::<T>).collect()
+}
+
 /// Validate every text field against its packet, including fields in a row the caller discards.
 fn parse_row(payload: &[u8], columns: &Arc<[Column]>, keep: bool) -> Result<Option<Row>> {
     let mut input = ParseBuf(payload);
-    let mut values = keep.then(|| Vec::with_capacity(columns.len()));
+    let mut values = keep.then(|| RawValues(Vec::with_capacity(columns.len())));
     for column in columns.iter() {
         let bytes = if input.0.first() == Some(&0xfb) {
             input.skip(1);
@@ -508,15 +556,25 @@ fn parse_row(payload: &[u8], columns: &Arc<[Column]>, keep: bool) -> Result<Opti
             )
         };
         if let Some(values) = &mut values {
-            values.push(bytes.map_or(Value::NULL, |bytes| typed(column, bytes)));
+            values.0.push(Some(
+                bytes.map_or(Value::NULL, |bytes| typed(column, bytes)),
+            ));
         }
     }
-    Ok(values.map(|values| mysql_common::row::new_row(values, Arc::clone(columns))))
+    if !input.0.is_empty() {
+        return Err(Error::Protocol("trailing fields in a result row"));
+    }
+    Ok(values.map(|mut values| {
+        mysql_common::row::new_row_raw(std::mem::take(&mut values.0), Arc::clone(columns))
+    }))
 }
 
 /// `row` as `T`; a value that does not convert is named by type only.
 fn convert<T: FromRow>(row: Row) -> Result<T> {
-    from_row_opt(row).map_err(|_| Error::Row(std::any::type_name::<T>()))
+    from_row_opt(row).map_err(|error| {
+        wipe_row(error.0);
+        Error::Row(std::any::type_name::<T>())
+    })
 }
 
 // ---- the connection ----
@@ -644,7 +702,7 @@ impl Conn {
     async fn reset(&mut self) -> Result<()> {
         self.command(COM_RESET_CONNECTION, &[]).await?;
         let packet = self.read_packet().await?;
-        self.sess.status = ok_status(&packet)?;
+        self.sess.status = ok_status(&packet).inspect_err(|_| self.broken = true)?;
         self.initialize().await
     }
 
@@ -814,7 +872,11 @@ impl Conn {
                         self.sess.status = StatusFlags::empty();
                         return Err(Error::MySql(e));
                     }
-                    None => continue,
+                    None if payload.get(1..3) == Some(&[0xff, 0xff]) => continue,
+                    None => {
+                        self.broken = true;
+                        return Err(Error::Protocol("a malformed ERR packet"));
+                    }
                 },
                 Some(_) => return Ok(()),
             }
@@ -1047,7 +1109,7 @@ impl Conn {
             let payload = self.read_packet().await?;
             match (self.sess.plugin, payload[0]) {
                 (_, 0x00) => {
-                    self.sess.status = ok_status(&payload)?;
+                    self.sess.status = ok_status(&payload).inspect_err(|_| self.broken = true)?;
                     return Ok(());
                 }
                 (Plug::Sha2, 0x01) => match payload.get(1) {
@@ -1154,10 +1216,22 @@ impl Conn {
 
     /// Drain and validate the whole result, retaining at most the rows requested by the caller.
     async fn read_result(&mut self, keep: usize) -> Result<Vec<Row>> {
+        let was_broken = self.broken;
+        // Cancellation leaves an incomplete result on the stream, so presume it unusable until
+        // the full result or a native server ERR has been consumed.
+        self.broken = true;
+        let result = self.read_result_inner(keep).await;
+        if result.is_ok() || matches!(&result, Err(Error::MySql(_))) {
+            self.broken = was_broken;
+        }
+        result
+    }
+
+    async fn read_result_inner(&mut self, keep: usize) -> Result<Vec<Row>> {
         let mut packet = self.read_packet().await?;
         match packet[0] {
             0x00 => {
-                self.sess.status = ok_status(&packet)?;
+                self.sess.status = ok_status(&packet).inspect_err(|_| self.broken = true)?;
                 return Ok(Vec::new());
             }
             0xfb => {
@@ -1167,19 +1241,27 @@ impl Conn {
             _ => {}
         }
         let count = match lenenc(&packet) {
-            Some((n, _)) if n > 0 && n <= MAX_COLUMNS as u64 => usize::try_from(n).unwrap_or(0),
+            Some((n, used)) if used == packet.len() && n > 0 && n <= MAX_COLUMNS as u64 => {
+                usize::try_from(n).unwrap_or(0)
+            }
             _ => {
                 self.broken = true;
                 return Err(Error::Protocol("a malformed result set header"));
             }
         };
+        let mut storage = account_result_bytes(0, count * std::mem::size_of::<Column>())?;
         let mut columns = Vec::with_capacity(count);
         for _ in 0..count {
             self.read_packet_into(&mut packet).await?;
-            let column: Column = ParseBuf(&packet[..]).parse(()).map_err(|_| {
+            storage = account_result_bytes(storage, packet.len())?;
+            let mut input = ParseBuf(&packet[..]);
+            let column: Column = input.parse(()).map_err(|_| {
                 self.broken = true;
                 Error::Protocol("a malformed column definition")
             })?;
+            if !input.0.is_empty() {
+                return Err(Error::Protocol("trailing fields in a column definition"));
+            }
             columns.push(column);
         }
         self.read_packet_into(&mut packet).await?;
@@ -1187,8 +1269,10 @@ impl Conn {
             self.broken = true;
             return Err(Error::Protocol("a column list not closed by EOF"));
         }
+        self.sess.status = eof_status(&packet)?;
         let columns: Arc<[Column]> = columns.into();
-        let mut rows = Vec::new();
+        let row_cost = retained_row_cost(columns.len())?;
+        let mut rows = RawRows(Vec::new());
         let (mut bytes, mut count) = (0usize, 0usize);
         loop {
             self.read_packet_into(&mut packet).await?;
@@ -1202,20 +1286,18 @@ impl Conn {
                 self.broken = true;
                 return Err(Error::Protocol("a result set over the client's limit"));
             }
-            if let Some(row) = parse_row(&packet, &columns, rows.len() < keep)? {
-                rows.push(row);
+            let retain = rows.0.len() < keep;
+            if retain {
+                storage = account_result_bytes(storage, row_cost)?;
+                rows.0
+                    .try_reserve_exact(1)
+                    .map_err(|_| allocation(busbar_plugin_abi::secure::Overflow))?;
+            }
+            if let Some(row) = parse_row(&packet, &columns, retain)? {
+                rows.0.push(row);
             }
         }
-        if self
-            .sess
-            .status
-            .contains(StatusFlags::SERVER_MORE_RESULTS_EXISTS)
-        {
-            // This client never asks for a multi-result statement.
-            self.broken = true;
-            return Err(Error::Protocol("an unexpected further result set"));
-        }
-        Ok(rows)
+        Ok(std::mem::take(&mut rows.0))
     }
 
     async fn query_rows(&mut self, sql: impl AsRef<[u8]>, keep: usize) -> Result<Vec<Row>> {
@@ -1227,7 +1309,7 @@ impl Conn {
         self.settle().await?;
         self.command(COM_PING, &[]).await?;
         let packet = self.read_packet().await?;
-        self.sess.status = ok_status(&packet)?;
+        self.sess.status = ok_status(&packet).inspect_err(|_| self.broken = true)?;
         Ok(())
     }
 
@@ -1235,7 +1317,7 @@ impl Conn {
         let rows = self
             .query_rows(sql.as_ref().as_bytes(), MAX_RESULT_ROWS)
             .await?;
-        rows.into_iter().map(convert::<T>).collect()
+        convert_rows(rows)
     }
 
     pub(crate) async fn query_first<T: FromRow>(
@@ -1243,7 +1325,10 @@ impl Conn {
         sql: impl AsRef<str>,
     ) -> Result<Option<T>> {
         let rows = self.query_rows(sql.as_ref().as_bytes(), 1).await?;
-        rows.into_iter().next().map(convert::<T>).transpose()
+        RemainingRows(rows.into_iter())
+            .next()
+            .map(convert::<T>)
+            .transpose()
     }
 
     pub(crate) async fn query_drop(&mut self, sql: impl AsRef<str>) -> Result<()> {
@@ -1270,7 +1355,7 @@ impl Conn {
         let rows = self
             .exec_rows(sql.as_ref(), params.into(), MAX_RESULT_ROWS)
             .await?;
-        rows.into_iter().map(convert::<T>).collect()
+        convert_rows(rows)
     }
 
     pub(crate) async fn exec_first<T: FromRow>(
@@ -1279,7 +1364,10 @@ impl Conn {
         params: impl Into<Params>,
     ) -> Result<Option<T>> {
         let rows = self.exec_rows(sql.as_ref(), params.into(), 1).await?;
-        rows.into_iter().next().map(convert::<T>).transpose()
+        RemainingRows(rows.into_iter())
+            .next()
+            .map(convert::<T>)
+            .transpose()
     }
 
     pub(crate) async fn exec_drop(
@@ -1522,7 +1610,7 @@ mod tests {
         assert!(parse_err(&[0xff, 0xff, 0xff, 1, 2]).is_none());
         // Without a SQLSTATE marker the state is HY000.
         let e = parse_err(&[0xff, 0x01, 0x00, b'x']).unwrap();
-        assert_eq!((&e.state, e.message.as_str()), (b"HY000", "x"));
+        assert_eq!((&e.state, e.message), (b"HY000", "server error"));
     }
 
     #[test]

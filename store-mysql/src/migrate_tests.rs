@@ -99,26 +99,73 @@ fn server() -> Option<String> {
     }
 }
 
-fn fixture_options(url: &str, _observer: Option<&str>) -> Result<mysql::Opts, &'static str> {
-    // The independent SQL driver does not implement the SDK's RSA pin option.
-    let (base, query) = url.split_once('?').unwrap_or((url, ""));
-    let query = query
-        .split('&')
-        .filter(|pair| {
-            !pair.is_empty() && pair.split('=').next() != Some("server_public_key_sha256")
+/// The independent mysql driver has no TLS backend in this fixture. Its plaintext
+/// connection is restricted to literal loopback IPs. Omitted mode retains the existing
+/// local fixture convention; the plugin connection still uses its own verified TLS.
+/// Explicit plugin verification requires a separately opted-in plaintext observer URL.
+fn fixture_options(url: &str, observer: Option<&str>) -> Result<mysql::Opts, &'static str> {
+    const INVALID: &str = "invalid MySQL fixture configuration";
+    let plugin = url::Url::parse(url).map_err(|_| INVALID)?;
+    let mut selected = url::Url::parse(observer.unwrap_or(url)).map_err(|_| INVALID)?;
+    let loopback = selected
+        .host_str()
+        .and_then(|host| {
+            host.trim_start_matches('[')
+                .trim_end_matches(']')
+                .parse::<std::net::IpAddr>()
+                .ok()
         })
-        .collect::<Vec<_>>()
-        .join("&");
-    let url = if query.is_empty() {
-        base.to_owned()
-    } else {
-        format!("{base}?{query}")
-    };
-    mysql::Opts::from_url(&url).map_err(|_| "invalid MySQL fixture configuration")
+        .is_some_and(|ip| ip.is_loopback());
+    if !loopback {
+        return Err("the plaintext MySQL fixture observer requires a literal loopback IP");
+    }
+    let mut disabled = false;
+    let mut kept = Vec::new();
+    for (key, value) in selected.query_pairs() {
+        if ["ssl-mode", "ssl_mode", "sslmode"]
+            .iter()
+            .any(|mode| key.eq_ignore_ascii_case(mode))
+        {
+            if !value.eq_ignore_ascii_case("DISABLED") {
+                return Err("verified plugin fixtures require a separate explicitly DISABLED BUSBAR_TEST_MYSQL_OBSERVER_URL");
+            }
+            disabled = true;
+        } else if [
+            "socket", "host", "port", "user", "pass", "password", "db_name",
+        ]
+        .iter()
+        .any(|name| key.eq_ignore_ascii_case(name))
+        {
+            return Err("MySQL fixture address, identity and database must be set in the URL authority and path");
+        } else if key != "server_public_key_sha256" {
+            kept.push((key.into_owned(), value.into_owned()));
+        }
+    }
+    if observer.is_some() && !disabled {
+        return Err("BUSBAR_TEST_MYSQL_OBSERVER_URL must explicitly set ssl-mode=DISABLED");
+    }
+    selected.set_path(plugin.path());
+    selected.set_query(None);
+    if !kept.is_empty() {
+        selected.query_pairs_mut().extend_pairs(kept);
+    }
+    let options = mysql::Opts::from_url(selected.as_str()).map_err(|_| INVALID)?;
+    if options.get_socket().is_some()
+        || !options
+            .get_ip_or_hostname()
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+    {
+        return Err("the plaintext MySQL fixture observer requires loopback TCP");
+    }
+    Ok(mysql::OptsBuilder::from_opts(options)
+        .prefer_socket(false)
+        .into())
 }
 
 fn raw_options(url: &str) -> mysql::Opts {
-    fixture_options(url, None).unwrap()
+    let observer = std::env::var("BUSBAR_TEST_MYSQL_OBSERVER_URL").ok();
+    fixture_options(url, observer.as_deref()).unwrap_or_else(|message| panic!("{message}"))
 }
 
 /// The store's own user, through the independent driver (a 1.5.5 node's connection).
@@ -139,9 +186,10 @@ fn observer(url: &str) -> mysql::Conn {
 /// A new empty database beside the dedicated one, granted to the store's user; its URL.
 fn database(url: &str, tag: &str) -> String {
     let name = format!("busbar_mig_{tag}_{}", std::process::id());
-    let user = raw_options(url)
-        .get_user()
-        .unwrap_or("busbar")
+    let user = Opts::parse(url)
+        .unwrap_or_else(|_| panic!("invalid plugin fixture configuration"))
+        .user
+        .unwrap_or_else(|| "busbar".into())
         .replace('\'', "''");
     let mut admin = observer(url);
     admin
@@ -1091,6 +1139,7 @@ fn raw_fixture_options_do_not_downgrade_explicit_verification() {
         );
     }
     assert!(fixture_options("mysql://u:p@192.0.2.1/db?ssl-mode=DISABLED", None).is_err());
+    assert!(fixture_options("mysql://u:p@localhost/db?ssl-mode=DISABLED", None).is_err());
 }
 
 #[test]
@@ -1104,7 +1153,29 @@ fn a_separate_plaintext_observer_preserves_the_selected_plugin_database() {
     assert_eq!(options.get_tcp_port(), 3307);
     assert!(fixture_options(
         "mysql://u:p@127.0.0.1/db?ssl-mode=VERIFY_IDENTITY",
+        Some("mysql://u:p@127.0.0.1/db"),
+    )
+    .is_err());
+    assert!(fixture_options(
+        "mysql://u:p@127.0.0.1/db?ssl-mode=VERIFY_IDENTITY",
         Some("mysql://u:p@127.0.0.1/db?ssl-mode=REQUIRED"),
     )
     .is_err());
+}
+
+#[test]
+fn raw_fixture_rejects_query_overrides_of_connection_identity_and_database() {
+    for parameter in [
+        "host=192.0.2.1",
+        "port=3308",
+        "user=other",
+        "socket=%2Ftmp%2Fmysql.sock",
+        "db_name=other",
+    ] {
+        assert!(fixture_options(
+            &format!("mysql://u:p@127.0.0.1/db?ssl-mode=DISABLED&{parameter}"),
+            None
+        )
+        .is_err());
+    }
 }

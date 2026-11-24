@@ -257,7 +257,7 @@ fn server_packet_and_pressure_errors_are_not_typed_capacity() {
     for code in [1153, 1205, 1213, 1041] {
         let error = crate::wire::Error::MySql(crate::wire::MySqlError {
             state: *b"HY000",
-            message: "fixture".into(),
+            message: "fixture",
             code,
         })
         .into_fail();
