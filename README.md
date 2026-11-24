@@ -37,12 +37,15 @@ Drop the built `.so`/`.dll`/`.dylib` into busbar's `plugins_dir`, or install it 
 ### Requirements
 
 - MySQL **>= 8.0.16** (older 8.x releases and Aurora MySQL 2.x parse `CHECK` constraints but do not
-  enforce them — this plugin boot-probes for real enforcement and refuses to start if it's missing,
-  rather than silently accepting unvalidated data), or MariaDB, or Aurora MySQL 3.x.
+  enforce them — the upgrade and the fresh create probe for real enforcement and refuse to go on if it's
+  missing, rather than writing a 1.5.5 stub that guards nothing), or MariaDB, or Aurora MySQL 3.x.
 - `sql_mode`: the store appends `STRICT_ALL_TABLES` to every connection's session it opens (an
   operator's other modes survive), so a truncating write errors instead of silently corrupting data
   whatever the server default is; the boot probe then checks the session really is strict and refuses
   to start if it is not. Setting it server-wide is no longer required.
+- Durable commits: every open checks `innodb_flush_log_at_trx_commit=1` and, with the binary log on,
+  `sync_binlog=1` and a `binlog_format` other than `STATEMENT` (InnoDB refuses statement logging under
+  READ COMMITTED), and refuses to start (CONFIG) otherwise.
 
 ### Security: the network path to the server
 
@@ -122,10 +125,12 @@ Without a marker the store reads its database once and takes one arm:
   start. A run stopped before it starts again. Either way the result is the same.
 
 A schema below 3 is refused: start busbar 1.5.5 once on the database, stop it, then start 1.6.0.
-During migration and resume, tables a 1.5.5 node recreated after the RENAME are quarantined as
-`busbar16_orphan_<t>_<ts>`. A non-seed row stops migration until you reconcile and drop the
-quarantined table. After the native marker is committed, the migration step skips this scan. That can happen on
-MariaDB only: MySQL 8 names CHECK constraints per database, the renamed `busbar155_*` tables keep
+During migration, resume and a fresh create, tables a 1.5.5 node recreated after the RENAME are quarantined
+as `busbar16_orphan_<t>_<ts>`. A non-seed row stops the step until you drop the quarantined table, after
+copying the rows you keep into `busbar155_<t>` (the saved table a migration imports from; a fresh create
+imports nothing, so export them instead). After the native
+marker is committed, the migration step skips this scan. A recreated table can happen on MariaDB only:
+MySQL 8 names CHECK constraints per database, the renamed `busbar155_*` tables keep
 theirs, so a 1.5.5 node that tries to recreate its tables after the upgrade fails with
 `ERROR 3822 (HY000): Duplicate check constraint name 'ck_seq_singleton'` and creates nothing. That
 error comes from the 1.5.5 node, not from 1.6.0: it means the database was already upgraded to 1.6;

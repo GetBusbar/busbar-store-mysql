@@ -137,10 +137,16 @@ pub(crate) fn admit(request: &[u8], budget: usize) -> Result<()> {
 }
 
 /// Whether the observation satisfies the guard; flags outside the two bounds are a malformed request.
-fn permits(guard: &wire::TimeGuard, now: u64) -> Result<bool> {
+/// A guard naming flags outside the two bounds is a malformed request, refused at decode before any work.
+fn guard_flags(guard: &wire::TimeGuard) -> Result<()> {
     if guard.flags & !(wire::TIME_NOT_BEFORE | wire::TIME_BEFORE) != 0 {
         return Err(RecErr::Size.into());
     }
+    Ok(())
+}
+
+fn permits(guard: &wire::TimeGuard, now: u64) -> Result<bool> {
+    guard_flags(guard)?;
     let lower = guard.flags & wire::TIME_NOT_BEFORE == 0 || now >= guard.not_before;
     let upper = guard.flags & wire::TIME_BEFORE == 0 || now < guard.before;
     Ok(lower && upper)
@@ -168,6 +174,7 @@ impl ReadReq {
         admit(req, budget)?;
         let mut recs = Records::new(req);
         let head = one(&mut recs, wire::tag::READ_HEAD)?.pod::<wire::ReadHead>()?;
+        guard_flags(&head.guard)?;
         let mut addresses = Vec::new();
         while let Some(rec) = next(&mut recs)? {
             if rec.tag != wire::tag::ADDRESS {
@@ -280,6 +287,7 @@ impl CommitReq {
                 "a commit names a slot below 65,536 with a sequence of 1 or more, or the self-fenced slot with 0",
             ),
         })?;
+        guard_flags(&c.head.guard)?;
         let own_conditions = |conditions: &[slot::Cond<'_>]| -> Result<Vec<Cond>> {
             let mut owned = Vec::new();
             owned
@@ -498,7 +506,7 @@ async fn key_batch(
     conn: &mut Conn,
     namespace: &[u8; 16],
     after: Option<&[u8]>,
-) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+) -> Result<Vec<(Vec<u8>, SecureVec)>> {
     let at = usize::from(after.is_some());
     let params = || -> Params {
         let mut values = vec![Value::Bytes(namespace.to_vec())];
@@ -517,17 +525,34 @@ async fn key_batch(
         return Ok(Vec::new());
     }
     let (mut fetch, mut size) = (0usize, 0u64);
-    for (_, length) in lengths {
-        let next = size.saturating_add(length).saturating_add(256);
+    for (_, length) in &lengths {
+        let next = size.saturating_add(*length).saturating_add(256);
         if fetch != 0 && next > BATCH_BYTES {
             break;
         }
         fetch += 1;
         size = next;
     }
-    conn.exec(key_statement(KEYS[at], fetch), params())
+    let rows: Vec<(Vec<u8>, Vec<u8>)> = conn
+        .exec(key_statement(KEYS[at], fetch), params())
         .await
-        .map_err(db)
+        .map_err(db)?;
+    // Stored keys enter wiping custody before anything is checked.
+    let rows: Vec<(Vec<u8>, SecureVec)> = rows
+        .into_iter()
+        .map(|(digest, key)| (digest, SecureVec::from(key)))
+        .collect();
+    // The keys answer the lengths just listed, row for row: a short or different answer is never read as the
+    // namespace's end.
+    if rows.len() != fetch
+        || rows
+            .iter()
+            .zip(&lengths)
+            .any(|((digest, key), (expected, len))| digest != expected || key.len() as u64 != *len)
+    {
+        return Err(corrupt());
+    }
+    Ok(rows)
 }
 
 // ---- the four methods ----
@@ -631,12 +656,55 @@ fn retain_read_value(values: &mut Option<Reply>, value: Option<&[u8]>, bound: us
     }
 }
 
+/// A stored raw key a scan walks, in wiping custody, ordered by its bytes (the page order).
+struct Key(SecureVec);
+
+impl PartialEq for Key {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.as_slice() == other.0.as_slice()
+    }
+}
+impl Eq for Key {}
+impl PartialOrd for Key {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for Key {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.as_slice().cmp(other.0.as_slice())
+    }
+}
+impl std::ops::Deref for Key {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+impl AsRef<[u8]> for Key {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+/// A key is record data: never printed, only its length.
+impl std::fmt::Debug for Key {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Key({} bytes)", self.0.len())
+    }
+}
+#[cfg(test)]
+impl PartialEq<Vec<u8>> for Key {
+    fn eq(&self, other: &Vec<u8>) -> bool {
+        self.0.as_slice() == other.as_slice()
+    }
+}
+
 struct Selection {
-    keys: BTreeMap<Vec<u8>, u64>,
+    keys: BTreeMap<Key, u64>,
     bytes: u64,
     encoded: u64,
     more: bool,
-    cutoff: Option<Vec<u8>>,
+    cutoff: Option<Key>,
 }
 
 impl Selection {
@@ -649,22 +717,16 @@ impl Selection {
             cutoff: None,
         }
     }
-    fn insert(&mut self, key: Vec<u8>, value_len: u64, req: &ScanReq) -> Result<()> {
+    fn insert(&mut self, key: impl Into<SecureVec>, value_len: u64, req: &ScanReq) -> Result<()> {
+        let key = Key(key.into());
         check_blob_length(key.len() as u64)?;
         check_blob_length(value_len)?;
         if !key.starts_with(&req.prefix)
-            || req
-                .after
-                .as_deref()
-                .is_some_and(|after| key.as_slice() <= after)
+            || req.after.as_deref().is_some_and(|after| &key[..] <= after)
         {
             return Ok(());
         }
-        if self
-            .cutoff
-            .as_ref()
-            .is_some_and(|cutoff| key.as_slice() >= cutoff.as_slice())
-        {
+        if self.cutoff.as_ref().is_some_and(|cutoff| key >= *cutoff) {
             self.more = true;
             return Ok(());
         }
@@ -694,11 +756,7 @@ impl Selection {
                 .encoded
                 .checked_sub(row_size(payload))
                 .ok_or_else(corrupt)?;
-            if self
-                .cutoff
-                .as_ref()
-                .is_none_or(|cutoff| key.as_slice() < cutoff.as_slice())
-            {
+            if self.cutoff.as_ref().is_none_or(|cutoff| key < *cutoff) {
                 self.cutoff = Some(key);
             }
             self.more = true;
@@ -737,7 +795,7 @@ async fn scan_key_batch(
     conn: &mut Conn,
     namespace: &[u8; 16],
     after: Option<&[u8]>,
-) -> Result<Vec<(Vec<u8>, Vec<u8>, u64)>> {
+) -> Result<Vec<(Vec<u8>, SecureVec, u64)>> {
     let at = usize::from(after.is_some());
     let params = || {
         let mut values = vec![Value::Bytes(namespace.to_vec())];
@@ -775,6 +833,11 @@ async fn scan_key_batch(
         .exec(key_statement(KEYS[at], fetch), params())
         .await
         .map_err(db)?;
+    // Stored keys enter wiping custody before anything is checked.
+    let rows: Vec<(Vec<u8>, SecureVec)> = rows
+        .into_iter()
+        .map(|(digest, key)| (digest, SecureVec::from(key)))
+        .collect();
     if rows.len() != fetch {
         return Err(corrupt());
     }
@@ -789,12 +852,12 @@ async fn scan_key_batch(
         .collect()
 }
 
-fn value_batch_end(keys: &[(Vec<u8>, u64)], start: usize) -> usize {
+fn value_batch_end<K: AsRef<[u8]>>(keys: &[(K, u64)], start: usize) -> usize {
     let mut end = start;
     let mut bytes = 0u64;
     for (key, value_len) in keys.iter().skip(start).take(VALUE_BATCH) {
         let next = bytes
-            .saturating_add(key.len() as u64)
+            .saturating_add(key.as_ref().len() as u64)
             .saturating_add(*value_len)
             .saturating_add(256);
         if end != start && next > BATCH_BYTES {
@@ -846,7 +909,7 @@ pub(crate) async fn scan(
         }
     }
     let mut more = selected.more;
-    let mut keys: Vec<(Vec<u8>, u64)> = selected.keys.into_iter().collect();
+    let mut keys: Vec<(Key, u64)> = selected.keys.into_iter().collect();
     if keys.first().is_some_and(|(key, value_len)| {
         (key.len() as u64)
             .checked_add(*value_len)
@@ -1554,6 +1617,32 @@ mod tests {
             read_request(size - 1, false).err().unwrap().code(),
             refused::R_INVALID
         );
+    }
+
+    #[test]
+    fn a_read_with_unknown_guard_flags_is_refused_at_decode() {
+        let mut buf = Reply::new();
+        buf.put_pod(
+            wire::tag::READ_HEAD,
+            &wire::ReadHead {
+                dataset: [1; 16],
+                guard: wire::TimeGuard {
+                    flags: 8,
+                    _r: 0,
+                    not_before: 0,
+                    before: 0,
+                },
+            },
+        )
+        .unwrap();
+        assert!(ReadReq::decode(buf.as_bytes(), usize::MAX).is_err());
+        let known = wire::TimeGuard {
+            flags: wire::TIME_NOT_BEFORE | wire::TIME_BEFORE,
+            _r: 0,
+            not_before: 0,
+            before: 0,
+        };
+        assert!(guard_flags(&known).is_ok());
     }
 
     #[test]

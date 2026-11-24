@@ -215,3 +215,36 @@ fn adopted_row_values_leave_no_copy_after_the_drop() {
     }
     proof.assert_absent("mysql adopted row values");
 }
+
+/// A stored key a scan walks but does not return (cut from the page) is in wiping custody too: once the
+/// selection drops, no copy of it is left in memory.
+#[test]
+fn scan_keys_cut_from_the_page_leave_no_copy_after_the_drop() {
+    use busbar_plugin_test::canary_scan::WipeProof;
+    let proof = WipeProof::new();
+    {
+        let req = ScanReq {
+            dataset: [1; 16],
+            namespace: [2; 16],
+            max_rows: 1,
+            max_bytes: usize::MAX,
+            generation: 0,
+            allow_change: false,
+            pinned: false,
+            prefix: SecureVec::new(),
+            after: None,
+        };
+        let mut selected = Selection::new();
+        selected.insert(Vec::<u8>::new(), 0, &req).unwrap();
+        selected
+            .insert(proof.payload().into_vec(), 0, &req)
+            .unwrap();
+        assert_eq!(
+            selected.keys.len(),
+            1,
+            "the canary key is cut from the page"
+        );
+        assert!(selected.more);
+    }
+    proof.assert_absent("mysql scan keys");
+}

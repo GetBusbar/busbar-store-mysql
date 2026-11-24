@@ -1214,3 +1214,47 @@ fn a_refusal_quoting_a_row_id_escapes_its_control_bytes() {
     assert!(!text.contains('\x1b') && !text.contains('\n'), "{text:?}");
     assert!(text.contains("\\u{1b}"), "{text:?}");
 }
+
+/// GET_LOCK's three answers: taken, a peer held it (LIVE_WRITER, a conflict), or NULL, a server error that names
+/// no peer (FAILED unavailable, the next start tries again).
+#[test]
+fn the_migration_lock_answer_names_its_cause() {
+    use busbar_plugin_abi::fail::{failed, refused};
+    assert!(super::lock_taken(Some(1)).is_ok());
+    let held = super::lock_taken(Some(0)).unwrap_err();
+    assert!(held.starts_with("LIVE_WRITER: "), "{held}");
+    assert_eq!(super::fail_of(held).code(), refused::R_CONFLICT);
+    let error = super::lock_taken(None).unwrap_err();
+    assert!(!error.contains("LIVE_WRITER"), "{error}");
+    assert_eq!(super::fail_of(error).code(), failed::F_UNAVAILABLE);
+}
+
+/// (rg) A recoverable credential a 1.5.5 client writes after the preflight asked the gate is asked for too:
+/// the gate sees the count the RENAME moved.
+#[test]
+fn a_recoverable_row_written_after_the_preflight_is_asked_for() {
+    let Some(url) = server() else { return };
+    let db = store_1_5_5(&url, "reask", &[RECOVERABLE]);
+    let asked = std::sync::Mutex::new(Vec::new());
+    let gate = |n: u64| -> Result<(), String> {
+        let mut calls = asked.lock().unwrap();
+        if calls.is_empty() {
+            // The preflight's ask: a 1.5.5 client then adds a second recoverable credential and leaves.
+            let mut writer = raw(&db);
+            writer
+                .query_drop(
+                    "INSERT INTO credentials (id, key_id, kind, slot, public_id, secret, secret_form, \
+                     created_at, updated_at, expires_at, revoked_at, revoke_reason, revision) VALUES \
+                     ('cred_fixture_2', 'vk_55cb1808aabb09e6e14e517d91ce0c13', 'sigv4', 1, \
+                     'AKIAFIXTURE0000002', 'v1:plain:fixture-secret-key-2', 'recoverable', 1791956529, \
+                     1791956529, NULL, NULL, NULL, 3)",
+                )
+                .unwrap();
+            drop(writer);
+        }
+        calls.push(n);
+        Ok(())
+    };
+    assert_eq!(step(&db, &gate).unwrap().arm, Arm::Migrate);
+    assert_eq!(*asked.lock().unwrap(), vec![1, 2]);
+}

@@ -190,24 +190,27 @@ pub(crate) async fn data(
         .await
         .map_err(lost)?
         .flatten();
-    if locked_now.is_none() {
-        // GET_LOCK answers NULL on an error (not a timeout): no peer is known to hold the lock.
-        return Err(
-            "the mysql store's upgrade could not take its migration lock (the server answered \
-             GET_LOCK with NULL); nothing was written and the next start tries again"
-                .into(),
-        );
-    }
-    if locked_now != Some(1) {
-        return Err(
-            "LIVE_WRITER: another busbar 1.6 node held this store's migration lock for 10 s; \
-             start this node again once it has finished"
-                .into(),
-        );
-    }
+    lock_taken(locked_now)?;
     let done = locked(c, crypto, gate).await;
     let _ = c.query_drop(UNLOCK).await;
     done
+}
+
+/// GET_LOCK's answer: 1 taken; 0 a peer held it for the whole wait; NULL an error (no peer is known to hold it).
+fn lock_taken(answer: Option<i64>) -> Result<(), String> {
+    match answer {
+        Some(1) => Ok(()),
+        None => Err(
+            "the mysql store's upgrade could not take its migration lock (the server answered \
+             GET_LOCK with NULL); nothing was written and the next start tries again"
+                .into(),
+        ),
+        Some(_) => Err(
+            "LIVE_WRITER: another busbar 1.6 node held this store's migration lock for 10 s; \
+             start this node again once it has finished"
+                .into(),
+        ),
+    }
 }
 
 /// The marker verdict (§A5): `true` when this build's native marker is present (current).
@@ -391,7 +394,7 @@ async fn locked(c: &mut Conn, crypto: &dyn Crypto, gate: Gate<'_>) -> Result<Don
         }
         Arm::FreshResume | Arm::Current => {}
     }
-    quarantine(c).await?;
+    quarantine(c, matches!(arm, Arm::Migrate | Arm::Resume)).await?;
     native(c).await?;
     boundary("native")?;
     if matches!(arm, Arm::Fresh | Arm::FreshResume) {
@@ -568,7 +571,8 @@ fn validate_orphans(names: &[String]) -> Result<(), String> {
 /// The recreated-table rule (§A5 mysql): a 1.5.5 open that read `schema_version` before the
 /// RENAME may recreate its tables later. Quarantine first (one RENAME each), count second: a
 /// seed-only orphan is dropped; one with any other row refuses, every boot, and is kept.
-async fn quarantine(c: &mut Conn) -> Result<(), String> {
+/// `imports`: whether this arm converts the saved `busbar155_*` tables (migrate, resume); a fresh create has none.
+async fn quarantine(c: &mut Conn, imports: bool) -> Result<(), String> {
     let now: u64 = c
         .query_first("SELECT UNIX_TIMESTAMP()")
         .await
@@ -623,10 +627,15 @@ async fn quarantine(c: &mut Conn) -> Result<(), String> {
             .map_err(lost)?
             .ok_or_else(missing_count)?;
         if rows > seed {
+            let route = if imports {
+                "copy the rows you keep into the saved 1.5.5 table this upgrade imports from \
+                 (`busbar155_<table>`), then"
+            } else {
+                "export the rows you keep (nothing imports them: this database started empty), then"
+            };
             return Err(format!(
                 "LIVE_WRITER: a client wrote {rows} rows into a 1.5.5 table after the upgrade \
-                 renamed it; they are kept in `{orphan}`; stop every 1.5.5 instance, then \
-                 reconcile them with the migration guide's export statement for that table and \
+                 renamed it; they are kept in `{orphan}`; stop every 1.5.5 instance, {route} \
                  DROP TABLE `{orphan}`, and start 1.6.0 again"
             ));
         }

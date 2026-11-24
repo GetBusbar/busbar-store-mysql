@@ -133,6 +133,18 @@ async fn start(conn: &mut Conn, h: &'static Host) -> Result<Facts, Fail> {
         .map_err(crate::wire::Error::into_fail)
 }
 
+/// A commit candidate, budget first: an over-budget candidate is refused before `fingerprint` (the host's
+/// SHA-256 of exactly what core sent) does any work on it.
+fn commit_request(
+    bytes: &[u8],
+    budget: usize,
+    fingerprint: impl FnOnce(&[u8]) -> Result<[u8; 32], Fail>,
+) -> Result<CommitReq, Fail> {
+    engine::admit(bytes, budget)?;
+    let fp = fingerprint(bytes)?;
+    CommitReq::decode(bytes, fp, budget)
+}
+
 /// The TLS mode the OPEN states: in band (the SSL-request packet, then the host's verified upgrade) for no `ssl-mode`
 /// and for REQUIRED, VERIFY_CA and VERIFY_IDENTITY; none for DISABLED and for a `socket=` (`unix:` dest). Core judges
 /// each; the store keeps no loopback, unix or plaintext rule.
@@ -167,17 +179,16 @@ impl Store for MysqlStore {
         // The candidate's fingerprint: the digest of exactly what core sent. A retry of the same candidate is the
         // same bytes, so an equal sequence with an equal fingerprint replays its recorded verdict.
         let request = cand.with(|bytes| {
-            // The budget is checked before any work: an over-budget candidate is refused unhashed.
-            engine::admit(bytes, self.budget)?;
-            let digest = HostExt::digest(h, busbar_plugin_abi::host::Hash::Sha256, bytes)
-                .map_err(Fail::from)?;
-            let fp = <[u8; 32]>::try_from(digest.as_slice()).map_err(|_| {
-                Fail::failed_because(
-                    busbar_plugin_abi::fail::failed::F_INTERNAL,
-                    "the host's SHA-256 is not 32 bytes",
-                )
-            })?;
-            CommitReq::decode(bytes, fp, self.budget)
+            commit_request(bytes, self.budget, |bytes| {
+                let digest = HostExt::digest(h, busbar_plugin_abi::host::Hash::Sha256, bytes)
+                    .map_err(Fail::from)?;
+                <[u8; 32]>::try_from(digest.as_slice()).map_err(|_| {
+                    Fail::failed_because(
+                        busbar_plugin_abi::fail::failed::F_INTERNAL,
+                        "the host's SHA-256 is not 32 bytes",
+                    )
+                })
+            })
         })?;
         let mut reply = Reply::new();
         let mut conn = self.connect(h).await?;
@@ -207,3 +218,29 @@ busbar_plugin_abi::plugin!(
     MysqlStore,
     former_names: "mysql,busbar-store-mysql-plugin"
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The store-memory lesson: an over-budget candidate is refused before it is hashed.
+    #[test]
+    fn an_over_budget_commit_is_refused_before_it_is_fingerprinted() {
+        let hashed = std::cell::Cell::new(false);
+        let over = commit_request(&[0u8; 32], 31, |_| {
+            hashed.set(true);
+            Ok([0; 32])
+        });
+        assert_eq!(over.err().unwrap().code(), refused::R_INVALID);
+        assert!(
+            !hashed.get(),
+            "the fingerprint ran on an over-budget candidate"
+        );
+        // Within the budget the fingerprint runs (whatever the decode then makes of these bytes).
+        drop(commit_request(&[0u8; 32], 32, |_| {
+            hashed.set(true);
+            Ok([0; 32])
+        }));
+        assert!(hashed.get());
+    }
+}
