@@ -99,7 +99,7 @@ fn server() -> Option<String> {
     }
 }
 
-fn raw_options(url: &str) -> mysql::Opts {
+fn fixture_options(url: &str, _observer: Option<&str>) -> Result<mysql::Opts, &'static str> {
     // The independent SQL driver does not implement the SDK's RSA pin option.
     let (base, query) = url.split_once('?').unwrap_or((url, ""));
     let query = query
@@ -114,7 +114,11 @@ fn raw_options(url: &str) -> mysql::Opts {
     } else {
         format!("{base}?{query}")
     };
-    mysql::Opts::from_url(&url).unwrap()
+    mysql::Opts::from_url(&url).map_err(|_| "invalid MySQL fixture configuration")
+}
+
+fn raw_options(url: &str) -> mysql::Opts {
+    fixture_options(url, None).unwrap()
 }
 
 /// The store's own user, through the independent driver (a 1.5.5 node's connection).
@@ -1067,4 +1071,40 @@ fn quarantine_names_and_authoritative_counts_are_exact() {
         .unwrap_err()
         .starts_with("UNKNOWN:"));
     assert_eq!(super::quote_identifier("display`name"), "`display``name`");
+}
+
+#[test]
+fn raw_fixture_options_accept_explicit_disabled_without_forwarding_plugin_modes() {
+    for mode in ["ssl-mode", "ssl_mode", "sslmode"] {
+        assert!(
+            fixture_options(&format!("mysql://u:p@127.0.0.1/db?{mode}=DISABLED"), None).is_ok()
+        );
+    }
+    assert!(fixture_options("mysql://u:p@127.0.0.1/db", None).is_ok());
+}
+
+#[test]
+fn raw_fixture_options_do_not_downgrade_explicit_verification() {
+    for mode in ["REQUIRED", "VERIFY_CA", "VERIFY_IDENTITY"] {
+        assert!(
+            fixture_options(&format!("mysql://u:p@127.0.0.1/db?ssl-mode={mode}"), None).is_err()
+        );
+    }
+    assert!(fixture_options("mysql://u:p@192.0.2.1/db?ssl-mode=DISABLED", None).is_err());
+}
+
+#[test]
+fn a_separate_plaintext_observer_preserves_the_selected_plugin_database() {
+    let options = fixture_options(
+        "mysql://u:p@127.0.0.1/derived_database?ssl-mode=VERIFY_IDENTITY",
+        Some("mysql://u:p@127.0.0.1:3307/base_database?ssl-mode=DISABLED"),
+    )
+    .unwrap();
+    assert_eq!(options.get_db_name(), Some("derived_database"));
+    assert_eq!(options.get_tcp_port(), 3307);
+    assert!(fixture_options(
+        "mysql://u:p@127.0.0.1/db?ssl-mode=VERIFY_IDENTITY",
+        Some("mysql://u:p@127.0.0.1/db?ssl-mode=REQUIRED"),
+    )
+    .is_err());
 }

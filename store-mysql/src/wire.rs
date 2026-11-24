@@ -445,10 +445,10 @@ fn is_eof(payload: &[u8]) -> bool {
 }
 
 /// An EOF packet's status flags (`0xfe`, warnings u16, status u16).
-fn eof_status(payload: &[u8]) -> StatusFlags {
-    payload.get(3..5).map_or(StatusFlags::empty(), |b| {
+fn eof_status(payload: &[u8]) -> Result<StatusFlags> {
+    Ok(payload.get(3..5).map_or(StatusFlags::empty(), |b| {
         StatusFlags::from_bits_truncate(u16::from_le_bytes([b[0], b[1]]))
-    })
+    }))
 }
 
 /// A text-protocol value as the binary protocol would have typed it: an integer column is an `Int` (or a `UInt`
@@ -476,6 +476,20 @@ fn typed(column: &Column, bytes: RawBytes<'_, LenEnc>) -> Value {
         }
     }
     Value::Bytes(bytes.0.into_owned())
+}
+
+/// Per-statement result accounting, shared by metadata and retained row storage.
+fn account_result_bytes(current: usize, extra: usize) -> Result<usize> {
+    current
+        .checked_add(extra)
+        .ok_or(Error::Protocol("a result set over the client's limit"))
+}
+
+fn retained_row_cost(columns: usize) -> Result<usize> {
+    columns
+        .checked_mul(std::mem::size_of::<Option<Value>>())
+        .and_then(|bytes| bytes.checked_add(std::mem::size_of::<Row>()))
+        .ok_or(Error::Protocol("a result set over the client's limit"))
 }
 
 /// Validate every text field against its packet, including fields in a row the caller discards.
@@ -1179,7 +1193,7 @@ impl Conn {
         loop {
             self.read_packet_into(&mut packet).await?;
             if is_eof(&packet) {
-                self.sess.status = eof_status(&packet);
+                self.sess.status = eof_status(&packet)?;
                 break;
             }
             bytes = bytes.saturating_add(packet.len());
@@ -1361,6 +1375,86 @@ impl Transaction<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn result_accounting_bounds_metadata_and_retained_row_structures() {
+        let row = retained_row_cost(2).unwrap();
+        assert_eq!(
+            row,
+            std::mem::size_of::<Row>() + 2 * std::mem::size_of::<Option<Value>>()
+        );
+        assert_eq!(
+            account_result_bytes(MAX_RESULT_BYTES - row, row).unwrap(),
+            MAX_RESULT_BYTES
+        );
+        assert!(account_result_bytes(MAX_RESULT_BYTES, row).is_err());
+        assert!(account_result_bytes(MAX_RESULT_BYTES, 1).is_err());
+        assert!(account_result_bytes(usize::MAX, 1).is_err());
+    }
+
+    fn byte_columns(count: usize) -> Arc<[Column]> {
+        (0..count)
+            .map(|_| Column::new(ColumnType::MYSQL_TYPE_VAR_STRING))
+            .collect::<Vec<_>>()
+            .into()
+    }
+
+    #[test]
+    fn failed_typed_conversion_wipes_all_remaining_byte_values() {
+        use busbar_plugin_test::wipe_counts;
+        let row = mysql_common::row::new_row(
+            vec![
+                Value::Bytes(b"text".to_vec()),
+                Value::Bytes(b"other".to_vec()),
+            ],
+            byte_columns(2),
+        );
+        let (_, before) = wipe_counts();
+        assert!(convert::<(u64, Vec<u8>)>(row).is_err());
+        let (_, after) = wipe_counts();
+        assert_eq!(after - before, 2);
+    }
+
+    #[test]
+    fn partial_row_decode_releases_values_already_decoded() {
+        use busbar_plugin_test::wipe_counts;
+        let columns = byte_columns(2);
+        let (_, before) = wipe_counts();
+        assert!(parse_row(&[1, b'a'], &columns, true).is_err());
+        let (_, after) = wipe_counts();
+        assert_eq!(after - before, 1);
+    }
+
+    #[test]
+    fn row_fields_must_match_the_declared_column_count() {
+        let columns = byte_columns(1);
+        assert!(parse_row(&[1, b'a', 1, b'b'], &columns, true).is_err());
+        assert!(parse_row(&[1, b'a', 1, b'b'], &columns, false).is_err());
+    }
+
+    #[test]
+    fn protocol_41_eof_has_exactly_five_bytes() {
+        assert!(eof_status(&[0xfe, 0, 0, 0, 0]).is_ok());
+        assert!(eof_status(&[0xfe]).is_err());
+        assert!(eof_status(&[0xfe, 0, 0, 0, 0, 0]).is_err());
+    }
+
+    #[test]
+    fn result_terminators_refuse_unrequested_additional_results() {
+        let flags = StatusFlags::SERVER_MORE_RESULTS_EXISTS.bits().to_le_bytes();
+        assert!(ok_status(&[0, 0, 0, flags[0], flags[1], 0, 0]).is_err());
+        assert!(eof_status(&[0xfe, 0, 0, flags[0], flags[1]]).is_err());
+    }
+
+    #[test]
+    fn server_errors_retain_only_static_safe_labels_and_valid_states() {
+        let error = parse_err(b"\xff\x15\x04#42000statement rejected").unwrap();
+        assert_eq!(error.code, 1045);
+        assert_eq!(error.state, *b"42000");
+        assert_eq!(error.message, "server error");
+        let error = parse_err(b"\xff\x15\x04#abcdeunclassified").unwrap();
+        assert_eq!(error.state, *b"HY000");
+    }
 
     #[test]
     fn plaintext_full_auth_requires_an_operator_rsa_pin() {

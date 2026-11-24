@@ -1454,6 +1454,26 @@ mod tests {
     }
 
     #[test]
+    fn scan_selection_refuses_impossible_longblob_length_metadata() {
+        let req = scan_request(10, 64);
+        let mut selected = Selection::new();
+        let error = selected
+            .insert(b"key".to_vec(), u64::from(u32::MAX) + 1, &req)
+            .unwrap_err();
+        assert_eq!(error.code(), failed::F_INTERNAL);
+        assert!(selected.keys.is_empty());
+    }
+
+    #[test]
+    fn scan_reply_capacity_accounting_checks_boundaries_without_allocating_payloads() {
+        assert!(!slot::capacity_exceeded([16, 32, 16], 64));
+        assert!(slot::capacity_exceeded([16, 33, 16], 64));
+        assert!(slot::capacity_exceeded([16, usize::MAX, 16], 64));
+        assert!(slot::capacity_exceeded([1, usize::MAX], usize::MAX));
+        assert_eq!(row_size(u64::MAX), u64::MAX);
+    }
+
+    #[test]
     fn a_dataset_is_exactly_sixteen_bytes() {
         assert!(decode_dataset(&[0; 16], usize::MAX).is_ok());
         assert!(decode_dataset(&[0; 15], usize::MAX).is_err());
