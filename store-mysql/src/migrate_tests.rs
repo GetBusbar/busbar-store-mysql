@@ -1258,3 +1258,30 @@ fn a_recoverable_row_written_after_the_preflight_is_asked_for() {
     assert_eq!(step(&db, &gate).unwrap().arm, Arm::Migrate);
     assert_eq!(*asked.lock().unwrap(), vec![1, 2]);
 }
+
+/// A keyset page that does not move past the cursor it was asked after (a server ignoring the filter) stops the
+/// step, FAILED unavailable, instead of looping.
+#[test]
+fn a_keyset_page_that_does_not_move_is_refused() {
+    use crate::wire::Value;
+    let last = [Value::Bytes(b"id-512".to_vec())];
+    assert_eq!(super::next_page(None, &last).unwrap(), last.to_vec());
+    let next = [Value::Bytes(b"id-1024".to_vec())];
+    assert_eq!(super::next_page(Some(&last), &next).unwrap(), next.to_vec());
+    let stalled = super::next_page(Some(&last), &last).unwrap_err();
+    assert_eq!(
+        super::fail_of(stalled).code(),
+        busbar_plugin_abi::fail::failed::F_UNAVAILABLE
+    );
+}
+
+/// A live-writer refusal lists the server's session text escaped.
+#[test]
+fn a_listed_session_escapes_the_servers_text() {
+    let line = super::session_line(7, Some("u\x1b[2J"), Some("h\nforged"), None);
+    assert!(!line.contains('\x1b') && !line.contains('\n'), "{line:?}");
+    assert!(
+        line.starts_with("id 7 user u\\u{1b}[2J host h\\nforged ("),
+        "{line:?}"
+    );
+}

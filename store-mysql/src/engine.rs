@@ -136,7 +136,6 @@ pub(crate) fn admit(request: &[u8], budget: usize) -> Result<()> {
     Ok(())
 }
 
-/// Whether the observation satisfies the guard; flags outside the two bounds are a malformed request.
 /// A guard naming flags outside the two bounds is a malformed request, refused at decode before any work.
 fn guard_flags(guard: &wire::TimeGuard) -> Result<()> {
     if guard.flags & !(wire::TIME_NOT_BEFORE | wire::TIME_BEFORE) != 0 {
@@ -145,6 +144,7 @@ fn guard_flags(guard: &wire::TimeGuard) -> Result<()> {
     Ok(())
 }
 
+/// Whether the observation satisfies the guard (half-open: `not_before <= now < before`).
 fn permits(guard: &wire::TimeGuard, now: u64) -> Result<bool> {
     guard_flags(guard)?;
     let lower = guard.flags & wire::TIME_NOT_BEFORE == 0 || now >= guard.not_before;
@@ -542,17 +542,26 @@ async fn key_batch(
         .into_iter()
         .map(|(digest, key)| (digest, SecureVec::from(key)))
         .collect();
-    // The keys answer the lengths just listed, row for row: a short or different answer is never read as the
-    // namespace's end.
+    keys_answer_lengths(&rows, &lengths, fetch)?;
+    Ok(rows)
+}
+
+/// The keys answer the `fetch` lengths just listed, row for row: a short or different answer is inconsistent,
+/// never read as the namespace's end.
+fn keys_answer_lengths(
+    rows: &[(Vec<u8>, SecureVec)],
+    lengths: &[(Vec<u8>, u64)],
+    fetch: usize,
+) -> Result<()> {
     if rows.len() != fetch
         || rows
             .iter()
-            .zip(&lengths)
+            .zip(lengths)
             .any(|((digest, key), (expected, len))| digest != expected || key.len() as u64 != *len)
     {
         return Err(corrupt());
     }
-    Ok(rows)
+    Ok(())
 }
 
 // ---- the four methods ----
@@ -1656,6 +1665,83 @@ mod tests {
         let back = advance(&mut cursor, vec![1; 32]).unwrap_err();
         assert_eq!(back.code(), failed::F_INTERNAL);
         assert_eq!(cursor.as_deref(), Some([2u8; 32].as_slice()));
+    }
+
+    /// The page plus its SCAN_DONE must fit the reply: rows filling it exactly to the ceiling less SCAN_DONE stay,
+    /// one 8-byte step more trims the last row.
+    #[test]
+    fn scan_selection_leaves_room_for_scan_done_at_the_exact_boundary() {
+        let overhead = record_size(std::mem::size_of::<wire::ScanDone>()).unwrap() as u64;
+        let ceiling = REPLY_BYTES as u64 - overhead;
+        let small = row_size(1);
+        // The largest value length whose row is at most `target` bytes (row sizes step by 8).
+        let fit = |target: u64| {
+            let (mut low, mut high) = (0u64, REPLY_BYTES as u64);
+            while low < high {
+                let mid = (low + high + 1) / 2;
+                if row_size(1 + mid) <= target {
+                    low = mid;
+                } else {
+                    high = mid - 1;
+                }
+            }
+            low
+        };
+        let exact = fit(ceiling - small);
+        assert_eq!(
+            row_size(1 + exact) + small,
+            ceiling,
+            "the rows fill the page exactly"
+        );
+        let req = scan_request(100, usize::MAX);
+        let mut kept = Selection::new();
+        kept.insert(b"a".to_vec(), exact, &req).unwrap();
+        kept.insert(b"b".to_vec(), 0, &req).unwrap();
+        assert_eq!(kept.keys.len(), 2, "rows that fit with SCAN_DONE are kept");
+        assert!(!kept.more);
+        let over = fit(ceiling - small + 8);
+        assert_eq!(row_size(1 + over) + small, ceiling + 8);
+        let mut trimmed = Selection::new();
+        trimmed.insert(b"a".to_vec(), over, &req).unwrap();
+        trimmed.insert(b"b".to_vec(), 0, &req).unwrap();
+        assert_eq!(
+            trimmed.keys.into_keys().collect::<Vec<_>>(),
+            vec![b"a".to_vec()],
+            "no room is left for SCAN_DONE"
+        );
+        assert!(trimmed.more);
+    }
+
+    #[test]
+    fn every_decode_refuses_a_request_over_its_budget() {
+        // The bytes are malformed too: only the budget's own words prove the budget refused them first.
+        let bytes = [0u8; 64];
+        let budget = "request exceeds the configured input_budget";
+        for refusal in [
+            ScanReq::decode(&bytes, 63).err().unwrap(),
+            CommitReq::decode(&bytes, [0; 32], 63).err().unwrap(),
+            ReadReq::decode(&bytes, 63).err().unwrap(),
+        ] {
+            assert_eq!(refusal.code(), refused::R_INVALID);
+            assert_eq!(refusal.text(), budget);
+        }
+    }
+
+    #[test]
+    fn a_key_batch_must_answer_the_lengths_it_listed() {
+        let lengths = vec![(vec![1u8; 32], 1u64), (vec![2u8; 32], 2u64)];
+        let row = |d: u8, key: &[u8]| (vec![d; 32], SecureVec::from(key));
+        let both = vec![row(1, b"a"), row(2, b"bb")];
+        assert!(keys_answer_lengths(&both, &lengths, 2).is_ok());
+        // A short answer is inconsistent, never the namespace's end.
+        let short = vec![row(1, b"a")];
+        assert!(keys_answer_lengths(&short, &lengths, 2).is_err());
+        assert!(keys_answer_lengths(&[], &lengths, 2).is_err());
+        // A different digest or key length is inconsistent too.
+        assert!(keys_answer_lengths(&[row(1, b"a"), row(3, b"bb")], &lengths, 2).is_err());
+        assert!(keys_answer_lengths(&[row(1, b"a"), row(2, b"b")], &lengths, 2).is_err());
+        // A batch may fetch fewer rows than were listed.
+        assert!(keys_answer_lengths(&both[..1], &lengths, 1).is_ok());
     }
 
     #[test]

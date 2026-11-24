@@ -409,6 +409,18 @@ async fn locked(c: &mut Conn, crypto: &dyn Crypto, gate: Gate<'_>) -> Result<Don
     })
 }
 
+/// One listed session of a live-writer refusal. The text is the server's, escaped: no raw control byte reaches a
+/// refusal.
+fn session_line(id: u64, user: Option<&str>, host: Option<&str>, command: Option<&str>) -> String {
+    let [user, host, command] = [user, host, command].map(|v| v.unwrap_or(""));
+    format!(
+        "id {id} user {} host {} ({})",
+        user.escape_debug(),
+        host.escape_debug(),
+        command.escape_debug()
+    )
+}
+
 /// The live-writer check (§A5): no other connection on this schema, retried each second for 10 s.
 async fn writers(c: &mut Conn) -> Result<(), String> {
     type Session = (u64, Option<String>, Option<String>, Option<String>);
@@ -421,9 +433,7 @@ async fn writers(c: &mut Conn) -> Result<(), String> {
             let list: Vec<String> = found
                 .iter()
                 .map(|(id, user, host, command)| {
-                    let [user, host, command] =
-                        [user, host, command].map(|v| v.as_deref().unwrap_or(""));
-                    format!("id {id} user {user} host {host} ({command})")
+                    session_line(*id, user.as_deref(), host.as_deref(), command.as_deref())
                 })
                 .collect();
             return Err(format!(
@@ -971,11 +981,12 @@ impl Pass<'_> {
         let n = spec.order_len();
         let mut after: Option<Vec<Value>> = None;
         loop {
-            let (filter, params) = match after.take() {
+            let sent = after.take();
+            let (filter, params) = match &sent {
                 None => (String::new(), Params::Empty),
                 Some(last) => (
                     format!("WHERE ({}) > ({})", spec.order, vec!["?"; n].join(", ")),
-                    Params::Positional(last),
+                    Params::Positional(last.clone()),
                 ),
             };
             let sql = format!(
@@ -991,7 +1002,7 @@ impl Pass<'_> {
                 let values = Values(row.unwrap());
                 let (key, value) = encode(spec, &values.0)?;
                 if index + 1 == PAGE {
-                    after = Some(values.0[..n].to_vec());
+                    after = Some(next_page(sent.as_deref(), &values.0[..n])?);
                 }
                 self.emit(c, key, value).await?;
                 index += 1;
@@ -1016,11 +1027,12 @@ impl Pass<'_> {
         let order = &table.order;
         let mut after: Option<Vec<Value>> = None;
         loop {
-            let (filter, params) = match after.take() {
+            let sent = after.take();
+            let (filter, params) = match &sent {
                 None => (String::new(), Params::Empty),
                 Some(last) => (
                     format!("WHERE ({order}) > ({})", vec!["?"; n].join(", ")),
-                    Params::Positional(last),
+                    Params::Positional(last.clone()),
                 ),
             };
             let sql = format!(
@@ -1036,7 +1048,7 @@ impl Pass<'_> {
                 let values = Values(row.unwrap());
                 let (key, value) = table.encode(&values.0)?;
                 if index + 1 == PAGE {
-                    after = Some(values.0[..n].to_vec());
+                    after = Some(next_page(sent.as_deref(), &values.0[..n])?);
                 }
                 self.per_table[at] += 1;
                 self.emit(c, key, value).await?;
@@ -1183,11 +1195,11 @@ async fn verify(
     let mut seen = 0u64;
     loop {
         let ns = Value::Bytes(IMPORT_NS.to_vec());
-        let (filter, params) = match after.take() {
+        let (filter, params) = match &after {
             None => ("", Params::Positional(vec![ns])),
             Some(last) => (
                 "AND address_hash > ?",
-                Params::Positional(vec![ns, Value::Bytes(last)]),
+                Params::Positional(vec![ns, Value::Bytes(last.clone())]),
             ),
         };
         let page: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = c
@@ -1206,6 +1218,10 @@ async fn verify(
             .map(|(hash, key, value)| (hash, SecureVec::from(key), SecureVec::from(value)))
             .collect();
         for (hash, key, value) in page {
+            // `address_hash > ?` in hash order: a page that does not move forward is never looped on.
+            if after.as_deref().is_some_and(|last| hash.as_slice() <= last) {
+                return Err(stalled());
+            }
             seen += 1;
             let derived = derive(c, &key, tables).await?.map(SecureVec::from);
             if derived.as_deref() != Some(value.as_slice()) {
@@ -1312,6 +1328,22 @@ fn digest_lost() -> String {
         .to_owned()
 }
 
+/// The next keyset cursor of a full page: its last row's key cells, which must differ from the cursor the page
+/// was asked after (a server that ignores the keyset filter answers the same page again and again).
+fn next_page(sent: Option<&[Value]>, last: &[Value]) -> Result<Vec<Value>, String> {
+    if sent == Some(last) {
+        return Err(stalled());
+    }
+    Ok(last.to_vec())
+}
+
+/// The server answered a keyset page that did not move past the last row it gave.
+fn stalled() -> String {
+    "the mysql store's upgrade stopped: the server answered a page that does not move past the last \
+     row it gave; every completed step is kept and the next start resumes from it"
+        .to_owned()
+}
+
 /// One row under IMPORT: its address hash is SHA-256 of the namespace then the key, as every record's is.
 async fn put_import(
     c: &mut Conn,
@@ -1319,8 +1351,11 @@ async fn put_import(
     key: SecureVec,
     value: SecureVec,
 ) -> Result<(), String> {
-    let mut address = IMPORT_NS.to_vec();
-    address.extend_from_slice(&key);
+    // The key is record data: the concatenation is sized once and wiped on drop.
+    let mut address =
+        SecureVec::with_capacity(IMPORT_NS.len() + key.len()).map_err(|_| digest_lost())?;
+    address.extend(&IMPORT_NS).map_err(|_| digest_lost())?;
+    address.extend(&key).map_err(|_| digest_lost())?;
     let hash = crypto
         .digest(Hash::Sha256, &address)
         .map_err(|_| digest_lost())?;
