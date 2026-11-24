@@ -636,6 +636,8 @@ impl Selection {
         }
     }
     fn insert(&mut self, key: Vec<u8>, value_len: u64, req: &ScanReq) -> Result<()> {
+        check_blob_length(key.len() as u64)?;
+        check_blob_length(value_len)?;
         if !key.starts_with(&req.prefix)
             || req
                 .after
@@ -673,8 +675,11 @@ impl Selection {
             let payload = (key.len() as u64)
                 .checked_add(value_len)
                 .ok_or_else(limit)?;
-            self.bytes -= payload;
-            self.encoded -= row_size(payload);
+            self.bytes = self.bytes.checked_sub(payload).ok_or_else(corrupt)?;
+            self.encoded = self
+                .encoded
+                .checked_sub(row_size(payload))
+                .ok_or_else(corrupt)?;
             if self
                 .cutoff
                 .as_ref()
@@ -699,6 +704,20 @@ fn row_size(payload: u64) -> u64 {
     )
 }
 
+/// LONGBLOB's maximum byte length is 2^32 - 1, independently of caller page limits.
+fn check_blob_length(length: u64) -> Result<()> {
+    if length > u64::from(u32::MAX) {
+        return Err(corrupt());
+    }
+    Ok(())
+}
+
+fn scan_reply_fits(done: u64, rows: u64, next: u64, bound: u64) -> bool {
+    done.checked_add(rows)
+        .and_then(|size| size.checked_add(next))
+        .is_some_and(|size| size <= bound)
+}
+
 /// Fetch key lengths and value lengths before asking the driver to retain any large cells.
 async fn scan_key_batch(
     conn: &mut Conn,
@@ -721,6 +740,10 @@ async fn scan_key_batch(
         .exec(key_statement(&sql, FETCH_ROWS), params())
         .await
         .map_err(db)?;
+    for (_, key_len, value_len) in &lengths {
+        check_blob_length(*key_len)?;
+        check_blob_length(*value_len)?;
+    }
     let mut fetch = 0;
     let mut size = 0u64;
     for (_, length, _) in &lengths {
@@ -810,10 +833,11 @@ pub(crate) async fn scan(
     }
     let mut more = selected.more;
     let mut keys: Vec<(Vec<u8>, u64)> = selected.keys.into_iter().collect();
-    if keys
-        .first()
-        .is_some_and(|(key, value_len)| key.len() as u64 + value_len > req.max_bytes as u64)
-    {
+    if keys.first().is_some_and(|(key, value_len)| {
+        (key.len() as u64)
+            .checked_add(*value_len)
+            .is_none_or(|size| size > req.max_bytes as u64)
+    }) {
         return Err(invalid(
             "one row is larger than the scan's max_bytes, so no page can hold it",
         ));
@@ -826,13 +850,16 @@ pub(crate) async fn scan(
         } else {
             0
         };
-        if done_size + encoded + next <= REPLY_BYTES as u64 {
+        if scan_reply_fits(done_size, encoded, next, REPLY_BYTES as u64) {
             break;
         }
         if keys.len() == 1 {
             return Err(limit());
         }
-        encoded -= row_size(key.len() as u64 + value_len);
+        let payload = (key.len() as u64)
+            .checked_add(*value_len)
+            .ok_or_else(corrupt)?;
+        encoded = encoded.checked_sub(row_size(payload)).ok_or_else(corrupt)?;
         keys.pop();
         more = true;
     }
@@ -865,11 +892,11 @@ pub(crate) async fn scan(
                 return Err(corrupt());
             }
             let size = key.len().checked_add(value.len()).ok_or_else(limit)?;
-            if size > req.max_bytes - used {
+            if size > req.max_bytes.checked_sub(used).ok_or_else(corrupt)? {
                 more = true;
                 break 'page;
             }
-            used += size;
+            used = used.checked_add(size).ok_or_else(corrupt)?;
             page.push((stored, value));
         }
     }
@@ -1466,10 +1493,13 @@ mod tests {
 
     #[test]
     fn scan_reply_capacity_accounting_checks_boundaries_without_allocating_payloads() {
-        assert!(!slot::capacity_exceeded([16, 32, 16], 64));
-        assert!(slot::capacity_exceeded([16, 33, 16], 64));
-        assert!(slot::capacity_exceeded([16, usize::MAX, 16], 64));
-        assert!(slot::capacity_exceeded([1, usize::MAX], usize::MAX));
+        assert!(scan_reply_fits(16, 32, 16, 64));
+        assert!(!scan_reply_fits(16, 33, 16, 64));
+        assert!(!scan_reply_fits(16, u64::MAX, 16, 64));
+        assert!(!scan_reply_fits(1, u64::MAX, 0, u64::MAX));
+        assert!(!scan_reply_fits(0, u64::MAX, 1, u64::MAX));
+        assert!(check_blob_length(u64::from(u32::MAX)).is_ok());
+        assert!(check_blob_length(u64::from(u32::MAX) + 1).is_err());
         assert_eq!(row_size(u64::MAX), u64::MAX);
     }
 
