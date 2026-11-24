@@ -1123,14 +1123,14 @@ async fn derive(c: &mut Conn, key: &[u8], tables: &[Legacy]) -> Result<Option<Ve
         if primary.len() != table.key_columns {
             return Ok(None);
         }
-        let rows: Vec<Row> = c
-            .exec(
+        let row: Option<Row> = c
+            .exec_first(
                 &table.lookup,
                 Params::Positional(primary.iter().map(|p| param(*p)).collect()),
             )
             .await
             .map_err(lost)?;
-        return match rows.into_iter().next() {
+        return match row {
             Some(row) => Ok(Some(table.encode(&row.unwrap())?.1)),
             None => Ok(None),
         };
@@ -1147,14 +1147,14 @@ async fn derive(c: &mut Conn, key: &[u8], tables: &[Legacy]) -> Result<Option<Ve
             Params::Positional(primary.iter().map(|p| param(*p)).collect()),
         )
     };
-    let rows: Vec<Row> = c
-        .exec(
+    let row: Option<Row> = c
+        .exec_first(
             format!("SELECT {} FROM {SAVED}{}{filter}", spec.select, spec.table),
             params,
         )
         .await
         .map_err(lost)?;
-    match rows.into_iter().next() {
+    match row {
         Some(row) => Ok(Some(encode(spec, &row.unwrap())?.1)),
         None => Ok(None),
     }

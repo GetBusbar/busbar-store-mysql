@@ -26,9 +26,9 @@ use busbar_plugin_abi::need::{egress, TrustHandle};
 use busbar_plugin_abi::secure::SecureVec;
 use mysql_common::constants::{CapabilityFlags, ColumnFlags, ColumnType, StatusFlags};
 use mysql_common::io::ParseBuf;
+use mysql_common::misc::raw::bytes::{LenEnc, RawBytes};
 use mysql_common::packets::{AuthPlugin, Column, HandshakePacket};
 use mysql_common::row::convert::{from_row_opt, FromRow};
-use mysql_common::value::{TextValue, ValueDeserializer};
 
 pub(crate) use mysql_common::params::Params;
 pub(crate) use mysql_common::row::Row;
@@ -453,10 +453,7 @@ fn eof_status(payload: &[u8]) -> StatusFlags {
 
 /// A text-protocol value as the binary protocol would have typed it: an integer column is an `Int` (or a `UInt`
 /// when UNSIGNED), everything else stays bytes. The data step reads 1.5.5's rows through this typing.
-fn typed(column: &Column, value: Value) -> Value {
-    let Value::Bytes(bytes) = &value else {
-        return value;
-    };
+fn typed(column: &Column, bytes: RawBytes<'_, LenEnc>) -> Value {
     let integer = matches!(
         column.column_type(),
         ColumnType::MYSQL_TYPE_TINY
@@ -466,30 +463,41 @@ fn typed(column: &Column, value: Value) -> Value {
             | ColumnType::MYSQL_TYPE_INT24
             | ColumnType::MYSQL_TYPE_YEAR
     );
-    if !integer {
-        return value;
+    if integer {
+        if let Ok(text) = std::str::from_utf8(&bytes.0) {
+            let parsed = if column.flags().contains(ColumnFlags::UNSIGNED_FLAG) {
+                text.parse::<u64>().ok().map(Value::UInt)
+            } else {
+                text.parse::<i64>().ok().map(Value::Int)
+            };
+            if let Some(value) = parsed {
+                return value;
+            }
+        }
     }
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return value;
-    };
-    if column.flags().contains(ColumnFlags::UNSIGNED_FLAG) {
-        text.parse::<u64>().map_or(value, Value::UInt)
-    } else {
-        text.parse::<i64>().map_or(value, Value::Int)
-    }
+    Value::Bytes(bytes.0.into_owned())
 }
 
-fn parse_row(payload: &[u8], columns: Arc<[Column]>) -> Result<Row> {
+/// Validate every text field against its packet, including fields in a row the caller discards.
+fn parse_row(payload: &[u8], columns: &Arc<[Column]>, keep: bool) -> Result<Option<Row>> {
     let mut input = ParseBuf(payload);
-    let mut values = Vec::with_capacity(columns.len());
+    let mut values = keep.then(|| Vec::with_capacity(columns.len()));
     for column in columns.iter() {
-        let value = input
-            .parse::<ValueDeserializer<TextValue>>(())
-            .map_err(|_| Error::Protocol("a malformed result row"))?
-            .0;
-        values.push(typed(column, value));
+        let bytes = if input.0.first() == Some(&0xfb) {
+            input.skip(1);
+            None
+        } else {
+            Some(
+                input
+                    .parse::<RawBytes<'_, LenEnc>>(())
+                    .map_err(|_| Error::Protocol("a malformed result row"))?,
+            )
+        };
+        if let Some(values) = &mut values {
+            values.push(bytes.map_or(Value::NULL, |bytes| typed(column, bytes)));
+        }
     }
-    Ok(mysql_common::row::new_row(values, columns))
+    Ok(values.map(|values| mysql_common::row::new_row(values, Arc::clone(columns))))
 }
 
 /// `row` as `T`; a value that does not convert is named by type only.
@@ -627,14 +635,14 @@ impl Conn {
     }
 
     async fn initialize(&mut self) -> Result<()> {
-        match self.run(INIT_BATCH.as_bytes()).await {
+        match self.run(INIT_BATCH.as_bytes(), 0).await {
             Ok(_) => return Ok(()),
             // Older dialects and managed SQL filters can reject the combined spelling.
             Err(Error::MySql(e)) if matches!(e.code, 1064 | 1142 | 1143 | 1193 | 1227) => {}
             Err(e) => return Err(e),
         }
         for statement in INIT {
-            self.run(statement.as_bytes()).await?;
+            self.run(statement.as_bytes(), 0).await?;
         }
         Ok(())
     }
@@ -736,8 +744,20 @@ impl Conn {
 
     /// One whole packet (continuations joined). An ERR packet is the error; a MariaDB progress report is skipped.
     async fn read_packet(&mut self) -> Result<SecureVec> {
+        let mut payload = SecureVec::new();
+        self.read_packet_into(&mut payload).await?;
+        Ok(payload)
+    }
+
+    async fn read_packet_into(&mut self, payload: &mut SecureVec) -> Result<()> {
         for _ in 0..MAX_PROGRESS_PACKETS {
-            let mut payload = SecureVec::new();
+            // Reuse ordinary packet storage across a result. Release an oversized row
+            // before reading the next packet so it cannot pin a large scratch allocation.
+            if payload.capacity() > READ_CHUNK as usize {
+                *payload = SecureVec::new();
+            } else {
+                payload.clear();
+            }
             loop {
                 while self.inbuf.len() < FRAME_HEADER {
                     self.fill().await?;
@@ -775,14 +795,14 @@ impl Conn {
                     self.broken = true;
                     return Err(Error::Protocol("an empty packet"));
                 }
-                Some(0xff) => match parse_err(&payload) {
+                Some(0xff) => match parse_err(payload) {
                     Some(e) => {
                         self.sess.status = StatusFlags::empty();
                         return Err(Error::MySql(e));
                     }
                     None => continue,
                 },
-                Some(_) => return Ok(payload),
+                Some(_) => return Ok(()),
             }
         }
         self.broken = true;
@@ -1103,7 +1123,7 @@ impl Conn {
         }
         if self.rollback_pending {
             self.rollback_pending = false;
-            if let Err(e) = self.run(b"ROLLBACK").await {
+            if let Err(e) = self.run(b"ROLLBACK", 0).await {
                 self.broken = true;
                 return Err(e);
             }
@@ -1111,13 +1131,18 @@ impl Conn {
         Ok(())
     }
 
-    /// One text statement, whole result: the rows of its one result set (none for an OK).
-    async fn run(&mut self, sql: &[u8]) -> Result<Vec<Row>> {
-        self.command(COM_QUERY, sql).await?;
-        let first = self.read_packet().await?;
-        match first[0] {
+    async fn run(&mut self, sql: impl AsRef<[u8]>, keep: usize) -> Result<Vec<Row>> {
+        self.command(COM_QUERY, sql.as_ref()).await?;
+        drop(sql);
+        self.read_result(keep).await
+    }
+
+    /// Drain and validate the whole result, retaining at most the rows requested by the caller.
+    async fn read_result(&mut self, keep: usize) -> Result<Vec<Row>> {
+        let mut packet = self.read_packet().await?;
+        match packet[0] {
             0x00 => {
-                self.sess.status = ok_status(&first)?;
+                self.sess.status = ok_status(&packet)?;
                 return Ok(Vec::new());
             }
             0xfb => {
@@ -1126,25 +1151,24 @@ impl Conn {
             }
             _ => {}
         }
-        let count = match lenenc(&first) {
+        let count = match lenenc(&packet) {
             Some((n, _)) if n > 0 && n <= MAX_COLUMNS as u64 => usize::try_from(n).unwrap_or(0),
             _ => {
                 self.broken = true;
                 return Err(Error::Protocol("a malformed result set header"));
             }
         };
-        drop(first);
         let mut columns = Vec::with_capacity(count);
         for _ in 0..count {
-            let packet = self.read_packet().await?;
+            self.read_packet_into(&mut packet).await?;
             let column: Column = ParseBuf(&packet[..]).parse(()).map_err(|_| {
                 self.broken = true;
                 Error::Protocol("a malformed column definition")
             })?;
             columns.push(column);
         }
-        let eof = self.read_packet().await?;
-        if !is_eof(&eof) {
+        self.read_packet_into(&mut packet).await?;
+        if !is_eof(&packet) {
             self.broken = true;
             return Err(Error::Protocol("a column list not closed by EOF"));
         }
@@ -1152,7 +1176,7 @@ impl Conn {
         let mut rows = Vec::new();
         let (mut bytes, mut count) = (0usize, 0usize);
         loop {
-            let packet = self.read_packet().await?;
+            self.read_packet_into(&mut packet).await?;
             if is_eof(&packet) {
                 self.sess.status = eof_status(&packet);
                 break;
@@ -1163,7 +1187,9 @@ impl Conn {
                 self.broken = true;
                 return Err(Error::Protocol("a result set over the client's limit"));
             }
-            rows.push(parse_row(&packet, columns.clone())?);
+            if let Some(row) = parse_row(&packet, &columns, rows.len() < keep)? {
+                rows.push(row);
+            }
         }
         if self
             .sess
@@ -1177,9 +1203,9 @@ impl Conn {
         Ok(rows)
     }
 
-    async fn query_rows(&mut self, sql: &[u8]) -> Result<Vec<Row>> {
+    async fn query_rows(&mut self, sql: impl AsRef<[u8]>, keep: usize) -> Result<Vec<Row>> {
         self.settle().await?;
-        self.run(sql).await
+        self.run(sql, keep).await
     }
 
     pub(crate) async fn ping(&mut self) -> Result<()> {
@@ -1191,7 +1217,9 @@ impl Conn {
     }
 
     pub(crate) async fn query<T: FromRow>(&mut self, sql: impl AsRef<str>) -> Result<Vec<T>> {
-        let rows = self.query_rows(sql.as_ref().as_bytes()).await?;
+        let rows = self
+            .query_rows(sql.as_ref().as_bytes(), MAX_RESULT_ROWS)
+            .await?;
         rows.into_iter().map(convert::<T>).collect()
     }
 
@@ -1199,12 +1227,12 @@ impl Conn {
         &mut self,
         sql: impl AsRef<str>,
     ) -> Result<Option<T>> {
-        let rows = self.query_rows(sql.as_ref().as_bytes()).await?;
+        let rows = self.query_rows(sql.as_ref().as_bytes(), 1).await?;
         rows.into_iter().next().map(convert::<T>).transpose()
     }
 
     pub(crate) async fn query_drop(&mut self, sql: impl AsRef<str>) -> Result<()> {
-        self.query_rows(sql.as_ref().as_bytes()).await.map(drop)
+        self.query_rows(sql.as_ref().as_bytes(), 0).await.map(drop)
     }
 
     /// The explicitly admitted client command ceiling, enforced by `command` on this same session.
@@ -1214,10 +1242,10 @@ impl Conn {
         self.sess.client_request_limit
     }
 
-    async fn exec_rows(&mut self, sql: &str, params: Params) -> Result<Vec<Row>> {
+    async fn exec_rows(&mut self, sql: &str, params: Params, keep: usize) -> Result<Vec<Row>> {
         let text = render_statement(sql, &params)?;
         drop(params);
-        self.query_rows(&text).await
+        self.query_rows(text, keep).await
     }
 
     pub(crate) async fn exec<T: FromRow>(
@@ -1225,7 +1253,9 @@ impl Conn {
         sql: impl AsRef<str>,
         params: impl Into<Params>,
     ) -> Result<Vec<T>> {
-        let rows = self.exec_rows(sql.as_ref(), params.into()).await?;
+        let rows = self
+            .exec_rows(sql.as_ref(), params.into(), MAX_RESULT_ROWS)
+            .await?;
         rows.into_iter().map(convert::<T>).collect()
     }
 
@@ -1234,7 +1264,7 @@ impl Conn {
         sql: impl AsRef<str>,
         params: impl Into<Params>,
     ) -> Result<Option<T>> {
-        let rows = self.exec_rows(sql.as_ref(), params.into()).await?;
+        let rows = self.exec_rows(sql.as_ref(), params.into(), 1).await?;
         rows.into_iter().next().map(convert::<T>).transpose()
     }
 
@@ -1243,7 +1273,9 @@ impl Conn {
         sql: impl AsRef<str>,
         params: impl Into<Params>,
     ) -> Result<()> {
-        self.exec_rows(sql.as_ref(), params.into()).await.map(drop)
+        self.exec_rows(sql.as_ref(), params.into(), 0)
+            .await
+            .map(drop)
     }
 
     /// `START TRANSACTION`: rolled back unless committed.
