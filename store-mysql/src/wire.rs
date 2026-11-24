@@ -620,14 +620,14 @@ impl Conn {
     }
 
     async fn initialize(&mut self) -> Result<()> {
-        match self.run(INIT_BATCH).await {
+        match self.run(INIT_BATCH.as_bytes()).await {
             Ok(_) => return Ok(()),
             // Older dialects and managed SQL filters can reject the combined spelling.
             Err(Error::MySql(e)) if matches!(e.code, 1064 | 1142 | 1143 | 1193 | 1227) => {}
             Err(e) => return Err(e),
         }
         for statement in INIT {
-            self.run(statement).await?;
+            self.run(statement.as_bytes()).await?;
         }
         Ok(())
     }
@@ -1098,7 +1098,7 @@ impl Conn {
         }
         if self.rollback_pending {
             self.rollback_pending = false;
-            if let Err(e) = self.run("ROLLBACK").await {
+            if let Err(e) = self.run(b"ROLLBACK").await {
                 self.broken = true;
                 return Err(e);
             }
@@ -1107,8 +1107,8 @@ impl Conn {
     }
 
     /// One text statement, whole result: the rows of its one result set (none for an OK).
-    async fn run(&mut self, sql: &str) -> Result<Vec<Row>> {
-        self.command(COM_QUERY, sql.as_bytes()).await?;
+    async fn run(&mut self, sql: &[u8]) -> Result<Vec<Row>> {
+        self.command(COM_QUERY, sql).await?;
         let first = self.read_packet().await?;
         match first[0] {
             0x00 => {
@@ -1172,7 +1172,7 @@ impl Conn {
         Ok(rows)
     }
 
-    async fn query_rows(&mut self, sql: &str) -> Result<Vec<Row>> {
+    async fn query_rows(&mut self, sql: &[u8]) -> Result<Vec<Row>> {
         self.settle().await?;
         self.run(sql).await
     }
@@ -1186,7 +1186,7 @@ impl Conn {
     }
 
     pub(crate) async fn query<T: FromRow>(&mut self, sql: impl AsRef<str>) -> Result<Vec<T>> {
-        let rows = self.query_rows(sql.as_ref()).await?;
+        let rows = self.query_rows(sql.as_ref().as_bytes()).await?;
         rows.into_iter().map(convert::<T>).collect()
     }
 
@@ -1194,12 +1194,12 @@ impl Conn {
         &mut self,
         sql: impl AsRef<str>,
     ) -> Result<Option<T>> {
-        let rows = self.query_rows(sql.as_ref()).await?;
+        let rows = self.query_rows(sql.as_ref().as_bytes()).await?;
         rows.into_iter().next().map(convert::<T>).transpose()
     }
 
     pub(crate) async fn query_drop(&mut self, sql: impl AsRef<str>) -> Result<()> {
-        self.query_rows(sql.as_ref()).await.map(drop)
+        self.query_rows(sql.as_ref().as_bytes()).await.map(drop)
     }
 
     /// The explicitly admitted client command ceiling, enforced by `command` on this same session.
@@ -1211,9 +1211,8 @@ impl Conn {
 
     async fn exec_rows(&mut self, sql: &str, params: Params) -> Result<Vec<Row>> {
         let text = render_statement(sql, &params)?;
-        let text = std::str::from_utf8(&text)
-            .map_err(|_| Error::Protocol("rendered statement is not UTF-8"))?;
-        self.query_rows(text).await
+        drop(params);
+        self.query_rows(&text).await
     }
 
     pub(crate) async fn exec<T: FromRow>(

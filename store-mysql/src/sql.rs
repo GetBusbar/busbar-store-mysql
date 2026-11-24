@@ -9,7 +9,7 @@
 
 use std::io::Write as _;
 
-use busbar_plugin_abi::secure::SecureVec;
+use busbar_plugin_abi::secure::{SecureVec, Tail};
 use mysql_common::params::Params;
 use mysql_common::value::Value;
 
@@ -45,17 +45,33 @@ impl std::fmt::Display for Mismatch {
     }
 }
 
+fn hex_literal_len(bytes: &[u8]) -> Result<usize, Mismatch> {
+    bytes
+        .len()
+        .checked_mul(2)
+        .and_then(|n| n.checked_add(3))
+        .ok_or(Mismatch::Allocation)
+}
+
 fn literal(out: &mut SecureVec, value: &Value) -> Result<(), Mismatch> {
     match value {
         Value::NULL => out.extend(b"NULL").map_err(|_| Mismatch::Allocation)?,
         Value::Int(i) => write!(out, "{i}").map_err(|_| Mismatch::Allocation)?,
         Value::UInt(u) => write!(out, "{u}").map_err(|_| Mismatch::Allocation)?,
         Value::Bytes(bytes) => {
-            out.extend(b"X'").map_err(|_| Mismatch::Allocation)?;
-            for b in bytes {
-                write!(out, "{b:02x}").map_err(|_| Mismatch::Allocation)?;
-            }
-            out.push(b'\'').map_err(|_| Mismatch::Allocation)?;
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            let len = hex_literal_len(bytes)?;
+            out.read_into(len, Tail::Wipe, |buf| {
+                buf[..2].copy_from_slice(b"X'");
+                for (pair, &byte) in buf[2..len - 1].chunks_exact_mut(2).zip(bytes) {
+                    pair[0] = HEX[usize::from(byte >> 4)];
+                    pair[1] = HEX[usize::from(byte & 0x0f)];
+                }
+                buf[len - 1] = b'\'';
+                Ok(len)
+            })
+            .map_err(|_| Mismatch::Allocation)?
+            .map_err(|_| Mismatch::Allocation)?;
         }
         _ => return Err(Mismatch::Unsupported),
     }
@@ -69,16 +85,25 @@ fn is_name(c: char) -> bool {
 /// Replace every `?` and `:name` outside a quoted run with its literal. A quoted run (`'..'`, `".."` or
 /// `` `..` ``) is copied whole; a doubled quote closes and reopens it, which this scan reads the same way.
 pub(crate) fn render(sql: &str, params: &Params) -> Result<SecureVec, Mismatch> {
-    let mut out = SecureVec::with_capacity(sql.len()).map_err(|_| Mismatch::Allocation)?;
+    // A positional byte literal replaces one mark with 2 * len + 3 bytes. Leave
+    // room for the rest of the template before writing a large key or value.
+    let mut capacity = sql.len();
+    if let Params::Positional(values) = params {
+        for value in values {
+            if let Value::Bytes(bytes) = value {
+                capacity = capacity
+                    .checked_add(hex_literal_len(bytes)? - 1)
+                    .ok_or(Mismatch::Allocation)?;
+            }
+        }
+    }
+    let mut out = SecureVec::with_capacity(capacity).map_err(|_| Mismatch::Allocation)?;
     let mut quote: Option<char> = None;
     let mut next = 0usize;
-    let mut used_names = false;
-    let mut used_marks = false;
+    let mut start = 0;
     let mut chars = sql.char_indices().peekable();
     while let Some((at, c)) = chars.next() {
         if let Some(q) = quote {
-            out.extend(c.encode_utf8(&mut [0; 4]).as_bytes())
-                .map_err(|_| Mismatch::Allocation)?;
             if c == q {
                 quote = None;
             }
@@ -87,11 +112,11 @@ pub(crate) fn render(sql: &str, params: &Params) -> Result<SecureVec, Mismatch> 
         match c {
             '\'' | '"' | '`' => {
                 quote = Some(c);
-                out.extend(c.encode_utf8(&mut [0; 4]).as_bytes())
-                    .map_err(|_| Mismatch::Allocation)?;
             }
             '?' => {
-                used_marks = true;
+                out.extend(&sql.as_bytes()[start..at])
+                    .map_err(|_| Mismatch::Allocation)?;
+                start = at + 1;
                 match params {
                     Params::Positional(values) => match values.get(next) {
                         Some(v) => literal(&mut out, v)?,
@@ -113,9 +138,10 @@ pub(crate) fn render(sql: &str, params: &Params) -> Result<SecureVec, Mismatch> 
                 next += 1;
             }
             ':' if chars.peek().is_some_and(|(_, n)| is_name(*n)) => {
-                used_names = true;
-                let start = at + 1;
-                let mut end = start;
+                out.extend(&sql.as_bytes()[start..at])
+                    .map_err(|_| Mismatch::Allocation)?;
+                let name_start = at + 1;
+                let mut end = name_start;
                 while let Some((i, n)) = chars.peek().copied() {
                     if !is_name(n) {
                         break;
@@ -123,7 +149,8 @@ pub(crate) fn render(sql: &str, params: &Params) -> Result<SecureVec, Mismatch> 
                     end = i + n.len_utf8();
                     chars.next();
                 }
-                let name = &sql[start..end];
+                let name = &sql[name_start..end];
+                start = end;
                 match params {
                     Params::Named(map) => match map.get(name.as_bytes()) {
                         Some(v) => literal(&mut out, v)?,
@@ -132,14 +159,11 @@ pub(crate) fn render(sql: &str, params: &Params) -> Result<SecureVec, Mismatch> 
                     _ => return Err(Mismatch::Mixed),
                 }
             }
-            _ => out
-                .extend(c.encode_utf8(&mut [0; 4]).as_bytes())
-                .map_err(|_| Mismatch::Allocation)?,
+            _ => {}
         }
     }
-    if used_names && used_marks {
-        return Err(Mismatch::Mixed);
-    }
+    out.extend(&sql.as_bytes()[start..])
+        .map_err(|_| Mismatch::Allocation)?;
     if let Params::Positional(values) = params {
         if values.len() != next {
             return Err(Mismatch::Positional {

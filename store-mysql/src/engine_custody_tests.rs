@@ -181,7 +181,7 @@ type Row = (SecureVec, SecureVec);
 fn fetched_rows_are_adopted_into_sdk_owners() {
     let _: fn(Vec<u8>, Vec<u8>) -> (SecureVec, SecureVec) = adopt_row;
     let _: fn(Vec<RawRow>) -> Result<Vec<Row>> = adopt_rows;
-    let _: fn(&mut Vec<Row>, &[u8]) -> Option<SecureVec> = take_row;
+    let _: fn(&mut Vec<Row>, &[u8]) -> Option<Row> = take_row;
 }
 
 /// DES-store-zeroizing-residual T4(d) (#24), scoped to the adoption step: value cells move out of
@@ -200,7 +200,9 @@ fn adopted_row_values_leave_no_copy_after_the_drop() {
         ];
         let mut adopted = adopt_rows(rows).unwrap();
         for key in [&b"k2"[..], b"k1", b"k3"] {
-            let value = take_row(&mut adopted, key).expect("every fetched key is present");
+            let (stored, value) =
+                take_row(&mut adopted, key).expect("every fetched key is present");
+            assert_eq!(stored.as_slice(), key);
             assert_eq!(value.len(), proof.payload().len());
         }
         assert!(

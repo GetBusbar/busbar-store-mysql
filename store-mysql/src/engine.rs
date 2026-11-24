@@ -360,13 +360,13 @@ fn adopt_rows(rows: Vec<(Vec<u8>, Vec<u8>)>) -> Result<Vec<(SecureVec, SecureVec
     Ok(adopted)
 }
 
-/// The value of the row whose stored key is `key`, taken out of `rows` (at most one batch: a
+/// The row whose stored key is `key`, taken out of `rows` (at most one batch: a
 /// linear search, no hashing); `None` when no row has it.
-fn take_row(rows: &mut Vec<(SecureVec, SecureVec)>, key: &[u8]) -> Option<SecureVec> {
+fn take_row(rows: &mut Vec<(SecureVec, SecureVec)>, key: &[u8]) -> Option<(SecureVec, SecureVec)> {
     let at = rows
         .iter()
         .position(|(stored, _)| stored.as_slice() == key)?;
-    Some(rows.swap_remove(at).1)
+    Some(rows.swap_remove(at))
 }
 
 /// A `clock` request: the dataset, 16 bytes.
@@ -658,13 +658,12 @@ pub(crate) async fn scan(
     page.try_reserve_exact(fetch).map_err(|_| limit())?;
     let mut used = 0usize;
     'page: for chunk in keys[..fetch].chunks(VALUE_BATCH) {
-        let mut hashes = Vec::with_capacity(chunk.len());
-        let mut marks = String::new();
-        let mut params = vec![Value::Bytes(req.namespace.to_vec())];
+        let mut marks = String::with_capacity(2 * chunk.len());
+        let mut params = Vec::with_capacity(1 + chunk.len());
+        params.push(Value::Bytes(req.namespace.to_vec()));
         for key in chunk {
             let hash = hash_parts(crypto, &req.namespace, key)?;
             params.push(Value::Bytes(hash.to_vec()));
-            hashes.push(hash);
             marks.push_str(if marks.is_empty() { "?" } else { ",?" });
         }
         let sql = format!(
@@ -674,14 +673,14 @@ pub(crate) async fn scan(
             tx.exec(sql, Params::Positional(params)).await.map_err(db)?;
         let mut adopted = adopt_rows(rows)?;
         for key in chunk {
-            let value = take_row(&mut adopted, key).ok_or_else(corrupt)?;
+            let (stored, value) = take_row(&mut adopted, key).ok_or_else(corrupt)?;
             let size = key.len().checked_add(value.len()).ok_or_else(limit)?;
             if size > req.max_bytes - used {
                 more = true;
                 break 'page;
             }
             used += size;
-            page.push((held(key)?, value));
+            page.push((stored, value));
         }
     }
     if more && page.is_empty() {
