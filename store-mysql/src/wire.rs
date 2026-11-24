@@ -54,6 +54,9 @@ const INIT_BATCH: &str = "SET SESSION sql_mode = CONCAT(@@sql_mode, ',STRICT_ALL
 const MAX_COLUMNS: usize = 4096;
 const MAX_RESULT_ROWS: usize = 1_000_000;
 const MAX_RESULT_BYTES: usize = 256 * 1024 * 1024;
+/// A full three-byte MySQL frame length signals a continuation frame.
+const MAX_FRAME_BODY: usize = 0xff_ffff;
+const FRAME_HEADER: usize = 4;
 const MAX_PAYLOAD: usize = 256 * 1024 * 1024;
 const MAX_PROGRESS_PACKETS: usize = 1024;
 const READ_CHUNK: u32 = 16 * 1024;
@@ -293,7 +296,6 @@ enum Plug {
 }
 
 /// What the server tied to one socket (the handshake's facts), kept with its pooled-conn id.
-#[derive(Clone)]
 struct Session {
     /// An explicitly configured outbound command ceiling; the handshake default is not one.
     client_request_limit: Option<usize>,
@@ -435,6 +437,11 @@ fn ok_status(payload: &[u8]) -> Result<StatusFlags> {
     Ok(StatusFlags::from_bits_truncate(u16::from_le_bytes([
         bytes[0], bytes[1],
     ])))
+}
+
+/// In a text result, 0xfe also starts an eight-byte length. Only the shorter packet is EOF.
+fn is_eof(payload: &[u8]) -> bool {
+    payload.first() == Some(&0xfe) && payload.len() < 9
 }
 
 /// An EOF packet's status flags (`0xfe`, warnings u16, status u16).
@@ -665,11 +672,6 @@ impl Conn {
         }
     }
 
-    /// Drop `n` bytes off the front of the input buffer, wiping what the move leaves behind.
-    fn consume(&mut self, n: usize) {
-        self.inbuf.consume(n);
-    }
-
     async fn write_raw(&mut self, bytes: &[u8]) -> Result<()> {
         let written = match &mut self.io {
             Io::Need(c) => nd::write(c, bytes).await.map_err(Error::Need),
@@ -685,24 +687,31 @@ impl Conn {
         written
     }
 
-    /// One packet (or several, over 16 MiB) with the next sequence ids.
-    async fn send(&mut self, payload: &[u8]) -> Result<()> {
-        let packets = payload.len() / 0xff_ffff + 1;
+    /// Frame the optional command byte and its data directly in the buffer sent to the host.
+    async fn send(&mut self, mut cmd: Option<u8>, mut data: &[u8]) -> Result<()> {
+        let mut remaining = data
+            .len()
+            .checked_add(cmd.as_slice().len())
+            .ok_or_else(|| allocation(busbar_plugin_abi::secure::Overflow))?;
+        let packets = remaining / MAX_FRAME_BODY + 1;
         let size = packets
-            .checked_mul(4)
-            .and_then(|headers| payload.len().checked_add(headers))
+            .checked_mul(FRAME_HEADER)
+            .and_then(|headers| remaining.checked_add(headers))
             .ok_or_else(|| allocation(busbar_plugin_abi::secure::Overflow))?;
         let mut out = SecureVec::with_capacity(size).map_err(allocation)?;
-        let mut rest = payload;
         loop {
-            let n = rest.len().min(0xff_ffff);
-            let head = u32::try_from(n).unwrap_or(0xff_ffff).to_le_bytes();
-            out.extend(&head[..3]).map_err(allocation)?;
-            out.push(self.seq).map_err(allocation)?;
+            let n = remaining.min(MAX_FRAME_BODY);
+            let mut header = n.to_le_bytes();
+            header[3] = self.seq;
+            out.extend(&header[..FRAME_HEADER]).map_err(allocation)?;
             self.seq = self.seq.wrapping_add(1);
-            out.extend(&rest[..n]).map_err(allocation)?;
-            rest = &rest[n..];
-            if n < 0xff_ffff {
+            let prefix = cmd.take();
+            out.extend(prefix.as_slice()).map_err(allocation)?;
+            let (chunk, rest) = data.split_at(n - prefix.as_slice().len());
+            out.extend(chunk).map_err(allocation)?;
+            data = rest;
+            remaining -= n;
+            if n < MAX_FRAME_BODY {
                 break;
             }
         }
@@ -715,21 +724,14 @@ impl Conn {
             return Err(Error::Io("connection is broken"));
         }
         self.seq = 0;
-        let size = data
-            .len()
-            .checked_add(1)
-            .ok_or_else(|| allocation(busbar_plugin_abi::secure::Overflow))?;
         if self
             .sess
             .client_request_limit
-            .is_some_and(|limit| size > limit)
+            .is_some_and(|limit| data.len() >= limit)
         {
             return Err(allocation(busbar_plugin_abi::secure::Overflow));
         }
-        let mut payload = SecureVec::with_capacity(size).map_err(allocation)?;
-        payload.push(cmd).map_err(allocation)?;
-        payload.extend(data).map_err(allocation)?;
-        self.send(&payload).await
+        self.send(Some(cmd), data).await
     }
 
     /// One whole packet (continuations joined). An ERR packet is the error; a MariaDB progress report is skipped.
@@ -737,7 +739,7 @@ impl Conn {
         for _ in 0..MAX_PROGRESS_PACKETS {
             let mut payload = SecureVec::new();
             loop {
-                while self.inbuf.len() < 4 {
+                while self.inbuf.len() < FRAME_HEADER {
                     self.fill().await?;
                 }
                 let len = usize::from(self.inbuf[0])
@@ -748,7 +750,8 @@ impl Conn {
                     self.broken = true;
                     return Err(Error::Protocol("a packet over the client's limit"));
                 }
-                while self.inbuf.len() < 4 + len {
+                let end = FRAME_HEADER + len;
+                while self.inbuf.len() < end {
                     self.fill().await?;
                 }
                 if seq != self.seq {
@@ -756,12 +759,14 @@ impl Conn {
                     return Err(Error::Protocol("a packet out of sequence"));
                 }
                 self.seq = self.seq.wrapping_add(1);
-                payload.extend(&self.inbuf[4..4 + len]).map_err(|e| {
-                    self.broken = true;
-                    allocation(e)
-                })?;
-                self.consume(4 + len);
-                if len < 0xff_ffff {
+                payload
+                    .extend(&self.inbuf[FRAME_HEADER..end])
+                    .map_err(|e| {
+                        self.broken = true;
+                        allocation(e)
+                    })?;
+                self.inbuf.consume(end);
+                if len < MAX_FRAME_BODY {
                     break;
                 }
             }
@@ -873,7 +878,7 @@ impl Conn {
         request[..4].copy_from_slice(&self.sess.caps.bits().to_le_bytes());
         request[4..8].copy_from_slice(&Self::max_packet(opts).to_le_bytes());
         request[8] = self.collation();
-        self.send(&request).await?;
+        self.send(None, &request).await?;
         if !self.inbuf.is_empty() {
             self.broken = true;
             return Err(Error::Protocol(
@@ -996,7 +1001,7 @@ impl Conn {
         }
         put_lenenc(&mut p, attrs.len())?;
         p.extend(&attrs).map_err(allocation)?;
-        self.send(&p).await
+        self.send(None, &p).await
     }
 
     /// Read the server's answers to the handshake response until it says OK: a fast-auth success, a full
@@ -1044,7 +1049,7 @@ impl Conn {
                     self.sess.plugin = plugin;
                     self.sess.nonce = data;
                     let response = self.auth_response(crypto, opts, plugin, &self.sess.nonce)?;
-                    self.send(&response).await?;
+                    self.send(None, &response).await?;
                 }
                 _ => {
                     self.broken = true;
@@ -1057,9 +1062,9 @@ impl Conn {
     async fn full_auth(&mut self, crypto: &dyn Crypto, opts: &Opts) -> Result<()> {
         // Over a unix socket or TLS the password goes as is (libmysqlclient's rule).
         if self.sess.socket || self.sess.tls {
-            return self.send(&Self::password_nul(opts)?).await;
+            return self.send(None, &Self::password_nul(opts)?).await;
         }
-        self.send(&[0x02]).await?;
+        self.send(None, &[0x02]).await?;
         let reply = self.read_packet().await?;
         let der = pem_der(reply.get(1..).unwrap_or_default())
             .ok_or(Error::Protocol("the server's public key is not PEM"))?;
@@ -1086,7 +1091,7 @@ impl Conn {
                 .map_err(allocation)?;
         }
         let encrypted = crypto.rsa_oaep_sha1(&der, &masked)?;
-        self.send(&encrypted).await
+        self.send(None, &encrypted).await
     }
 
     // ---- statements ----
@@ -1139,7 +1144,7 @@ impl Conn {
             columns.push(column);
         }
         let eof = self.read_packet().await?;
-        if eof[0] != 0xfe || eof.len() >= 9 {
+        if !is_eof(&eof) {
             self.broken = true;
             return Err(Error::Protocol("a column list not closed by EOF"));
         }
@@ -1148,7 +1153,7 @@ impl Conn {
         let (mut bytes, mut count) = (0usize, 0usize);
         loop {
             let packet = self.read_packet().await?;
-            if packet[0] == 0xfe && packet.len() < 9 {
+            if is_eof(&packet) {
                 self.sess.status = eof_status(&packet);
                 break;
             }

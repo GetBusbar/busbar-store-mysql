@@ -35,12 +35,6 @@ pub(crate) const OLD: [&str; 8] = [
     "audit_log",
     "denylist",
 ];
-const NATIVE: [&str; 4] = [
-    "busbar_v4_meta",
-    "busbar_v4_records",
-    "busbar_v4_slots",
-    "busbar_v4_locks",
-];
 /// The renamed 1.5.5 tables' prefix (the rollback source).
 pub(crate) const SAVED: &str = "busbar155_";
 const ORPHAN: &str = "busbar16_orphan_";
@@ -248,7 +242,7 @@ async fn detect(c: &mut Conn) -> Result<Arm, String> {
     let old = OLD.iter().filter(|t| has(t)).count();
     if let Some(other) = names.iter().find(|n| {
         !OLD.contains(&n.as_str())
-            && !NATIVE.contains(&n.as_str())
+            && !schema::NATIVE_TABLES.contains(&n.as_str())
             && n.as_str() != "busbar16_poison"
             && !n.starts_with(ORPHAN)
             && !n.strip_prefix(SAVED).is_some_and(|t| OLD.contains(&t))
@@ -261,7 +255,7 @@ async fn detect(c: &mut Conn) -> Result<Arm, String> {
     // Native tables before the marker are this step's own leftovers: created empty, and filled
     // only in the transaction that writes the marker.
     // (The lock rows are not records: they exist only once a namespace has been read or written.)
-    for t in NATIVE[1..3].iter().filter(|t| has(t)) {
+    for t in [schema::RECORDS, schema::SLOTS].iter().filter(|t| has(t)) {
         let rows: Option<u64> = c
             .query_first(format!("SELECT COUNT(*) FROM {t}"))
             .await
@@ -652,8 +646,10 @@ struct Legacy {
     role: u8,
     /// The column names, unquoted, in table order: the 1.5.5 reference names (this store's columns carry them).
     names: Vec<String>,
-    columns: Vec<String>,
-    primary: Vec<String>,
+    key_columns: usize,
+    order: String,
+    select: String,
+    lookup: String,
 }
 
 /// The role of each legacy table (DESIGN-REFINE R2): the retired R0 tag its records held in 1.5.5. The store states
@@ -722,33 +718,44 @@ async fn legacy(c: &mut Conn, prefix: &str) -> Result<Vec<Legacy>, String> {
                 "UNKNOWN: the 1.5.5 table `{name}` has no legacy role; nothing was written"
             ));
         };
-        let quote = |n: &String| format!("`{}`", n.replace('`', "``"));
-        out.push(Legacy {
-            name,
-            role,
-            names: columns.clone(),
-            columns: columns.iter().map(quote).collect(),
-            primary: primary.iter().map(quote).collect(),
-        });
+        out.push(Legacy::new(name, role, columns, &primary));
     }
     Ok(out)
 }
 
 impl Legacy {
+    fn new(name: &'static str, role: u8, names: Vec<String>, primary: &[String]) -> Self {
+        let quote = |n: &String| format!("`{}`", n.replace('`', "``"));
+        let keys: Vec<String> = primary.iter().map(quote).collect();
+        let order = keys.join(", ");
+        let columns = names.iter().map(quote).collect::<Vec<_>>().join(", ");
+        let select = format!("{order}, {columns}");
+        let filter = keys
+            .iter()
+            .map(|p| format!("{p} = ?"))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        let lookup = format!("SELECT {select} FROM {SAVED}{name} WHERE {filter}");
+        Self {
+            name,
+            role,
+            names,
+            key_columns: primary.len(),
+            order,
+            select,
+            lookup,
+        }
+    }
+
     /// This table's `R0_HEAD` row.
     fn head(&self) -> (Vec<u8>, Vec<u8>) {
         let names: Vec<&str> = self.names.iter().map(String::as_str).collect();
-        head_row(self.name, self.role, self.primary.len(), &names)
-    }
-
-    /// The select of one row: the primary-key columns, then every column in table order.
-    fn select(&self) -> String {
-        format!("{}, {}", self.primary.join(", "), self.columns.join(", "))
+        head_row(self.name, self.role, self.key_columns, &names)
     }
 
     /// One row's legacy key and value from its `select` values.
     fn encode(&self, values: &[Value]) -> Result<(Vec<u8>, Vec<u8>), String> {
-        let n = self.primary.len();
+        let n = self.key_columns;
         let cells: Option<Vec<Cell<'_>>> = values.iter().map(cell).collect();
         let Some(cells) = cells else {
             return Err(format!(
@@ -858,10 +865,13 @@ impl Pass<'_> {
             );
             let rows: Vec<Row> = c.exec(sql, params).await.map_err(lost)?;
             let full = rows.len() == PAGE;
-            for row in rows {
-                let values = row.unwrap();
+            for (index, row) in rows.into_iter().enumerate() {
+                let mut values = row.unwrap();
                 let (key, value) = encode(spec, &values)?;
-                after = Some(values[..n].to_vec());
+                if index + 1 == PAGE {
+                    values.truncate(n);
+                    after = Some(values);
+                }
                 self.emit(c, key, value).await?;
             }
             if !full {
@@ -880,8 +890,8 @@ impl Pass<'_> {
     ) -> Result<(), String> {
         let (key, value) = table.head();
         self.emit(c, key, value).await?;
-        let n = table.primary.len();
-        let order = table.primary.join(", ");
+        let n = table.key_columns;
+        let order = &table.order;
         let mut after: Option<Vec<Value>> = None;
         loop {
             let (filter, params) = match after.take() {
@@ -893,15 +903,17 @@ impl Pass<'_> {
             };
             let sql = format!(
                 "SELECT {} FROM {prefix}{} {filter} ORDER BY {order} LIMIT {PAGE}",
-                table.select(),
-                table.name
+                table.select, table.name
             );
             let rows: Vec<Row> = c.exec(sql, params).await.map_err(lost)?;
             let full = rows.len() == PAGE;
-            for row in rows {
-                let values = row.unwrap();
+            for (index, row) in rows.into_iter().enumerate() {
+                let mut values = row.unwrap();
                 let (key, value) = table.encode(&values)?;
-                after = Some(values[..n].to_vec());
+                if index + 1 == PAGE {
+                    values.truncate(n);
+                    after = Some(values);
+                }
                 self.per_table[at] += 1;
                 self.emit(c, key, value).await?;
             }
@@ -1108,22 +1120,12 @@ async fn derive(c: &mut Conn, key: &[u8], tables: &[Legacy]) -> Result<Option<Ve
         let Some(table) = tables.iter().find(|t| t.name == *name) else {
             return Ok(None);
         };
-        if primary.len() != table.primary.len() {
+        if primary.len() != table.key_columns {
             return Ok(None);
         }
-        let filter = table
-            .primary
-            .iter()
-            .map(|p| format!("{p} = ?"))
-            .collect::<Vec<_>>()
-            .join(" AND ");
         let rows: Vec<Row> = c
             .exec(
-                format!(
-                    "SELECT {} FROM {SAVED}{} WHERE {filter}",
-                    table.select(),
-                    table.name
-                ),
+                &table.lookup,
                 Params::Positional(primary.iter().map(|p| param(*p)).collect()),
             )
             .await

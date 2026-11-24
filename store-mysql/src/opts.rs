@@ -119,9 +119,7 @@ fn hex32(value: &str) -> Option<[u8; 32]> {
     }
     let mut out = [0u8; 32];
     for (slot, pair) in out.iter_mut().zip(value.as_bytes().chunks(2)) {
-        let hi = char::from(pair[0]).to_digit(16)?;
-        let lo = char::from(pair[1]).to_digit(16)?;
-        *slot = u8::try_from(hi << 4 | lo).ok()?;
+        *slot = hex_digit(pair[0])? << 4 | hex_digit(pair[1])?;
     }
     Some(out)
 }
@@ -318,25 +316,21 @@ fn is_dot_dot(segment: &str) -> bool {
 /// The first segment of a path that starts with `/`, after `.` and `..` segments are resolved.
 fn first_segment(path: &str) -> Option<&str> {
     let rest = path.strip_prefix('/')?;
-    let segments: Vec<&str> = rest.split('/').collect();
-    let final_index = segments.len().saturating_sub(1);
-    let mut kept: Vec<&str> = Vec::new();
-    for (index, segment) in segments.into_iter().enumerate() {
-        let last = index == final_index;
+    // Only the first surviving segment is needed. Depth tells us when a parent
+    // segment has removed it and the next ordinary segment becomes the first.
+    let mut first = "";
+    let mut depth = 0usize;
+    for segment in rest.split('/') {
         if is_dot_dot(segment) {
-            kept.pop();
-            if last {
-                kept.push("");
+            depth = depth.saturating_sub(1);
+        } else if !is_dot(segment) {
+            if depth == 0 {
+                first = segment;
             }
-        } else if is_dot(segment) {
-            if last {
-                kept.push("");
-            }
-        } else {
-            kept.push(segment);
+            depth += 1;
         }
     }
-    kept.first().copied()
+    Some(if depth == 0 { "" } else { first })
 }
 
 fn hex_digit(b: u8) -> Option<u8> {

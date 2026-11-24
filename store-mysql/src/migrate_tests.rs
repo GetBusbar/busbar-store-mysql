@@ -831,14 +831,9 @@ fn r0_rows_round_trip_totals_exact() {
         "tokens_cache_read",
         "tokens_cache_write",
     ];
-    let quote = |n: &&str| format!("`{n}`");
-    let legacy = super::Legacy {
-        name: "usage_windows",
-        role: R0_USAGE,
-        names: names.iter().map(|n| (*n).to_owned()).collect(),
-        columns: names.iter().map(quote).collect(),
-        primary: names[..4].iter().map(quote).collect(),
-    };
+    let columns: Vec<String> = names.into_iter().map(str::to_owned).collect();
+    let primary = columns[..4].to_vec();
+    let legacy = super::Legacy::new("usage_windows", R0_USAGE, columns, &primary);
     let text = |t: &str| Value::Bytes(t.as_bytes().to_vec());
     let max = u64::try_from(i64::MAX).unwrap();
     // Each 1.5.5 row: its columns in table order, as the binary protocol returns them.

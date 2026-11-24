@@ -29,6 +29,7 @@ pub(crate) const META: &str = "busbar_v4_meta";
 pub(crate) const RECORDS: &str = "busbar_v4_records";
 pub(crate) const SLOTS: &str = "busbar_v4_slots";
 pub(crate) const LOCKS: &str = "busbar_v4_locks";
+pub(crate) const NATIVE_TABLES: [&str; 4] = [META, RECORDS, SLOTS, LOCKS];
 
 /// The native tables, created empty and idempotently (MySQL DDL commits on its own): the data step's fresh,
 /// migrate and resume arms all run them; the marker row is written last.
@@ -161,7 +162,7 @@ pub(crate) async fn posture(conn: &mut Conn) -> Result<()> {
 /// The ordinary open, after the data step left a current native store: the native tables and the marker exactly
 /// as created.
 pub(crate) async fn inspect_current(conn: &mut Conn) -> Result<Facts> {
-    for table in [META, RECORDS, SLOTS, LOCKS] {
+    for table in NATIVE_TABLES {
         verify(conn, table).await?;
     }
     let rows: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = conn
@@ -213,19 +214,19 @@ pub(crate) async fn verify(conn: &mut Conn, table: &str) -> Result<()> {
             (table,),
         )
         .await?;
-    let expected: Vec<(&str, &str, &str)> = match table {
-        META => vec![
+    let expected: &[(&str, &str, &str)] = match table {
+        META => &[
             ("k", "binary(1)", "PRI"),
             ("facts", "binary(64)", ""),
             ("ready", "binary(1)", ""),
         ],
-        RECORDS => vec![
+        RECORDS => &[
             ("namespace", "binary(16)", "PRI"),
             ("address_hash", "binary(32)", "PRI"),
             ("raw_key", "longblob", ""),
             ("value", "longblob", ""),
         ],
-        SLOTS => vec![
+        SLOTS => &[
             ("writer", "binary(16)", "PRI"),
             ("slot", "int unsigned", "PRI"),
             ("seq", "bigint unsigned", ""),
@@ -233,21 +234,20 @@ pub(crate) async fn verify(conn: &mut Conn, table: &str) -> Result<()> {
             ("verdict", "tinyint unsigned", ""),
             ("observed", "bigint", ""),
         ],
-        LOCKS => vec![("ns", "binary(16)", "PRI")],
+        LOCKS => &[("ns", "binary(16)", "PRI")],
         _ => return Err(refuse("an unknown native table")),
     };
     if columns.len() != expected.len()
-        || columns
-            .iter()
-            .zip(expected)
-            .any(|((name, ty, null, key, default, extra), (n, t, k))| {
+        || columns.iter().zip(expected).any(
+            |((name, ty, null, key, default, extra), &(n, t, k))| {
                 name != n
                     || integer_type(ty) != t
                     || null != "NO"
                     || key != k
                     || default.is_some()
                     || !extra.is_empty()
-            })
+            },
+        )
     {
         return Err(refuse(
             "a native table's columns are not the ones this store created",
@@ -259,15 +259,15 @@ pub(crate) async fn verify(conn: &mut Conn, table: &str) -> Result<()> {
             (table,),
         )
         .await?;
-    let pk: Vec<&str> = match table {
-        META => vec!["k"],
-        RECORDS => vec!["namespace", "address_hash"],
-        LOCKS => vec!["ns"],
-        _ => vec!["writer", "slot"],
+    let pk: &[&str] = match table {
+        META => &["k"],
+        RECORDS => &["namespace", "address_hash"],
+        LOCKS => &["ns"],
+        _ => &["writer", "slot"],
     };
     if indexes.len() != pk.len()
         || indexes.iter().zip(pk).enumerate().any(
-            |(i, ((name, nonunique, seq, col, partial, kind), expected))| {
+            |(i, ((name, nonunique, seq, col, partial, kind), &expected))| {
                 name != "PRIMARY"
                     || *nonunique != 0
                     || *seq != i as u64 + 1
