@@ -60,8 +60,27 @@ impl std::fmt::Debug for Cell<'_> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Malformed;
 
-/// Append `cells` to `out`, each as one record.
+/// The bytes `encode` appends for `cells`.
+fn encoded_len(cells: &[Cell<'_>]) -> usize {
+    cells
+        .iter()
+        .map(|cell| {
+            let tail = match cell {
+                Cell::Null => 0,
+                Cell::Int(_) | Cell::Real(_) => 8,
+                Cell::Text(text) => text.len(),
+                Cell::Blob(bytes) => bytes.len(),
+            };
+            let len = 8 + tail;
+            8 + len + (8 - len % 8) % 8
+        })
+        .fold(0usize, usize::saturating_add)
+}
+
+/// Append `cells` to `out`, each as one record. The room is reserved once up front: a cell can hold a credential
+/// secret, and a growing buffer would free (unwiped) each smaller copy it outgrew.
 pub(crate) fn encode(cells: &[Cell<'_>], out: &mut Vec<u8>) {
+    out.reserve_exact(encoded_len(cells));
     for cell in cells {
         let scalar;
         let (kind, tail): (u32, &[u8]) = match cell {
@@ -176,5 +195,29 @@ mod tests {
         let k = key(table::DENY, &[Cell::Text("sub")]);
         assert_eq!(k[0], table::DENY);
         assert_eq!(decode(&k[1..]).as_deref(), Ok(&[Cell::Text("sub")][..]));
+    }
+
+    /// A cell can hold a credential secret: its encoding is sized once, so no outgrown (unwiped) copy is freed.
+    #[test]
+    fn an_encoding_is_reserved_once_at_its_exact_size() {
+        let secret = [7u8; 300];
+        let cells = [
+            Cell::Null,
+            Cell::Int(1),
+            Cell::Real(0),
+            Cell::Text("a text cell that is not a multiple of eight"),
+            Cell::Blob(&secret),
+        ];
+        for n in 0..=cells.len() {
+            let v = value(&cells[..n]);
+            assert_eq!(encoded_len(&cells[..n]), v.len());
+            assert_eq!(
+                v.capacity(),
+                v.len(),
+                "one allocation of exactly the encoding"
+            );
+        }
+        let k = key(table::CREDENTIAL, &cells);
+        assert_eq!(k.len(), 1 + encoded_len(&cells));
     }
 }

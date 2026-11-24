@@ -34,7 +34,8 @@ type Result<T, E = Fail> = std::result::Result<T, E>;
 const FETCH_ROWS: usize = 128;
 /// The most keys one value statement asks for.
 const VALUE_BATCH: usize = 64;
-const REPLY_BYTES: usize = 16 * 1024 * 1024;
+/// The most bytes one `read` or `scan` answer carries (the store ceiling `door` advertises as `max_out`).
+pub(crate) const REPLY_BYTES: usize = 16 * 1024 * 1024;
 /// The byte target of one key batch (only changes batching: a larger first key is still fetched).
 const BATCH_BYTES: u64 = 8 * 1024 * 1024;
 
@@ -128,7 +129,7 @@ fn end(recs: &mut Records<'_>) -> Result<()> {
     }
 }
 
-fn admit(request: &[u8], budget: usize) -> Result<()> {
+pub(crate) fn admit(request: &[u8], budget: usize) -> Result<()> {
     if request.len() > budget {
         return Err(invalid("request exceeds the configured input_budget"));
     }
@@ -395,6 +396,19 @@ fn check_key(crypto: &dyn Crypto, namespace: &[u8; 16], digest: &[u8], key: &[u8
     if hash_parts(crypto, namespace, key)?.as_slice() != digest {
         return Err(corrupt());
     }
+    Ok(())
+}
+
+/// Move a keyset cursor to `digest`, which must sort strictly after it (`address_hash>?` in hash order): a
+/// server that answers a page without moving forward is inconsistent, never looped on.
+fn advance(cursor: &mut Option<Vec<u8>>, digest: Vec<u8>) -> Result<()> {
+    if cursor
+        .as_deref()
+        .is_some_and(|last| digest.as_slice() <= last)
+    {
+        return Err(corrupt());
+    }
+    *cursor = Some(digest);
     Ok(())
 }
 
@@ -827,8 +841,8 @@ pub(crate) async fn scan(
         }
         for (digest, key, value_len) in batch {
             check_key(crypto, &req.namespace, &digest, &key)?;
-            cursor = Some(digest);
             selected.insert(key, value_len, req)?;
+            advance(&mut cursor, digest)?;
         }
     }
     let mut more = selected.more;
@@ -1271,7 +1285,7 @@ async fn delete_range(conn: &mut Conn, crypto: &dyn Crypto, m: &Mutn) -> Result<
                     .await
                     .map_err(db)?;
             }
-            cursor = Some(digest);
+            advance(&mut cursor, digest)?;
         }
     }
 }
@@ -1507,6 +1521,66 @@ mod tests {
     fn a_dataset_is_exactly_sixteen_bytes() {
         assert!(decode_dataset(&[0; 16], usize::MAX).is_ok());
         assert!(decode_dataset(&[0; 15], usize::MAX).is_err());
+    }
+
+    #[test]
+    fn the_input_budget_admits_exactly_its_size_on_every_entry() {
+        assert!(admit(&[0; 16], 16).is_ok());
+        assert_eq!(admit(&[0; 16], 15).unwrap_err().code(), refused::R_INVALID);
+        assert!(decode_dataset(&[0; 16], 16).is_ok());
+        assert_eq!(
+            decode_dataset(&[0; 16], 15).unwrap_err().code(),
+            refused::R_INVALID
+        );
+        let size = {
+            let mut buf = Reply::new();
+            buf.put_pod(
+                wire::tag::READ_HEAD,
+                &wire::ReadHead {
+                    dataset: [1; 16],
+                    guard: wire::TimeGuard {
+                        flags: 0,
+                        _r: 0,
+                        not_before: 0,
+                        before: 0,
+                    },
+                },
+            )
+            .unwrap();
+            buf.len()
+        };
+        assert!(read_request(size, false).is_ok());
+        assert_eq!(
+            read_request(size - 1, false).err().unwrap().code(),
+            refused::R_INVALID
+        );
+    }
+
+    #[test]
+    fn a_keyset_cursor_only_moves_forward() {
+        let mut cursor = None;
+        advance(&mut cursor, vec![1; 32]).unwrap();
+        advance(&mut cursor, vec![2; 32]).unwrap();
+        assert_eq!(cursor.as_deref(), Some([2u8; 32].as_slice()));
+        let same = advance(&mut cursor, vec![2; 32]).unwrap_err();
+        assert_eq!(same.code(), failed::F_INTERNAL);
+        let back = advance(&mut cursor, vec![1; 32]).unwrap_err();
+        assert_eq!(back.code(), failed::F_INTERNAL);
+        assert_eq!(cursor.as_deref(), Some([2u8; 32].as_slice()));
+    }
+
+    #[test]
+    fn scan_selection_trims_to_the_reply_ceiling_when_the_page_bounds_do_not() {
+        let req = scan_request(100, usize::MAX);
+        let mut selected = Selection::new();
+        let half = (REPLY_BYTES / 2) as u64;
+        selected.insert(b"b".to_vec(), half, &req).unwrap();
+        selected.insert(b"a".to_vec(), half, &req).unwrap();
+        assert_eq!(
+            selected.keys.into_keys().collect::<Vec<_>>(),
+            vec![b"a".to_vec()]
+        );
+        assert!(selected.more);
     }
 }
 

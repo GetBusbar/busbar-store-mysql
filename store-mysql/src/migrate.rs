@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THIS STORE'S OWN UPGRADE (MIGRATE-ON-BOOT §5, §A5 mysql): the settings bag rule, and the data
-//! step its open runs first. Detect (one marker read; a current store returns at once) → lock →
+//! THIS STORE'S OWN UPGRADE (MIGRATE-ON-BOOT §5, §A5 mysql): the data step its open runs first (the
+//! settings bag rule is `crate::settings`). Detect (one marker read; a current store returns at once) → lock →
 //! live-writer check → preflight and the recoverable gate → native DDL, the 1.5.5 stub and its
 //! CHECK probe → the second live-writer check → one atomic RENAME → the recreated-table rule → one
 //! InnoDB transaction: the R0 rows under IMPORT, verified both ways, SUMMARY and the marker.
@@ -153,9 +153,25 @@ fn lost(error: Wire) -> String {
              and the next start resumes from it",
             e.code
         ),
-        _ => "the mysql store's upgrade lost its server connection; every completed step is kept \
-              and the next start resumes from it"
-            .to_owned(),
+        Wire::Io(_) | Wire::Need(_) => {
+            "the mysql store's upgrade lost its server connection; every completed step is kept \
+             and the next start resumes from it"
+                .to_owned()
+        }
+        // The client's own refusal (a malformed packet, a statement over the client limit, a row that does not
+        // convert, a host crypto error): its fixed words, which quote no value.
+        other => {
+            let what = other.to_string();
+            let what = if what.is_empty() {
+                "a client-side limit"
+            } else {
+                what.as_str()
+            };
+            format!(
+                "the mysql store's upgrade stopped: {what}; every completed step is kept and the \
+                 next start resumes from it"
+            )
+        }
     }
 }
 
@@ -174,6 +190,14 @@ pub(crate) async fn data(
         .await
         .map_err(lost)?
         .flatten();
+    if locked_now.is_none() {
+        // GET_LOCK answers NULL on an error (not a timeout): no peer is known to hold the lock.
+        return Err(
+            "the mysql store's upgrade could not take its migration lock (the server answered \
+             GET_LOCK with NULL); nothing was written and the next start tries again"
+                .into(),
+        );
+    }
     if locked_now != Some(1) {
         return Err(
             "LIVE_WRITER: another busbar 1.6 node held this store's migration lock for 10 s; \
@@ -247,8 +271,9 @@ async fn detect(c: &mut Conn) -> Result<Arm, String> {
             && !n.strip_prefix(SAVED).is_some_and(|t| OLD.contains(&t))
     }) {
         return Err(format!(
-            "UNKNOWN: this database holds `{other}`, which is neither busbar 1.5.5's nor busbar \
-             1.6's; give the store its own database. Nothing was written"
+            "UNKNOWN: this database holds `{}`, which is neither busbar 1.5.5's nor busbar \
+             1.6's; give the store its own database. Nothing was written",
+            other.escape_debug()
         ));
     }
     // Native tables before the marker are this step's own leftovers: created empty, and filled
@@ -344,7 +369,7 @@ async fn locked(c: &mut Conn, crypto: &dyn Crypto, gate: Gate<'_>) -> Result<Don
             boundary("rename")?;
         }
         Arm::Migrate => {
-            preflight(c, crypto, gate).await?;
+            let admitted = preflight(c, crypto, gate).await?;
             boundary("preflight")?;
             native(c).await?;
             stub(c).await?;
@@ -352,6 +377,12 @@ async fn locked(c: &mut Conn, crypto: &dyn Crypto, gate: Gate<'_>) -> Result<Don
             writers(c).await?;
             rename(c).await?;
             boundary("rename")?;
+            // The preflight judged a snapshot; the RENAME moved what the tables held then. A recoverable
+            // credential a 1.5.5 client wrote in between is asked for too (a refusal here resumes later).
+            let moved = count_recoverable(c, SAVED).await?;
+            if moved != admitted {
+                ask(gate, moved)?;
+            }
         }
         Arm::Resume => {
             // The earlier attempt passed the gate; a key removed since is refused here, and the
@@ -414,14 +445,16 @@ async fn count_recoverable(c: &mut Conn, prefix: &str) -> Result<u64, String> {
 
 /// The preflight (§A5): the whole conversion read-only in one snapshot, so every refusal the
 /// data can cause fires with the source untouched; then the recoverable gate, before any write.
-async fn preflight(c: &mut Conn, crypto: &dyn Crypto, gate: Gate<'_>) -> Result<(), String> {
+/// Returns the recoverable count the gate admitted.
+async fn preflight(c: &mut Conn, crypto: &dyn Crypto, gate: Gate<'_>) -> Result<u64, String> {
     let mut snapshot = c.start_snapshot().await.map_err(lost)?;
     let tables = legacy(&mut snapshot, "").await?;
     let mut pass = Pass::new(crypto, false, tables.len());
     pass.all(&mut snapshot, "", &tables).await?;
     let n0 = count_recoverable(&mut snapshot, "").await?;
     snapshot.commit().await.map_err(lost)?;
-    ask(gate, n0)
+    ask(gate, n0)?;
+    Ok(n0)
 }
 
 /// Asks the recoverable gate for `n` credentials; with none to seal there is nothing to ask (§5).
@@ -1030,7 +1063,7 @@ fn encode(spec: &Spec, values: &[Value]) -> Result<(Vec<u8>, Vec<u8>), String> {
     let unknown = || {
         // The row's first key column (an id, a sub or a seq; never a secret).
         let id = match values.first() {
-            Some(Value::Bytes(b)) => String::from_utf8_lossy(b).into_owned(),
+            Some(Value::Bytes(b)) => String::from_utf8_lossy(b).escape_debug().to_string(),
             Some(Value::Int(i)) => i.to_string(),
             Some(Value::UInt(u)) => u.to_string(),
             _ => String::new(),

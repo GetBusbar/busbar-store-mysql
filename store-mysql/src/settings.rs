@@ -710,9 +710,15 @@ mod tests {
             assert!(validator.is_valid(&v), "{json}");
             assert!(settle(json.as_bytes()).is_ok(), "{json}");
         }
-        for json in [r#"{}"#, r#"{"url":7}"#, r#"{"url":"x","input_budget":0}"#] {
+        for json in [
+            r#"{}"#,
+            r#"{"url":7}"#,
+            r#"{"url":"x","input_budget":0}"#,
+            r#"{"url":"   "}"#,
+        ] {
             let v: Value = serde_json::from_str(json).unwrap();
             assert!(!validator.is_valid(&v), "{json}");
+            assert!(settle(json.as_bytes()).is_err(), "{json}");
         }
     }
 }

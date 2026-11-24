@@ -1179,3 +1179,38 @@ fn raw_fixture_rejects_query_overrides_of_connection_identity_and_database() {
         .is_err());
     }
 }
+
+// ---- Refusal words ----
+
+/// A client-side failure during the data step is named, not reported as a lost connection; both stay FAILED
+/// (unavailable, the next start resumes).
+#[test]
+fn a_client_side_failure_is_named_and_not_blamed_on_the_connection() {
+    use crate::wire::Error as Wire;
+    let gone = super::lost(Wire::Io("server disconnected"));
+    assert!(gone.contains("lost its server connection"), "{gone}");
+    let protocol = super::lost(Wire::Protocol("a malformed result row"));
+    assert!(protocol.contains("a malformed result row"), "{protocol}");
+    assert!(
+        !protocol.contains("lost its server connection"),
+        "{protocol}"
+    );
+    for text in [gone, protocol] {
+        assert_eq!(
+            super::fail_of(text).code(),
+            busbar_plugin_abi::fail::failed::F_UNAVAILABLE
+        );
+    }
+}
+
+/// Text a 1.5.5 row carries reaches a refusal escaped: no raw control byte (a terminal escape) is printed.
+#[test]
+fn a_refusal_quoting_a_row_id_escapes_its_control_bytes() {
+    use crate::wire::Value;
+    let spec = &super::SPECS[0];
+    let mut values = vec![Value::Bytes(b"id\x1b]0;x\x07\nnext".to_vec())];
+    values.resize(spec.select.split(',').count(), Value::Float(1.0));
+    let text = super::encode(spec, &values).unwrap_err();
+    assert!(!text.contains('\x1b') && !text.contains('\n'), "{text:?}");
+    assert!(text.contains("\\u{1b}"), "{text:?}");
+}

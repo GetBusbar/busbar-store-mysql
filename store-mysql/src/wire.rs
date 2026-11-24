@@ -62,6 +62,8 @@ const MAX_FRAME_BODY: usize = 0xff_ffff;
 const FRAME_HEADER: usize = 4;
 const MAX_PAYLOAD: usize = 256 * 1024 * 1024;
 const MAX_PROGRESS_PACKETS: usize = 1024;
+/// The most server packets one authentication exchange may take before it says OK.
+const AUTH_PACKETS: usize = 8;
 const READ_CHUNK: u32 = 16 * 1024;
 const DEFAULT_MAX_PACKET: u32 = 64 * 1024 * 1024;
 /// Session states kept for pooled connections the host may hand back (§6.1: at least the pooled count; 64 is the
@@ -332,6 +334,9 @@ impl Kept {
 
     fn put(&self, id: u64, session: Session) {
         let mut map = self.map.lock().unwrap_or_else(PoisonError::into_inner);
+        // One entry per pooled id: a stale session left by a connection the host since dropped never shadows
+        // the session of the connection now holding that id.
+        map.retain(|(k, _)| *k != id);
         map.push_back((id, session));
         while map.len() > KEPT_MAX {
             map.pop_front();
@@ -403,7 +408,10 @@ fn parse_err(payload: &[u8]) -> Option<MySqlError> {
         .get(if payload.get(3) == Some(&b'#') { 9 } else { 3 }..)
         .unwrap_or_default();
     let message = match code {
-        ER_DUP_ENTRY if text.ends_with(b" for key 'PRIMARY'") => "duplicate PRIMARY",
+        // MySQL 8.0.19+ names the key with its table (`for key 't.PRIMARY'`).
+        ER_DUP_ENTRY if text.ends_with(b" for key 'PRIMARY'") || text.ends_with(b".PRIMARY'") => {
+            "duplicate PRIMARY"
+        }
         ER_DUP_ENTRY => "duplicate key",
         1292 | 1366 => "invalid value",
         ER_LOCK_WAIT_TIMEOUT => "lock wait timeout",
@@ -689,7 +697,7 @@ impl Conn {
     }
 
     /// Close the connection without REUSABLE (the host drops it from its pool).
-    async fn discard(self) {
+    pub(crate) async fn discard(self) {
         match self.io {
             Io::Need(conn) => {
                 let _ = nd::close(conn, false).await;
@@ -1105,7 +1113,7 @@ impl Conn {
     /// auth switch.
     async fn continue_auth(&mut self, crypto: &dyn Crypto, opts: &Opts) -> Result<()> {
         let mut switched = false;
-        loop {
+        for _ in 0..AUTH_PACKETS {
             let payload = self.read_packet().await?;
             match (self.sess.plugin, payload[0]) {
                 (_, 0x00) => {
@@ -1153,6 +1161,9 @@ impl Conn {
                 }
             }
         }
+        // A real exchange is at most an auth switch, one fast-auth or full-auth marker, then OK.
+        self.broken = true;
+        Err(Error::Protocol("too many authentication packets"))
     }
 
     async fn full_auth(&mut self, crypto: &dyn Crypto, opts: &Opts) -> Result<()> {
@@ -1290,7 +1301,7 @@ impl Conn {
             if retain {
                 storage = account_result_bytes(storage, row_cost)?;
                 rows.0
-                    .try_reserve_exact(1)
+                    .try_reserve(1)
                     .map_err(|_| allocation(busbar_plugin_abi::secure::Overflow))?;
             }
             if let Some(row) = parse_row(&packet, &columns, retain)? {
@@ -1606,6 +1617,13 @@ mod tests {
         assert_eq!((e.code, &e.state), (1062, b"23000"));
         // A duplicate entry never shows the value it names.
         assert_eq!(e.to_string(), "ERROR 1062 (23000): duplicate PRIMARY");
+        // MySQL 8.0.19+ names the primary key with its table.
+        let mut packet = vec![0xff, 0x26, 0x04, b'#'];
+        packet.extend_from_slice(b"23000Duplicate entry 'x' for key 'busbar_v4_records.PRIMARY'");
+        assert_eq!(parse_err(&packet).unwrap().message, "duplicate PRIMARY");
+        let mut packet = vec![0xff, 0x26, 0x04, b'#'];
+        packet.extend_from_slice(b"23000Duplicate entry 'x' for key 'busbar_v4_records.other'");
+        assert_eq!(parse_err(&packet).unwrap().message, "duplicate key");
         // MariaDB's progress report is not an error.
         assert!(parse_err(&[0xff, 0xff, 0xff, 1, 2]).is_none());
         // Without a SQLSTATE marker the state is HY000.
@@ -1759,5 +1777,121 @@ mod tests {
             received.is_empty(),
             "nothing is sent in clear: {received:?}"
         );
+    }
+
+    /// The scramble algebra itself, against the stand-in digest (position-dependent, so concatenation order and
+    /// which digest is XORed both matter).
+    #[test]
+    fn a_scramble_is_the_documented_composition_of_its_digests() {
+        let nonce: Vec<u8> = (1..=20).collect();
+        let d = |hash, data: &[u8]| Crypto::digest(&Echo, hash, data).unwrap();
+        let cat = |a: &[u8], b: &[u8]| [a, b].concat();
+        let s1 = d(Hash::Sha1, b"pw");
+        let s2 = d(Hash::Sha1, &s1);
+        let native = xor(&s1, &d(Hash::Sha1, &cat(&nonce, &s2))).unwrap();
+        assert_eq!(
+            scramble_native(&Echo, b"pw", &nonce).unwrap().as_slice(),
+            native.as_slice()
+        );
+        let s1 = d(Hash::Sha256, b"pw");
+        let s2 = d(Hash::Sha256, &s1);
+        let sha2 = xor(&s1, &d(Hash::Sha256, &cat(&s2, &nonce))).unwrap();
+        assert_eq!(
+            scramble_sha2(&Echo, b"pw", &nonce).unwrap().as_slice(),
+            sha2.as_slice()
+        );
+        assert_ne!(native.as_slice(), &sha2[..20]);
+    }
+
+    /// One kept session per pooled id: the session a connection put back last is the one its id reuses.
+    #[test]
+    fn a_pooled_id_keeps_only_its_latest_session() {
+        let opts = Opts::parse("mysql://u@h/d").unwrap();
+        let kept = Kept::new();
+        let mut stale = Session::new(&opts);
+        stale.server_version = Some((5, 0, 0));
+        let mut fresh = Session::new(&opts);
+        fresh.server_version = Some((8, 0, 36));
+        kept.put(7, stale);
+        kept.put(7, fresh);
+        let taken = kept.take(7).unwrap();
+        assert_eq!(taken.server_version, Some((8, 0, 36)));
+        assert!(kept.take(7).is_none(), "no stale entry is left behind");
+    }
+
+    /// A server that never ends the authentication exchange is refused after a bounded number of packets.
+    #[test]
+    fn an_endless_authentication_exchange_is_refused() {
+        use busbar_plugin_test::sockets::{
+            InstanceLimits, KindCode, Limits, OpenNeed, Security, SocketCaller, SocketSession,
+            SocketTargets, TlsMode,
+        };
+        use std::io::{Read, Write};
+        use std::time::{Duration, Instant};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut script = Vec::new();
+            for seq in 0..=u8::try_from(AUTH_PACKETS).unwrap() {
+                // Fast authentication succeeded (01 03), again and again: never an OK.
+                script.extend_from_slice(&[2, 0, 0, seq, 0x01, 0x03]);
+            }
+            socket.write_all(&script).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut rest = Vec::new();
+            let _ = socket.read_to_end(&mut rest);
+        });
+        let opts = Opts::parse(&format!(
+            "mysql://u:p@127.0.0.1:{}/d?ssl-mode=DISABLED",
+            addr.port()
+        ))
+        .unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let mut targets = SocketTargets::new(Limits {
+                connect: Duration::from_secs(5),
+                io: Duration::from_secs(5),
+                live: 1,
+                idle: 1,
+                idle_lifetime: Duration::from_secs(1),
+                read: 1024,
+            })
+            .unwrap();
+            targets.allow("auth", addr, Security::Plaintext).unwrap();
+            let session = SocketSession::open(
+                targets,
+                SocketCaller {
+                    plugin: crate::NAME.into(),
+                    kind: KindCode::Store,
+                    name: "auth".into(),
+                    limits: InstanceLimits::default(),
+                },
+                Instant::now() + Duration::from_secs(10),
+                OpenNeed {
+                    dest: &addr.to_string(),
+                    tls: TlsMode::None,
+                    egress: 2,
+                },
+            )
+            .await
+            .unwrap();
+            let report = session.report();
+            let mut conn = Conn::new(Io::Socket(session), Session::new(&opts), 0);
+            conn.sess.plugin = Plug::Sha2;
+            match conn.continue_auth(&Echo, &opts).await {
+                Err(Error::Protocol(text)) => assert_eq!(text, "too many authentication packets"),
+                _ => panic!("an exchange that never says OK must be refused"),
+            }
+            assert!(conn.broken);
+            drop(conn);
+            report.finish().unwrap();
+        });
+        server.join().unwrap();
     }
 }

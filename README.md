@@ -86,6 +86,9 @@ Every binary column is `BINARY`/`VARBINARY`/`LONGBLOB`: MySQL's default collatio
 case-insensitive and its `_bin` collations are PAD SPACE, either of which would let two different
 keys compare equal. Comparison is byte-exact.
 
+The store's `clock` is the shared database server's clock: every node of a fleet reads the same
+authoritative time, and a commit's time guard is judged against it inside the commit.
+
 Drain and stop older store processes before upgrading. The marker and newer-format checks refuse
 incompatible opens, but cannot fence already-open processes or older binaries without those checks.
 Reopen all nodes with this build; rollback is described below.
@@ -150,8 +153,8 @@ Writes made under 1.6.0 are not carried back. The next 1.6.0 start migrates the 
 
 ## Config
 
-Configured under the `mysql` module name. Every settings refusal starts
-`invalid mysql plugin config: `.
+Configured under the `mysql` module name. Every settings refusal is a CONFIG refusal (`R_CONFIG`) in
+fixed words that never quote a value (a field's refusal names the field).
 
 | setting | type | default | meaning |
 |---|---|---|---|
@@ -168,7 +171,9 @@ with a read-only authoritative clock observation. Without this explicit setting,
 limit is inferred from the handshake default. Native server packet errors remain unknown: the server's
 raw `max_allowed_packet` setting alone does not establish its exact receive-buffer boundary.
 
-URL parameters REFUSED (never silently ignored), each naming the parameter as "is not supported":
+URL parameters REFUSED (never silently ignored), each with a fixed CONFIG text that does not name the
+parameter (a parameter name can be the tail of an unencoded password; with a password in the URL every URL
+refusal is the one withheld text):
 `pool_min`, `pool_max` (the host's connector owns the pool), `prefer_socket`,
 `reset_connection`, `check_health`, `tcp_keepalive_time_ms`, `tcp_keepalive_probe_interval_secs`,
 `tcp_keepalive_probe_count`, `tcp_user_timeout_ms`, `tcp_connect_timeout_ms`, `stmt_cache_size`, `compress`, `secure_auth=false`, and every TLS parameter
@@ -213,13 +218,10 @@ guarantee. MySQL 8 is the fully tested target.
 
 Apache-2.0. See [LICENSE](LICENSE).
 
-The store's `clock` is the shared database server's clock: every node of a fleet reads the same
-authoritative time, and a commit's time guard is judged against it inside the commit.
-
 ## Differences from 1.5.5
 
 Host-owned pool and socket options listed above are now explicitly refused instead of being
-silently ineffective. Invalid packet-size settings and compression levels outside 0–9 are
+silently ineffective. Invalid packet-size settings and `compress` (at any level) are
 refused. Incoming results are bounded to 1,000,000 rows and 256 MiB of row payload per statement,
 one result set per statement, and a bounded run of MariaDB progress packets. The client also limits
 column metadata and the estimated storage for retained rows to 256 MiB per statement. Without an explicit packet-size setting,

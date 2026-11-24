@@ -329,6 +329,12 @@ mod tests {
             ..facts
         };
         assert_eq!(zero.encode(), None);
+        // A stored marker whose identity or version is zero reads as absent, field by field.
+        for (start, end) in [(8usize, 24usize), (24, 40), (40, 56), (56, 60)] {
+            let mut zeroed = bytes;
+            zeroed[start..end].fill(0);
+            assert_eq!(Facts::decode(&zeroed), None, "bytes {start}..{end}");
+        }
     }
 
     #[test]

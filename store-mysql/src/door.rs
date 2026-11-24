@@ -23,8 +23,9 @@ use crate::schema::{self, Facts};
 use crate::settings::{self, SETTINGS_SCHEMA};
 use crate::wire::{Conn, Crypto, Kept};
 
-/// The answer's own bound: one `read` or `scan` page may carry up to the store ceiling (16 MiB).
-const OUT_MAX: u64 = 16 << 20;
+/// The answer's own bound: one `read` or `scan` page may carry up to the store ceiling (16 MiB), the same bound
+/// the engine fills its answers to.
+const OUT_MAX: u64 = engine::REPLY_BYTES as u64;
 
 /// One instance: the URL's options, the kept sessions of its pooled connections, the dataset it opened.
 pub struct MysqlStore {
@@ -74,7 +75,13 @@ impl Open for MysqlStore {
             .await
             .map_err(crate::wire::Error::into_fail)?;
         let facts = start(&mut conn, h).await;
-        conn.release(&kept).await;
+        if facts.is_ok() {
+            conn.release(&kept).await;
+        } else {
+            // A failed open keeps no idle session on the database: a peer node's migration would count it as a
+            // live 1.5.5 writer.
+            conn.discard().await;
+        }
         Ok(MysqlStore {
             opts,
             kept,
@@ -160,6 +167,8 @@ impl Store for MysqlStore {
         // The candidate's fingerprint: the digest of exactly what core sent. A retry of the same candidate is the
         // same bytes, so an equal sequence with an equal fingerprint replays its recorded verdict.
         let request = cand.with(|bytes| {
+            // The budget is checked before any work: an over-budget candidate is refused unhashed.
+            engine::admit(bytes, self.budget)?;
             let digest = HostExt::digest(h, busbar_plugin_abi::host::Hash::Sha256, bytes)
                 .map_err(Fail::from)?;
             let fp = <[u8; 32]>::try_from(digest.as_slice()).map_err(|_| {

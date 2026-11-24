@@ -428,6 +428,8 @@ impl Opts {
                 b"user" => user = Some(lossy(value)),
                 b"host" => host = Some(lossy(value).trim_matches(['[', ']']).to_owned()),
                 b"port" => port = read(value).ok_or_else(|| bad(BAD_VALUE))?,
+                // An empty path names no socket: refused, never a dial of `unix:` with TLS turned off.
+                b"socket" if value.is_empty() => return Err(bad(BAD_VALUE)),
                 b"socket" => socket = Some(lossy(value)),
                 b"db_name" => db_name = Some(lossy(value)),
                 b"enable_cleartext_plugin" => {
@@ -761,5 +763,20 @@ mod tests {
         let o = Opts::parse(&format!("mysql://u:p@h/db?server_public_key_sha256={pin}")).unwrap();
         assert_eq!(o.rsa_pin, Some([0xab; 32]));
         assert!(Opts::parse("mysql://u:p@h/db?server_public_key_sha256=zz").is_err());
+    }
+
+    #[test]
+    fn an_empty_socket_path_is_refused_not_dialled() {
+        for url in [
+            "mysql://u@db.example.com/app?socket=",
+            "mysql://u@h/d?socket=/tmp/m.sock&socket=",
+        ] {
+            assert_eq!(Opts::parse(url).unwrap_err(), OptsError(BAD_VALUE), "{url}");
+        }
+        // With a password the refusal is the withheld text, like every other bad value.
+        assert_eq!(
+            Opts::parse("mysql://u:p@h/d?socket=").unwrap_err(),
+            OptsError(WITHHELD)
+        );
     }
 }
