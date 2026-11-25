@@ -8,7 +8,7 @@
 //! created, a current one costs one marker read) before it answers INSTANCE.
 
 use busbar_plugin_abi::fail::{refused, Fail};
-use busbar_plugin_abi::host::{level, Host, HostExt};
+use busbar_plugin_abi::host::{level, Digest, Host, HostExt};
 use busbar_plugin_abi::need::need_flag;
 use busbar_plugin_abi::need::{egress, ChainBytes};
 use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
@@ -110,7 +110,15 @@ impl Open for MysqlStore {
     fn describe(d: &mut Describe<'_>) {
         // The URL carries the login: the operator may write it as a secret reference (core hands `open` the
         // resolved text). No fact bits: a network store is neither ephemeral nor blocking.
-        d.schema(SETTINGS_SCHEMA).ref_path("/url").max_out(OUT_MAX);
+        // `FB_ATOMIC_COMMIT` (M17): `engine::commit` runs the candidate as one InnoDB transaction (every table is
+        // InnoDB): the namespace locks, the slot row, the fences, the guard and every predicate are read before the
+        // first mutation, and the mutations, the generations and the slot row are written in that transaction and made
+        // durable by its one COMMIT. An error, a dropped transaction or a lost connection rolls it back. The native
+        // crash case (`tests/crash.rs`) cuts a commit after each of its native writes.
+        d.facts(store::FB_ATOMIC_COMMIT)
+            .schema(SETTINGS_SCHEMA)
+            .ref_path("/url")
+            .max_out(OUT_MAX);
     }
 }
 
@@ -180,7 +188,8 @@ impl Store for MysqlStore {
         // same bytes, so an equal sequence with an equal fingerprint replays its recorded verdict.
         let request = cand.with(|bytes| {
             commit_request(bytes, self.budget, |bytes| {
-                let digest = HostExt::digest(h, busbar_plugin_abi::host::Hash::Sha256, bytes)
+                let mut digest = Digest::empty();
+                HostExt::digest_into(h, busbar_plugin_abi::host::Hash::Sha256, bytes, &mut digest)
                     .map_err(Fail::from)?;
                 <[u8; 32]>::try_from(digest.as_slice()).map_err(|_| {
                     Fail::failed_because(

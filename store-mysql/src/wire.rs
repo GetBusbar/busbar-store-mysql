@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use base64::Engine as _;
 use busbar_plugin_abi::fail::{fact, failed, refused, Fail};
-use busbar_plugin_abi::host::{CryptoErr, Hash, Host, HostExt, Key};
+use busbar_plugin_abi::host::{CryptoErr, Digest, Hash, Host, HostExt, Key};
 use busbar_plugin_abi::need::need as nd;
 use busbar_plugin_abi::need::{egress, TrustHandle};
 use busbar_plugin_abi::secure::SecureVec;
@@ -202,9 +202,11 @@ pub(crate) trait Crypto: Sync {
 
 impl Crypto for Host {
     fn digest(&self, hash: Hash, data: &[u8]) -> Result<SecureVec> {
-        Ok(SecureVec::from(
-            HostExt::digest(self, hash, data)?.as_slice(),
-        ))
+        // DIGEST-INTO: the host writes the digest in place; it is copied once into the wiping owner the caller
+        // reads, and the in-place `Digest` is wiped when it drops.
+        let mut digest = Digest::empty();
+        HostExt::digest_into(self, hash, data, &mut digest)?;
+        Ok(SecureVec::from(digest.as_slice()))
     }
     fn rsa_oaep_sha1(&self, spki_der: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
         Ok(HostExt::rsa_oaep_sha1_encrypt(

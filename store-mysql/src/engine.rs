@@ -1166,6 +1166,64 @@ fn candidate_fits(req: &CommitReq, bound: usize) -> Result<bool> {
     Ok(fits)
 }
 
+/// Crash injection for the native conformance subject (M17, `Subject::interrupt_next_commit`): a test arms the NEXT
+/// commit on one dataset to be cut after a number of its native writes (each mutation, each generation, the slot
+/// row, COMMIT), as a lost connection cuts it. A cut before COMMIT returns with the transaction uncommitted and the
+/// connection rolls it back, as the server does when the connection is lost; a cut after COMMIT loses only the
+/// answer. Outside `cfg(test)` nothing can arm one and every commit runs whole.
+pub(crate) struct Cut(Option<usize>);
+
+impl Cut {
+    /// The cut armed for this dataset's next commit; taking it disarms it.
+    pub(crate) fn take(dataset: [u8; 16]) -> Self {
+        #[cfg(test)]
+        let armed = cut::take(dataset);
+        #[cfg(not(test))]
+        let armed = {
+            let _ = dataset;
+            None
+        };
+        Self(armed)
+    }
+
+    /// The commit is about to make its next native write (after COMMIT: to answer). FAILED when it is cut here,
+    /// every write the cut was armed with having been made.
+    pub(crate) fn at(&mut self) -> Result<()> {
+        match &mut self.0 {
+            Some(0) => Err(Fail::failed_because(
+                failed::F_UNAVAILABLE,
+                "the commit was cut by the test's crash injection",
+            )),
+            Some(left) => {
+                *left -= 1;
+                Ok(())
+            }
+            None => Ok(()),
+        }
+    }
+}
+
+/// The armed cuts, per dataset (tests only).
+#[cfg(test)]
+pub(crate) mod cut {
+    use std::sync::{Mutex, PoisonError};
+
+    static ARMED: Mutex<Vec<([u8; 16], usize)>> = Mutex::new(Vec::new());
+
+    /// Arms `dataset`'s next commit to be cut after `writes` of its native writes.
+    pub(crate) fn arm(dataset: [u8; 16], writes: usize) {
+        let mut armed = ARMED.lock().unwrap_or_else(PoisonError::into_inner);
+        armed.retain(|(at, _)| *at != dataset);
+        armed.push((dataset, writes));
+    }
+
+    pub(super) fn take(dataset: [u8; 16]) -> Option<usize> {
+        let mut armed = ARMED.lock().unwrap_or_else(PoisonError::into_inner);
+        let at = armed.iter().position(|(at, _)| *at == dataset)?;
+        Some(armed.swap_remove(at).1)
+    }
+}
+
 /// `commit`: STORE-TRANSACTIONS §2.5 M1, one InnoDB transaction.
 pub(crate) async fn commit(
     conn: &mut Conn,
@@ -1176,6 +1234,8 @@ pub(crate) async fn commit(
 ) -> Result<()> {
     // Step 1: bind to the opened dataset (the slot fields were validated by the decode).
     bind(facts, req.dataset)?;
+    // The native conformance subject's crash injection (tests only): see [`Cut`].
+    let mut cut = Cut::take(facts.dataset);
     let answer = |code: u32, observed_at: u64| wire::Committed {
         code,
         _r: 0,
@@ -1249,9 +1309,12 @@ pub(crate) async fn commit(
     }
     if let Some(verdict) = verdict {
         if let Some((index, seq)) = slotted {
+            cut.at()?;
             record_slot(&mut tx, &req.writer, index, seq, &req.fp, verdict, now).await?;
         }
+        cut.at()?;
         tx.commit().await.map_err(db)?;
+        cut.at()?;
         out.put_pod(wire::tag::COMMITTED, &answer(verdict.code(), now))?;
         return Ok(());
     }
@@ -1274,6 +1337,7 @@ pub(crate) async fn commit(
         } else {
             None
         };
+        cut.at()?;
         match m.tag {
             wire::MUTATION_PUT => {
                 put(
@@ -1316,6 +1380,7 @@ pub(crate) async fn commit(
             .checked_add(1)
             .ok_or_else(|| invalid("a namespace's generation counter is exhausted"))?;
         let hash = hash_parts(crypto, &wire::GENERATION_NS, ns)?;
+        cut.at()?;
         put(
             &mut tx,
             &hash,
@@ -1326,6 +1391,7 @@ pub(crate) async fn commit(
         .await?;
     }
     if let Some((index, seq)) = slotted {
+        cut.at()?;
         record_slot(
             &mut tx,
             &req.writer,
@@ -1337,7 +1403,9 @@ pub(crate) async fn commit(
         )
         .await?;
     }
+    cut.at()?;
     tx.commit().await.map_err(db)?;
+    cut.at()?;
     out.put_pod(wire::tag::COMMITTED, &answer(wire::COMMIT_APPLIED, now))?;
     Ok(())
 }

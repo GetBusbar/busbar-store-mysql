@@ -31,6 +31,12 @@ impl Subject for Native {
     fn jump_clock(&self, _seconds: u64) -> bool {
         false
     }
+    /// Arms the commit path's own cut for this dataset's next commit; the same instance then serves the database
+    /// the cut left, through a fresh connection, as a restarted process would.
+    fn interrupt_next_commit(&self, writes: usize) -> bool {
+        crate::engine::cut::arm(self.0.backend.info().dataset.0, writes);
+        true
+    }
 }
 
 /// The case's commit puts every `c/` key and the marker in one namespace: its native writes are those puts, the
