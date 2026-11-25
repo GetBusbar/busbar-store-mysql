@@ -216,6 +216,41 @@ fn exact_rendered_client_boundary_and_late_hex_expansion_leave_all_native_rows_u
     });
 }
 
+/// m3 (designer 1A 22:06, STORE-ATOMIC-K1): live at the bound. A commit of exactly max_out worst-case bytes (one put
+/// whose key and value fill max_out, every byte 0xff) sends a packet of exactly the floor `open` checks, and the live
+/// server, whose packet is at least the floor (else `open` refuses it), applies it.
+#[test]
+fn a_commit_of_max_out_worst_case_bytes_applies_live_at_the_packet_floor() {
+    let Some(url) = server() else { return };
+    let db = empty_database(&url, "packet_floor");
+    let floor = engine::commit_packet_floor(engine::REPLY_BYTES).unwrap();
+    let value = vec![0xff; engine::REPLY_BYTES - b"large".len()];
+    assert_eq!(
+        rendered_put_len(&value) as u64,
+        floor,
+        "a max_out commit's largest packet is the floor"
+    );
+    run(async {
+        let mut conn = connection(&db, None).await;
+        let packet: u64 = conn
+            .query_first("SELECT @@SESSION.max_allowed_packet")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            crate::schema::packet_floor(packet).is_ok(),
+            "the live server's max_allowed_packet {packet} meets the floor {floor}, so open admits it"
+        );
+        let before = image(&db);
+        assert_eq!(
+            answer(&mut conn, &candidate(&value, false, 1)).await.code,
+            wire::COMMIT_APPLIED,
+            "a commit of max_out worst-case bytes applies"
+        );
+        assert_ne!(image(&db), before, "the max_out commit wrote its row");
+    });
+}
+
 #[test]
 fn unqualified_native_server_packet_failure_remains_unknown() {
     let Some(url) = server() else { return };

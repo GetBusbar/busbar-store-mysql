@@ -1066,6 +1066,12 @@ async fn record_slot(
     .map_err(db)
 }
 
+/// m3 (designer 1A 22:06, STORE-ATOMIC-K1): the largest packet a commit of `payload` key and value bytes sends.
+/// RED STUB: `payload` itself (the m2 check compares the server's packet with `max_out`).
+pub(crate) fn commit_packet_floor(payload: usize) -> std::result::Result<u64, Error> {
+    Ok(payload as u64)
+}
+
 /// Preflight the complete native candidate, including all conditional auxiliary statements. Hashes and
 /// generations are binary literals of invariant width; their contents do not change the rendered length.
 /// The clock and range counts also have invariant spellings. No estimate can produce a refusal here.
@@ -1655,6 +1661,52 @@ mod tests {
         assert!(check_blob_length(u64::from(u32::MAX)).is_ok());
         assert!(check_blob_length(u64::from(u32::MAX) + 1).is_err());
         assert_eq!(row_size(u64::MAX), u64::MAX);
+    }
+
+    /// m3 (designer 1A 22:06, STORE-ATOMIC-K1): the packet floor is the largest packet a max_out commit really
+    /// sends, from the encoder's own rules. The worst case is one put whose key and value fill max_out, every byte
+    /// a value no escaping shortens (0xff): built here with the encoder `put` sends, plus its `COM_QUERY` byte.
+    #[test]
+    fn the_packet_floor_is_the_largest_packet_a_max_out_commit_sends() {
+        let key = vec![0xffu8; 1024];
+        let value = vec![0xffu8; REPLY_BYTES - key.len()];
+        let statement = crate::wire::render_statement(
+            PUT,
+            (
+                [0x5au8; 16].as_slice(),
+                [0xa5u8; 32].as_slice(),
+                key.as_slice(),
+                value.as_slice(),
+            )
+                .into(),
+        )
+        .unwrap();
+        let sent = 1 + statement.len() as u64;
+        assert!(
+            sent > REPLY_BYTES as u64,
+            "a max_out commit's packet is larger than max_out"
+        );
+        assert_eq!(
+            commit_packet_floor(REPLY_BYTES).unwrap(),
+            sent,
+            "the packet floor is the length of the packet a worst-case max_out commit sends"
+        );
+        let split = crate::wire::render_statement(
+            PUT,
+            (
+                [0u8; 16].as_slice(),
+                [0u8; 32].as_slice(),
+                value.as_slice(),
+                key.as_slice(),
+            )
+                .into(),
+        )
+        .unwrap();
+        assert_eq!(
+            1 + split.len() as u64,
+            sent,
+            "how the payload splits between key and value does not change the packet"
+        );
     }
 
     #[test]

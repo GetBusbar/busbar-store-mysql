@@ -167,7 +167,7 @@ pub(crate) async fn posture(conn: &mut Conn) -> Result<()> {
 /// # Errors
 /// REFUSED R_CONFIG: a `max_allowed_packet` below `max_out`.
 pub(crate) fn packet_floor(packet: u64) -> Result<()> {
-    let max_out = crate::engine::REPLY_BYTES as u64;
+    let max_out = crate::engine::commit_packet_floor(crate::engine::REPLY_BYTES)?;
     if packet < max_out {
         return Err(Error::Verdict(Fail::refused_because(
             refused::R_CONFIG,
@@ -324,29 +324,43 @@ mod tests {
     /// m2 (designer 1, STORE-ATOMIC-POINTS 21:44): `open` refuses a server whose `max_allowed_packet` is below the
     /// store's `max_out` (the one commit bound core sizes a commit by), REFUSED R_CONFIG naming both numbers; the
     /// posture read that `open` runs first calls it on the session's value.
+    /// m3 (designer 1A 22:06, STORE-ATOMIC-K1; changed expectation by that ruling): the floor is not `max_out` but the
+    /// largest packet a max_out commit sends (`engine::commit_packet_floor`), so a server packet of exactly `max_out`
+    /// is refused too, and the refusal names the server's packet and that floor.
     #[test]
     fn a_server_packet_below_max_out_is_refused_naming_both_numbers() {
         let max_out = crate::engine::REPLY_BYTES as u64;
         assert_eq!(max_out, 16 << 20, "the declared max_out");
-        let verdict = match packet_floor(max_out - 1) {
+        assert!(
+            packet_floor(max_out).is_err(),
+            "a server packet of exactly max_out is refused: a max_out commit's packet is larger"
+        );
+        let floor =
+            crate::engine::commit_packet_floor(crate::engine::REPLY_BYTES).expect("the floor");
+        assert_eq!(floor, 33_554_664, "the floor at the default max_out");
+        let verdict = match packet_floor(floor - 1) {
             Err(Error::Verdict(fail)) => Some(fail),
             _ => None,
         };
         assert!(
             verdict.is_some(),
-            "a server max_allowed_packet one byte under max_out is refused"
+            "a server max_allowed_packet one byte under the floor is refused"
         );
         let fail = verdict.expect("asserted above");
         assert_eq!(fail.code(), refused::R_CONFIG);
         assert_eq!(
             fail.text(),
-            "the mysql server's max_allowed_packet 16777215 is below this store's max_out 16777216: core sizes one \
-             commit up to max_out, so the server would refuse it; set max_allowed_packet to at least 16777216 on the \
-             server"
+            "the mysql server's max_allowed_packet 33554663 is below 33554664, the largest packet this store sends \
+             (one commit of max_out 16777216 bytes, every byte hex-encoded in its statement): set max_allowed_packet \
+             to at least 33554664 on the server"
         );
         assert!(
-            packet_floor(max_out).is_ok(),
-            "a server packet of max_out opens"
+            packet_floor(max_out - 1).is_err(),
+            "a server max_allowed_packet one byte under max_out is refused"
+        );
+        assert!(
+            packet_floor(floor).is_ok(),
+            "a server packet of the floor opens"
         );
         assert!(packet_floor(64 << 20).is_ok(), "MySQL 8's default opens");
         let posture = include_str!("schema.rs");
