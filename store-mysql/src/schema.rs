@@ -161,9 +161,23 @@ pub(crate) async fn posture(conn: &mut Conn) -> Result<()> {
 }
 
 /// m2 (designer 1, STORE-ATOMIC-POINTS 21:44): `open` refuses a server whose `max_allowed_packet` is below the
-/// store's `max_out`, R_CONFIG naming both numbers. RED STUB: accepts every server (the old behaviour).
+/// store's `max_out` (the one commit bound core sizes a commit by): such a server refuses, for ever, a commit core is
+/// entitled to send.
+///
+/// # Errors
+/// REFUSED R_CONFIG: a `max_allowed_packet` below `max_out`.
 pub(crate) fn packet_floor(packet: u64) -> Result<()> {
-    let _ = packet;
+    let max_out = crate::engine::REPLY_BYTES as u64;
+    if packet < max_out {
+        return Err(Error::Verdict(Fail::refused_because(
+            refused::R_CONFIG,
+            format!(
+                "the mysql server's max_allowed_packet {packet} is below this store's max_out {max_out}: core sizes \
+                 one commit up to max_out, so the server would refuse it; set max_allowed_packet to at least \
+                 {max_out} on the server"
+            ),
+        )));
+    }
     Ok(())
 }
 

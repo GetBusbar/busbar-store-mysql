@@ -4,7 +4,8 @@
 //! THE SETTINGS BAG, and its bag rule (MIGRATE-ON-BOOT §A5 settings; IF §7.2 round 31): `open` and `check` accept
 //! the current bag and a 1.5.5 one. The current bag is `{"url": "mysql://...", "input_budget": N}`. 1.5.5 read
 //! only `url`: every other key it carried is dropped with one report line naming it (never its value), and the
-//! `input_budget` 1.6 requires is added (64 MiB). A bag that was canonical settles to nothing, so a second `open`
+//! `input_budget` 1.6 requires is added (64 MiB); a 1.5.5 bag's `input_budget` under `max_out` is dropped first, with its
+//! line, so an upgraded config always opens (u1). A bag that was canonical settles to nothing, so a second `open`
 //! of the returned CONFIG is a fixed point.
 
 use std::collections::BTreeSet;
@@ -432,7 +433,7 @@ pub(crate) fn settle(bytes: &[u8]) -> Result<Settled, Fail> {
             ))
         }
     };
-    let supplied = match supplied {
+    let mut supplied = match supplied {
         None => None,
         Some(v) => Some(
             v.filter(|n| *n > 0)
@@ -448,6 +449,19 @@ pub(crate) fn settle(bytes: &[u8]) -> Result<Settled, Fail> {
             )
         })
         .collect();
+    // u1 (designer 1, STORE-ATOMIC-POINTS): a bag carrying a key 1.6 drops is a 1.5.x bag. Its budget under `max_out`
+    // is dropped with its line and the bag gains the default, so an upgraded config always opens; a current bag
+    // keeps what it says and `budget_floor` refuses it.
+    let max_out = crate::engine::REPLY_BYTES;
+    if let Some(n) =
+        supplied.filter(|n| !dropped.is_empty() && usize::try_from(*n).is_ok_and(|n| n < max_out))
+    {
+        report.push(format!(
+            "removed settings.{BUDGET_KEY}: {n} is below this store's max_out {max_out}, so the upgraded bag takes \
+             the default"
+        ));
+        supplied = None;
+    }
     let budget = supplied.unwrap_or(INPUT_BUDGET);
     if supplied.is_none() {
         report.push(format!(
