@@ -260,7 +260,6 @@ allow-git = [
     # Adopted HTTP-PROJECTION-PRODUCER r2 and native serializer cohort; exact revs in locks.
     "https://github.com/MattJackson/http",
     "https://github.com/MattJackson/hyper",
-    "https://github.com/MattJackson/hyper-util",
     # Adopted TLS output/ticket storage r2; immutable revision in consuming locks.
     "https://github.com/MattJackson/rustls",
     # YAML: busbar's opt-in serde_yaml-compatibility patches, offered upstream; exact revisions in
