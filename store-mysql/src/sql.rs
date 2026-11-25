@@ -45,12 +45,16 @@ impl std::fmt::Display for Mismatch {
     }
 }
 
-fn hex_literal_len(bytes: &[u8]) -> Result<usize, Mismatch> {
-    bytes
-        .len()
-        .checked_mul(2)
+/// The bytes a byte value of `len` bytes takes in the statement: `X'`, two hex digits per byte, `'`. Every byte
+/// value costs the same, so this is also the worst case.
+pub(crate) fn hex_literal_width(len: usize) -> Result<usize, Mismatch> {
+    len.checked_mul(2)
         .and_then(|n| n.checked_add(3))
         .ok_or(Mismatch::Allocation)
+}
+
+fn hex_literal_len(bytes: &[u8]) -> Result<usize, Mismatch> {
+    hex_literal_width(bytes.len())
 }
 
 fn literal(out: &mut SecureVec, value: &Value) -> Result<(), Mismatch> {

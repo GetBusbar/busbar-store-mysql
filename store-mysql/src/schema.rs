@@ -160,21 +160,23 @@ pub(crate) async fn posture(conn: &mut Conn) -> Result<()> {
     Ok(())
 }
 
-/// m2 (designer 1, STORE-ATOMIC-POINTS 21:44): `open` refuses a server whose `max_allowed_packet` is below the
-/// store's `max_out` (the one commit bound core sizes a commit by): such a server refuses, for ever, a commit core is
-/// entitled to send.
+/// m2 (designer 1, STORE-ATOMIC-POINTS 21:44) with m3 (designer 1A 22:06, STORE-ATOMIC-K1): `open` refuses a server
+/// whose `max_allowed_packet` is below the largest packet a commit of the store's `max_out` (the one commit bound
+/// core sizes a commit by) sends, [`crate::engine::commit_packet_floor`]: such a server refuses, for ever, a commit
+/// core is entitled to send. Every byte goes out as two hex digits, so that floor is about twice `max_out`.
 ///
 /// # Errors
-/// REFUSED R_CONFIG: a `max_allowed_packet` below `max_out`.
+/// REFUSED R_CONFIG: a `max_allowed_packet` below the floor, naming both numbers.
 pub(crate) fn packet_floor(packet: u64) -> Result<()> {
-    let max_out = crate::engine::commit_packet_floor(crate::engine::REPLY_BYTES)?;
-    if packet < max_out {
+    let max_out = crate::engine::REPLY_BYTES;
+    let floor = crate::engine::commit_packet_floor(max_out)?;
+    if packet < floor {
         return Err(Error::Verdict(Fail::refused_because(
             refused::R_CONFIG,
             format!(
-                "the mysql server's max_allowed_packet {packet} is below this store's max_out {max_out}: core sizes \
-                 one commit up to max_out, so the server would refuse it; set max_allowed_packet to at least \
-                 {max_out} on the server"
+                "the mysql server's max_allowed_packet {packet} is below {floor}, the largest packet this store \
+                 sends (one commit of max_out {max_out} bytes, every byte hex-encoded in its statement): set \
+                 max_allowed_packet to at least {floor} on the server"
             ),
         )));
     }

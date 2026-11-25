@@ -1066,10 +1066,33 @@ async fn record_slot(
     .map_err(db)
 }
 
-/// m3 (designer 1A 22:06, STORE-ATOMIC-K1): the largest packet a commit of `payload` key and value bytes sends.
-/// RED STUB: `payload` itself (the m2 check compares the server's packet with `max_out`).
+/// m3 (designer 1A 22:06, STORE-ATOMIC-K1): the largest packet a commit of `payload` key and value bytes sends,
+/// from the encoder's own rules. The largest statement such a commit sends is one `PUT` whose key and value carry
+/// the whole payload (every other statement binds fixed-width namespaces, hashes and numbers). Its packet is the
+/// `COM_QUERY` byte, `PUT` rendered with an empty key and value (namespace and hash are fixed width), and the hex
+/// literal growth of `payload` bytes (two digits per byte, whatever the byte and however key and value split it).
+///
+/// # Errors
+/// An overflowing size (never for `REPLY_BYTES`).
 pub(crate) fn commit_packet_floor(payload: usize) -> std::result::Result<u64, Error> {
-    Ok(payload as u64)
+    let width =
+        |len: usize| crate::sql::hex_literal_width(len).map_err(|m| Error::Sql(m.to_string()));
+    let empty = crate::wire::render_statement(
+        PUT,
+        (
+            [0u8; 16].as_slice(),
+            [0u8; 32].as_slice(),
+            [0u8; 0].as_slice(),
+            [0u8; 0].as_slice(),
+        )
+            .into(),
+    )?;
+    let growth = width(payload)? - width(0)?;
+    1usize
+        .checked_add(empty.len())
+        .and_then(|n| n.checked_add(growth))
+        .map(|n| n as u64)
+        .ok_or_else(|| Error::Sql("the commit packet floor overflows".to_owned()))
 }
 
 /// Preflight the complete native candidate, including all conditional auxiliary statements. Hashes and
