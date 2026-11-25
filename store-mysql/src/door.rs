@@ -12,7 +12,7 @@ use busbar_plugin_abi::host::{level, Digest, Host, HostExt};
 use busbar_plugin_abi::need::need_flag;
 use busbar_plugin_abi::need::{egress, ChainBytes};
 use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
-use busbar_plugin_abi::records::{settled, Full, Out, Reply};
+use busbar_plugin_abi::records::{endpoint_purpose, settled, Full, Out, Reply};
 use busbar_plugin_abi::secure::SecureVec;
 use busbar_plugin_abi::{store, Store};
 
@@ -121,6 +121,7 @@ impl Open for MysqlStore {
         d.facts(store::FB_ATOMIC_COMMIT)
             .schema(SETTINGS_SCHEMA)
             .ref_path("/url")
+            .endpoint_path(endpoint_purpose::FETCH, "/url")
             .max_out(OUT_MAX);
     }
 }
