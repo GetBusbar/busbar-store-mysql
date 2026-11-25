@@ -49,6 +49,9 @@ use local_crypto::LocalCrypto;
 #[path = "tests/capacity.rs"]
 mod capacity;
 
+#[path = "tests/crash.rs"]
+mod crash;
+
 // ---- The marker verdict (3)-(5) ----
 
 fn facts(physical_version: u32) -> Vec<u8> {
