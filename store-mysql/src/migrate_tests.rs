@@ -89,16 +89,50 @@ fn the_marker_verdict_answers_current_newer_unsupported_unknown_and_absent() {
 // ---- Live witnesses ----
 
 fn server() -> Option<String> {
-    match std::env::var("BUSBAR_TEST_MYSQL_V4_URL") {
-        Ok(url) => Some(url),
-        Err(_) => {
+    live_url(
+        std::env::var("BUSBAR_TEST_MYSQL_V4_URL").ok(),
+        std::env::var_os("CI").is_some(),
+    )
+}
+
+/// The live witnesses' URL. m2 (a) (designer 1, STORE-ATOMIC-POINTS 21:44): in CI (any `CI` variable: GitLab sets
+/// `CI=true` in every job) a missing URL fails the live case instead of skipping it; off CI it is skipped with a line.
+fn live_url(url: Option<String>, ci: bool) -> Option<String> {
+    match url {
+        Some(url) => Some(url),
+        None => {
             assert!(
-                std::env::var_os("CI").is_none(),
+                !ci,
                 "CI must provide BUSBAR_TEST_MYSQL_V4_URL for the self-migration witnesses"
             );
             eprintln!("self-migration witness skipped: BUSBAR_TEST_MYSQL_V4_URL is unset");
             None
         }
+    }
+}
+
+/// m2 (a): in CI a missing BUSBAR_TEST_MYSQL_V4_URL fails both M17 live cases (the native crash case and the kit's
+/// `atomic` case): each one's first statement reads the URL through [`server`], which panics in CI without it.
+#[test]
+fn in_ci_a_missing_url_fails_both_live_cases() {
+    assert!(
+        std::panic::catch_unwind(|| live_url(None, true)).is_err(),
+        "in CI a missing URL fails the live case"
+    );
+    assert_eq!(live_url(None, false), None, "off CI it is skipped");
+    assert_eq!(live_url(Some("u".to_owned()), true).as_deref(), Some("u"));
+    let crash = include_str!("tests/crash.rs");
+    for case in [
+        "fn a_commit_cut_after_any_native_write_leaves_all_of_it_or_none()",
+        "fn the_kit_atomic_case_holds_live_at_the_declared_bound()",
+    ] {
+        let at = crash.find(case).expect(case) + case.len();
+        assert!(
+            crash[at..]
+                .trim_start()
+                .starts_with("{\n    let Some(url) = server() else {"),
+            "{case} reads its URL through server() first"
+        );
     }
 }
 
