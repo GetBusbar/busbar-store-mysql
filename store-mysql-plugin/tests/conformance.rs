@@ -6,8 +6,9 @@
 //! own step, that image through admit. `suites::migrate` holds the round-31 shape: `open` settles the bag before
 //! it dials, so a bad bag is refused as config with no connection scripted at all. The cases that need a server
 //! (`suites::store`, and the data step's live witnesses) run against the CI MySQL service: the data step in
-//! `src/migrate_tests.rs` (BUSBAR_TEST_MYSQL_V4_URL), the store suite once the facade offers a real-connection
-//! `Needs` (see the handoff).
+//! `src/migrate_tests.rs` (BUSBAR_TEST_MYSQL_V4_URL), and M17's two proofs on that same database, the kit's `atomic`
+//! case and the native crash case (`src/tests/crash.rs`); the whole store suite once the facade offers a
+//! real-connection `Needs` (see the handoff).
 
 use busbar_plugin_abi::fail::refused;
 use busbar_plugin_test::store::{OpenError, StoreCase, StoreHarness};
