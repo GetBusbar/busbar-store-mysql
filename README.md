@@ -140,6 +140,36 @@ The stub (`store_meta` with the CHECK `busbar_migrated_to_1_6`) makes 1.5.5's ow
 before it writes anything. The server must enforce CHECK constraints (MySQL 8.0.16+, MariaDB
 10.2.1+).
 
+**Server packet size.** 1.6.0 refuses to open (CONFIG, naming the server's value and the floor) on
+a server whose `max_allowed_packet` is below **33554664** bytes. Core sizes one commit up to the
+store's `max_out` (16777216 bytes), and the store sends a commit as SQL text with every stored byte
+written as two hex digits, so the largest packet one commit sends is
+`1 + 231 + 2 × 16777216 = 33554664` (the command byte, the `INSERT` statement with its fixed-width
+namespace and hash, and the hex-encoded key and value; `engine::commit_packet_floor`). The server
+rounds the setting down to a multiple of 1024, so the smallest setting that opens is `33555456`;
+`32M` (33554432) is still refused. Servers whose default is below the floor:
+
+| server | default `max_allowed_packet` | below the floor? | source |
+|---|---|---|---|
+| MySQL 5.7 | 4194304 (4 MiB) | yes (and 1.6.0 needs MySQL 8.0.16+) | MySQL 8.0 manual, "Changes in MySQL 8.0", Server Defaults: changed from 4194304 (4M) to 67108864 (64M) |
+| MySQL 8.0 | 67108864 (64 MiB) | no | MySQL 8.0 manual, Server System Variables, `max_allowed_packet`; "Packet Too Large": "The server's default max_allowed_packet value is 64MB" |
+| MariaDB | 16777216 (16 MiB) | yes | MariaDB Server docs, Server System Variables, `max_allowed_packet` (one default, no per-release history; check older releases with the query below) |
+
+Check the running value with `SELECT @@GLOBAL.max_allowed_packet;`. Raise it on the server, in the
+option file and for the running server (the session value is read-only and taken from the global
+one when a connection starts, so reconnect after `SET GLOBAL`):
+
+```ini
+[mysqld]
+max_allowed_packet=64M
+```
+
+```sql
+SET GLOBAL max_allowed_packet = 67108864;
+```
+
+On a managed service, set `max_allowed_packet` in the instance's parameter group or flags.
+
 **Rollback to 1.5.5.** Stop every 1.6.0 node, then, in this order:
 
 ```sql
@@ -166,7 +196,7 @@ fixed words that never quote a value (a field's refusal names the field).
 | `url` | string | none (required) | `mysql://user:pass@host:3306/db`, or `socket=` for a unix socket; accepts `{env:}`/`{file:}` references |
 | `input_budget` | integer | 67108864 | the most request bytes one call accepts; at least the store's `max_out` (16777216) |
 
-`input_budget` (integer, optional, default 67108864) is the most request bytes one call accepts. It may not be below the store's `max_out` (16777216, 16 MiB): core sizes one commit up to that bound, so `open` and `check` refuse a smaller budget as config, naming both numbers, and the settings schema states that minimum for a current bag. `open` also refuses, as config naming both numbers, a server whose `max_allowed_packet` is below `max_out`. `open` accepts a 1.5.5 bag too: every key other than `url` is dropped with one report line naming it, an `input_budget` in it below `max_out` is dropped with its line (so an upgraded bag always opens), `input_budget` is added, and the converted bag is stated back to core (`settled`); a bag that is already current settles to nothing. A settings value that is not a JSON object, or a `url` that is not a string, is refused as config naming the field or JSON type, without quoting its value. A server that cannot be reached fails the open (FAILED, unavailable).
+`input_budget` (integer, optional, default 67108864) is the most request bytes one call accepts. It may not be below the store's `max_out` (16777216, 16 MiB): core sizes one commit up to that bound, so `open` and `check` refuse a smaller budget as config, naming both numbers, and the settings schema states that minimum for a current bag. `open` also refuses, as config naming both numbers, a server whose `max_allowed_packet` is below 33554664, the largest packet one commit of `max_out` bytes sends (every byte goes out as two hex digits; see "Server packet size" under the upgrade notes). `open` accepts a 1.5.5 bag too: every key other than `url` is dropped with one report line naming it, an `input_budget` in it below `max_out` is dropped with its line (so an upgraded bag always opens), `input_budget` is added, and the converted bag is stated back to core (`settled`); a bag that is already current settles to nothing. A settings value that is not a JSON object, or a `url` that is not a string, is refused as config naming the field or JSON type, without quoting its value. A server that cannot be reached fails the open (FAILED, unavailable).
 
 URL parameters honoured: `user`, `host`, `port`, `socket`, `db_name`, `enable_cleartext_plugin`, `server_public_key_sha256`, `ssl-mode` (`REQUIRED`, `VERIFY_CA`, `VERIFY_IDENTITY`, `DISABLED`; absent = verified TLS), `max_allowed_packet`. The password goes in userinfo (percent-encoded).
 
