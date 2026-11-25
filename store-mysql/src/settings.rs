@@ -720,22 +720,29 @@ mod tests {
         let validator = jsonschema::validator_for(&schema).unwrap();
         for json in [
             format!(r#"{{"url":"{URL}"}}"#),
-            format!(r#"{{"url":"{URL}","input_budget":4096}}"#),
+            format!(r#"{{"url":"{URL}","input_budget":16777216}}"#),
             format!(r#"{{"url":"{URL}","license_key":"x","pool_size":3}}"#),
+            // u1: a 1.5.x bag's budget under max_out is dropped at settle, so the upgraded bag opens.
+            format!(r#"{{"url":"{URL}","license_key":"x","input_budget":4096}}"#),
         ] {
             let v: Value = serde_json::from_str(&json).unwrap();
             assert!(validator.is_valid(&v), "{json}");
-            assert!(settle(json.as_bytes()).is_ok(), "{json}");
+            // What `open` runs: settle, then the floor (B1); `check` runs the same (k1).
+            let opens = settle(json.as_bytes()).and_then(|s| budget_floor(s.budget));
+            assert!(opens.is_ok(), "{json}");
         }
         for json in [
             r#"{}"#,
             r#"{"url":7}"#,
             r#"{"url":"x","input_budget":0}"#,
             r#"{"url":"   "}"#,
+            r#"{"url":"x","input_budget":4096}"#,
+            r#"{"url":"x","input_budget":16777215}"#,
         ] {
             let v: Value = serde_json::from_str(json).unwrap();
             assert!(!validator.is_valid(&v), "{json}");
-            assert!(settle(json.as_bytes()).is_err(), "{json}");
+            let opens = settle(json.as_bytes()).and_then(|s| budget_floor(s.budget));
+            assert!(opens.is_err(), "{json}");
         }
     }
 
@@ -767,5 +774,65 @@ mod tests {
                 "the default budget opens: {json}"
             );
         }
+    }
+    /// u1 (designer 1, STORE-ATOMIC-POINTS 21:44): a 1.5.x bag's budget under `max_out` is dropped at settle with its
+    /// log line, so an upgraded config always opens. A bag carrying a key 1.6 drops is a 1.5.x bag; its budget under
+    /// `max_out` goes with one line naming the key and both numbers, and the bag gains the default, as a bag without
+    /// one does. A current bag's budget under `max_out` is not dropped: `open` refuses it (B1).
+    #[test]
+    fn a_1_5_x_bags_budget_under_max_out_is_dropped_with_its_line_and_the_bag_opens() {
+        let s = settle(&bag(&format!(
+            r#"{{"url":"{URL}","license_key":"x","input_budget":4096}}"#
+        )))
+        .unwrap();
+        assert_eq!(
+            s.budget, 67_108_864,
+            "the 1.5.x bag's budget under max_out is dropped"
+        );
+        assert_eq!(
+            s.report,
+            [
+                "removed settings.license_key: busbar 1.5.5's mysql store never read it",
+                "removed settings.input_budget: 4096 is below this store's max_out 16777216, so the upgraded bag \
+                 takes the default",
+                "added settings.input_budget: 67108864 (1.6.0 requires an explicit input budget)",
+            ]
+        );
+        assert_eq!(
+            s.canonical.as_deref(),
+            Some(&br#"{"input_budget":67108864,"url":"mysql://u:p@127.0.0.1/db"}"#[..])
+        );
+        assert!(budget_floor(s.budget).is_ok(), "the upgraded bag opens");
+        let again = settle(s.canonical.as_deref().unwrap()).unwrap();
+        assert!(again.canonical.is_none() && again.report.is_empty());
+        // max_out itself stays.
+        let at = settle(&bag(&format!(
+            r#"{{"url":"{URL}","license_key":"x","input_budget":16777216}}"#
+        )))
+        .unwrap();
+        assert_eq!(at.budget, 16_777_216);
+        // A current bag keeps what it says, and open's floor refuses it.
+        let current = settle(&bag(&format!(r#"{{"url":"{URL}","input_budget":4096}}"#))).unwrap();
+        assert_eq!(current.budget, 4096);
+        assert!(budget_floor(current.budget).is_err());
+    }
+
+    /// s1 (designer 1, STORE-ATOMIC-POINTS 21:44): the schema's minimum for `input_budget` equals `max_out`, pinned to
+    /// the const `open`'s floor reads. It is stated for a current bag (only `url` and `input_budget`); a 1.5.x bag
+    /// keeps the positive minimum, because settle drops its budget under `max_out` and the upgraded bag opens (u1),
+    /// and core validates the bag against this schema before `open`.
+    #[test]
+    fn the_schema_minimum_for_a_current_bag_is_max_out() {
+        let schema: Value = serde_json::from_str(SETTINGS_SCHEMA).unwrap();
+        assert_eq!(
+            schema["then"]["properties"]["input_budget"]["minimum"],
+            serde_json::json!(crate::engine::REPLY_BYTES),
+            "a current bag's input_budget minimum is max_out"
+        );
+        assert_eq!(
+            schema["if"],
+            serde_json::json!({"propertyNames": {"enum": ["url", "input_budget"]}}),
+            "the max_out minimum binds every bag that holds only the keys 1.6 reads"
+        );
     }
 }

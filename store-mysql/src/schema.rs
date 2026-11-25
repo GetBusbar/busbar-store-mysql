@@ -122,13 +122,14 @@ fn refuse(text: &'static str) -> Error {
 /// mode, a durable redo log flush, a synced binlog, and (READ COMMITTED commits) a binlog format InnoDB accepts
 /// under it.
 pub(crate) async fn posture(conn: &mut Conn) -> Result<()> {
-    let (mode, flush, binlog, sync, format): (String, u64, u64, u64, Option<String>) = conn
+    let (mode, flush, binlog, sync, format, packet): (String, u64, u64, u64, Option<String>, u64) = conn
         .query_first(
             "SELECT @@SESSION.sql_mode, @@GLOBAL.innodb_flush_log_at_trx_commit, @@GLOBAL.log_bin, \
-             @@GLOBAL.sync_binlog, @@SESSION.binlog_format",
+             @@GLOBAL.sync_binlog, @@SESSION.binlog_format, @@SESSION.max_allowed_packet",
         )
         .await?
         .ok_or(Error::Protocol("the server answered no posture row"))?;
+    packet_floor(packet)?;
     if !mode.split(',').any(|m| m == "STRICT_ALL_TABLES") {
         return Err(refuse(
             "the mysql server is not in a strict sql_mode: busbar sets STRICT_ALL_TABLES per session, \
@@ -156,6 +157,13 @@ pub(crate) async fn posture(conn: &mut Conn) -> Result<()> {
              COMMITTED: use ROW or MIXED",
         ));
     }
+    Ok(())
+}
+
+/// m2 (designer 1, STORE-ATOMIC-POINTS 21:44): `open` refuses a server whose `max_allowed_packet` is below the
+/// store's `max_out`, R_CONFIG naming both numbers. RED STUB: accepts every server (the old behaviour).
+pub(crate) fn packet_floor(packet: u64) -> Result<()> {
+    let _ = packet;
     Ok(())
 }
 
@@ -298,6 +306,45 @@ fn integer_type(column_type: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// m2 (designer 1, STORE-ATOMIC-POINTS 21:44): `open` refuses a server whose `max_allowed_packet` is below the
+    /// store's `max_out` (the one commit bound core sizes a commit by), REFUSED R_CONFIG naming both numbers; the
+    /// posture read that `open` runs first calls it on the session's value.
+    #[test]
+    fn a_server_packet_below_max_out_is_refused_naming_both_numbers() {
+        let max_out = crate::engine::REPLY_BYTES as u64;
+        assert_eq!(max_out, 16 << 20, "the declared max_out");
+        let verdict = match packet_floor(max_out - 1) {
+            Err(Error::Verdict(fail)) => Some(fail),
+            _ => None,
+        };
+        assert!(
+            verdict.is_some(),
+            "a server max_allowed_packet one byte under max_out is refused"
+        );
+        let fail = verdict.expect("asserted above");
+        assert_eq!(fail.code(), refused::R_CONFIG);
+        assert_eq!(
+            fail.text(),
+            "the mysql server's max_allowed_packet 16777215 is below this store's max_out 16777216: core sizes one \
+             commit up to max_out, so the server would refuse it; set max_allowed_packet to at least 16777216 on the \
+             server"
+        );
+        assert!(
+            packet_floor(max_out).is_ok(),
+            "a server packet of max_out opens"
+        );
+        assert!(packet_floor(64 << 20).is_ok(), "MySQL 8's default opens");
+        let posture = include_str!("schema.rs");
+        let posture = &posture[posture
+            .find("pub(crate) async fn posture")
+            .expect("posture")..];
+        let posture = &posture[..posture.find("\n}\n").expect("its end")];
+        assert!(
+            posture.contains("@@SESSION.max_allowed_packet") && posture.contains("packet_floor(packet)?"),
+            "open's posture read reads the session's max_allowed_packet and refuses it below max_out"
+        );
+    }
 
     #[test]
     fn integer_display_widths_are_not_part_of_the_slot_types() {
