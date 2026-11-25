@@ -10,6 +10,7 @@
 //! `Needs` (see the handoff).
 
 use busbar_plugin_abi::fail::refused;
+use busbar_plugin_test::store::{OpenError, StoreCase, StoreHarness};
 use busbar_plugin_test::suites::{self, MigrateExpect};
 use busbar_plugin_test::FakeNeeds;
 use busbar_store_mysql_plugin::PLUGIN;
@@ -45,4 +46,28 @@ fn a_url_the_store_refuses_is_refused_as_config() {
         br#"{"url":"mysql://u:p@db/db?socket=/run/mysqld.sock&ssl-mode=REQUIRED","input_budget":1048576}"#,
     );
     refused_as_config(br#"{"url":"postgres://u:p@db/db","input_budget":1048576}"#);
+}
+
+/// B1 (STORE-ATOMIC, lane 1A): `open` refuses an instance input budget below the store's declared `max_out`
+/// (16 MiB, the one commit bound core sizes a commit by), REFUSED R_CONFIG naming both numbers, before it dials.
+#[test]
+fn open_refuses_an_input_budget_below_max_out() {
+    let host = StoreHarness::admit(&PLUGIN, FakeNeeds::new()).expect("the Store image admits");
+    let case = StoreCase::new(
+        "floor",
+        br#"{"url":"mysql://u:p@127.0.0.1/db","input_budget":16777215}"#.to_vec(),
+    );
+    let text = match host.open(&case) {
+        Err(OpenError::Config { code, text, .. }) if code == refused::R_CONFIG => Some(text),
+        _ => None,
+    };
+    assert!(
+        text.is_some(),
+        "open refuses a budget one byte under max_out as config"
+    );
+    let text = text.unwrap_or_default();
+    assert!(
+        text.contains("16777215") && text.contains("max_out 16777216"),
+        "{text}"
+    );
 }

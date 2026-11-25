@@ -66,6 +66,7 @@ impl MysqlStore {
 impl Open for MysqlStore {
     async fn open(h: &'static Host, config: ChainBytes) -> Result<Self, Fail> {
         let settled = config.with(settings::settle)?;
+        settings::budget_floor(settled.budget)?;
         for line in &settled.report {
             h.log(level::WARN, line);
         }
