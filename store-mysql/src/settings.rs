@@ -478,7 +478,13 @@ pub(crate) fn settle(bytes: &[u8]) -> Result<Settled, Fail> {
 /// # Errors
 /// REFUSED R_CONFIG: a budget below `max_out`.
 pub(crate) fn budget_floor(budget: usize) -> Result<(), Fail> {
-    let _ = budget;
+    let max_out = crate::engine::REPLY_BYTES;
+    if budget < max_out {
+        return Err(config(format!(
+            "{BUDGET_KEY} {budget} is below this store's max_out {max_out}: core sizes one commit up to max_out, so \
+             a smaller input budget would refuse it; set {BUDGET_KEY} to at least {max_out} or omit it"
+        )));
+    }
     Ok(())
 }
 

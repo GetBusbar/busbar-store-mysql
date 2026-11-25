@@ -27,7 +27,7 @@ fn refused_as_config(bag: &[u8]) {
 #[test]
 fn a_bag_without_a_url_is_refused_as_config() {
     refused_as_config(b"{}");
-    refused_as_config(br#"{"input_budget":1048576}"#);
+    refused_as_config(br#"{"input_budget":67108864}"#);
 }
 
 #[test]
@@ -40,12 +40,12 @@ fn a_bad_input_budget_is_refused_as_config() {
 fn a_url_the_store_refuses_is_refused_as_config() {
     // TRANSPORT-SECURITY-POLICY §5: PREFERRED is opportunistic; a socket carries no TLS.
     refused_as_config(
-        br#"{"url":"mysql://u:p@db.internal/db?ssl-mode=PREFERRED","input_budget":1048576}"#,
+        br#"{"url":"mysql://u:p@db.internal/db?ssl-mode=PREFERRED","input_budget":67108864}"#,
     );
     refused_as_config(
-        br#"{"url":"mysql://u:p@db/db?socket=/run/mysqld.sock&ssl-mode=REQUIRED","input_budget":1048576}"#,
+        br#"{"url":"mysql://u:p@db/db?socket=/run/mysqld.sock&ssl-mode=REQUIRED","input_budget":67108864}"#,
     );
-    refused_as_config(br#"{"url":"postgres://u:p@db/db","input_budget":1048576}"#);
+    refused_as_config(br#"{"url":"postgres://u:p@db/db","input_budget":67108864}"#);
 }
 
 /// B1 (STORE-ATOMIC, lane 1A): `open` refuses an instance input budget below the store's declared `max_out`
