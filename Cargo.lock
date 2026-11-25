@@ -406,6 +406,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "libc",
+ "rustix",
  "rustls",
  "rustls-pki-types",
  "smallvec",
@@ -426,6 +427,7 @@ name = "busbar-count"
 version = "1.6.0"
 source = "git+https://github.com/GetBusbar/busbar?rev=dea1fdd801876ed70cea2cd198c06117755b4c81#dea1fdd801876ed70cea2cd198c06117755b4c81"
 dependencies = [
+ "num-bigint",
  "serde",
  "sonic-rs",
 ]
@@ -660,6 +662,9 @@ source = "git+https://github.com/GetBusbar/busbar?rev=dea1fdd801876ed70cea2cd198
 dependencies = [
  "busbar-contract",
  "busbar-plugin-abi",
+ "tokio",
+ "tracing",
+ "zerocopy",
  "zeroize",
 ]
 
