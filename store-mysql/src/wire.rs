@@ -1862,7 +1862,7 @@ mod tests {
                 live: 1,
                 idle: 1,
                 idle_lifetime: Duration::from_secs(1),
-                read: 1024,
+                read: READ_CHUNK as usize,
             })
             .unwrap();
             targets.allow("auth", addr, Security::Plaintext).unwrap();
