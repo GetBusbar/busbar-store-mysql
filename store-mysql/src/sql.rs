@@ -67,7 +67,7 @@ fn literal(out: &mut SecureVec, value: &Value) -> Result<(), Mismatch> {
             let len = hex_literal_len(bytes)?;
             out.read_into(len, Tail::Wipe, |buf| {
                 buf[..2].copy_from_slice(b"X'");
-                for (pair, &byte) in buf[2..len - 1].chunks_exact_mut(2).zip(bytes) {
+                for (pair, &byte) in buf[2..len - 1].as_chunks_mut::<2>().0.iter_mut().zip(bytes) {
                     pair[0] = HEX[usize::from(byte >> 4)];
                     pair[1] = HEX[usize::from(byte & 0x0f)];
                 }

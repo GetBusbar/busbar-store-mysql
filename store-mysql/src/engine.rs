@@ -1252,7 +1252,7 @@ pub(crate) mod cut {
         Some(armed.swap_remove(at).1)
     }
 
-    /// The injection point's own contract (the live crash case moved out with busbar-plugin-test): an armed cut is
+    /// The injection point's own contract: an armed cut is
     /// taken once per dataset and disarms, a re-arm replaces the earlier one, and a taken cut fires exactly after
     /// its number of native writes.
     #[test]
@@ -1268,12 +1268,12 @@ pub(crate) mod cut {
         arm(a, 2);
         let mut cut = Cut::take(a);
         assert_eq!(
-            (cut.here(), cut.here(), cut.here()),
+            (cut.at().is_err(), cut.at().is_err(), cut.at().is_err()),
             (false, false, true),
             "cut after two native writes"
         );
         let mut none = Cut::take(a);
-        assert!(!none.here(), "a commit with no armed cut runs whole");
+        assert!(none.at().is_ok(), "a commit with no armed cut runs whole");
     }
 }
 
