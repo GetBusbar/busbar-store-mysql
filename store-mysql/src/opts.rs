@@ -638,7 +638,7 @@ mod tests {
             ),
             (
                 br#"{"pool_size":8,"url":"mysql:\/\/u:"#,
-                br#"@db.internal:3307\/app","license_key":"x"}"#,
+                br#"@db.internal:3307\/app","dropped_key":"x"}"#,
             ),
         ];
         for (head, tail) in bags {
