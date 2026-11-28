@@ -226,7 +226,7 @@ cargo build --release --locked -p busbar-store-mysql-plugin --features dropped-i
 ## Tests
 
 The live tests use a dedicated MySQL instance and a loopback socket address. Set
-`BUSBAR_TEST_MYSQL_V4_URL` to its connection URL and `BUSBAR_TEST_MYSQL_ROOT_PASSWORD` to its
+`BUSBAR_TEST_MYSQL_URL` to its connection URL and `BUSBAR_TEST_MYSQL_ROOT_PASSWORD` to its
 root password (default `busbar`). The root account must be able to create sibling test databases
 and grant the store user access. For a TLS connection set `BUSBAR_TEST_MYSQL_CA_FILE` to the
 PEM CA bundle and configure a server certificate valid for the URL host.
@@ -235,7 +235,7 @@ The independent fixture driver uses plaintext on a literal loopback IP to create
 data. If the plugin URL explicitly requires TLS, supply a separate `BUSBAR_TEST_MYSQL_OBSERVER_URL`
 with `ssl-mode=DISABLED` for that driver. The observer must reach the same MySQL instance and
 have access to the test databases. The plugin keeps the transport mode and trust configuration
-from `BUSBAR_TEST_MYSQL_V4_URL`.
+from `BUSBAR_TEST_MYSQL_URL`.
 
 ```bash
 cargo test --workspace --locked

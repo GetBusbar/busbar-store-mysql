@@ -3,7 +3,7 @@
 
 //! MIGRATE-ON-BOOT §A9 item 6 (P3), this store's reds. The settings and marker cases are pure.
 //! The data-step cases run the store's own driver against a live server, one new database per
-//! case (BUSBAR_TEST_MYSQL_V4_URL names a dedicated one; its siblings are made by the root
+//! case (BUSBAR_TEST_MYSQL_URL names a dedicated one; its siblings are made by the root
 //! observer and granted to the store's scoped user). The 1.5.5 store is the recorded dump of a
 //! busbar v1.5.5 + store-mysql v1.0.6 run (`tests/fixtures/1.5.5`, MANIFEST.tsv), loaded as
 //! recorded; the one credential row a case adds goes in through v1.0.6's own CHECKs.
@@ -83,7 +83,7 @@ fn the_marker_verdict_answers_current_newer_unsupported_unknown_and_absent() {
 
 fn server() -> Option<String> {
     live_url(
-        std::env::var("BUSBAR_TEST_MYSQL_V4_URL").ok(),
+        std::env::var("BUSBAR_TEST_MYSQL_URL").ok(),
         std::env::var_os("CI").is_some(),
     )
 }
@@ -96,15 +96,15 @@ fn live_url(url: Option<String>, ci: bool) -> Option<String> {
         None => {
             assert!(
                 !ci,
-                "CI must provide BUSBAR_TEST_MYSQL_V4_URL for the self-migration witnesses"
+                "CI must provide BUSBAR_TEST_MYSQL_URL for the self-migration witnesses"
             );
-            eprintln!("self-migration witness skipped: BUSBAR_TEST_MYSQL_V4_URL is unset");
+            eprintln!("self-migration witness skipped: BUSBAR_TEST_MYSQL_URL is unset");
             None
         }
     }
 }
 
-/// m2 (a): in CI a missing BUSBAR_TEST_MYSQL_V4_URL fails a live case instead of skipping it (the live cases read the
+/// m2 (a): in CI a missing BUSBAR_TEST_MYSQL_URL fails a live case instead of skipping it (the live cases read the
 /// URL through [`server`], which panics in CI without it).
 #[test]
 fn in_ci_a_missing_url_fails_both_live_cases() {
