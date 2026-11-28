@@ -1845,7 +1845,7 @@ mod tests {
         let fit = |target: u64| {
             let (mut low, mut high) = (0u64, REPLY_BYTES as u64);
             while low < high {
-                let mid = (low + high + 1) / 2;
+                let mid = (low + high).div_ceil(2);
                 if row_size(1 + mid) <= target {
                     low = mid;
                 } else {
