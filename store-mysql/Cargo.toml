@@ -44,10 +44,6 @@ url = { workspace = true }
 serde_json = { workspace = true }
 # The live tests drive the client over a plain TCP stream with no host: SHA-256 for their crypto stand-in.
 sha2 = { workspace = true }
-# The allocation watch (`ffi::test_watch`) the Q24 wipe proofs run under and `secure::wipe_counts`; the sdk itself, dev-only.
-busbar-plugin-sdk = { workspace = true, features = ["test-support"] }
-# The host-driven M17 crash and atomic cases (tests/crash.rs) stay on the plugin test facade, dev-only.
-busbar-plugin-test = { workspace = true, features = ["target-sockets", "test-seal"] }
 # The live tests verify what landed INDEPENDENTLY of the store, with the 1.5.5 `mysql` driver (tests only; never
 # in the shipped image).
 mysql = { workspace = true }

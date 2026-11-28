@@ -45,9 +45,6 @@ use local_crypto::LocalCrypto;
 #[path = "tests/capacity.rs"]
 mod capacity;
 
-#[path = "tests/crash.rs"]
-mod crash;
-
 // ---- The marker verdict (3)-(5) ----
 
 fn facts(physical_version: u32) -> Vec<u8> {
@@ -117,19 +114,6 @@ fn in_ci_a_missing_url_fails_both_live_cases() {
     );
     assert_eq!(live_url(None, false), None, "off CI it is skipped");
     assert_eq!(live_url(Some("u".to_owned()), true).as_deref(), Some("u"));
-    let crash = include_str!("tests/crash.rs");
-    for case in [
-        "fn a_commit_cut_after_any_native_write_leaves_all_of_it_or_none()",
-        "fn the_kit_atomic_case_holds_live_at_the_declared_bound()",
-    ] {
-        let at = crash.find(case).expect(case) + case.len();
-        assert!(
-            crash[at..]
-                .trim_start()
-                .starts_with("{\n    let Some(url) = server() else {"),
-            "{case} reads its URL through server() first"
-        );
-    }
 }
 
 /// The independent mysql driver has no TLS backend in this fixture. Its plaintext

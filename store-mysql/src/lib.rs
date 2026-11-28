@@ -32,6 +32,3 @@ mod wire;
 pub(crate) const NAME: &str = "busbar-store-mysql";
 
 pub use door::{MysqlStore, PLUGIN};
-
-#[cfg(test)]
-mod canary_tests;

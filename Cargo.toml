@@ -60,9 +60,6 @@ large_futures = "deny"
 
 [workspace.dependencies]
 busbar-plugin-sdk = { git = "https://github.com/GetBusbar/busbar.git", rev = "ab44e373d6cbe61636c45f086df24378150314bd", version = "=1.6.0-rc.2" }
-# Host-driven proofs the runner cannot express (the M17 crash and atomic cases) stay on the plugin test facade,
-# dev-only, pending the owner ruling; the same engine rev as the sdk row.
-busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar.git", rev = "ab44e373d6cbe61636c45f086df24378150314bd" }
 # The sanctioned fast map hasher (ruling 311).
 foldhash = "0.2"
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
