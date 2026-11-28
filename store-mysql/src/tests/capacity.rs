@@ -3,64 +3,14 @@
 
 use super::*;
 use crate::engine::{self, CommitReq};
-use busbar_plugin_abi::records::{Records, Reply, Writer};
-use busbar_plugin_abi::store as wire;
+use busbar_plugin_sdk::records::{Records, Reply, Writer};
+use busbar_plugin_sdk::store as wire;
 
 async fn connection(url: &str, client_limit: Option<usize>) -> Conn {
     let mut opts = Opts::parse(url).unwrap();
     opts.max_allowed_packet = client_limit;
-    let mut targets = SocketTargets::new(Limits {
-        connect: Duration::from_secs(10),
-        io: Duration::from_secs(30),
-        live: 1,
-        idle: 1,
-        idle_lifetime: Duration::from_secs(1),
-        read: 64 * 1024,
-    })
-    .unwrap();
-    let security = if opts.tls {
-        let path = std::env::var_os("BUSBAR_TEST_MYSQL_CA_FILE").unwrap();
-        Security::Tls(TlsProfile {
-            server_name: opts.sni.clone(),
-            alpn: Vec::new(),
-            trust: TrustSource::Explicit {
-                roots_pem: std::fs::read_to_string(path).unwrap(),
-            },
-            client: None,
-        })
-    } else {
-        Security::Plaintext
-    };
-    targets
-        .allow("capacity", opts.dial.parse().unwrap(), security)
-        .unwrap();
-    let session = SocketSession::open(
-        targets,
-        SocketCaller {
-            plugin: crate::NAME.into(),
-            kind: KindCode::Store,
-            name: "capacity".into(),
-            limits: InstanceLimits::default(),
-        },
-        Instant::now() + Duration::from_secs(120),
-        OpenNeed {
-            dest: &opts.dial,
-            tls: if opts.tls {
-                TlsMode::Inband {
-                    sni: &opts.sni,
-                    alpn: "",
-                    trust: 0,
-                    cert: None,
-                }
-            } else {
-                TlsMode::None
-            },
-            egress: 2,
-        },
-    )
-    .await
-    .unwrap();
-    Conn::open_socket(&LocalCrypto, &opts, session)
+    let stream = super::plain_stream(&opts);
+    Conn::open_socket(&LocalCrypto, &opts, stream)
         .await
         .unwrap()
 }
@@ -288,7 +238,7 @@ fn unqualified_native_server_packet_failure_remains_unknown() {
 
 #[test]
 fn server_packet_and_pressure_errors_are_not_typed_capacity() {
-    use busbar_plugin_abi::fail::failed;
+    use busbar_plugin_sdk::fail::failed;
     for code in [1153, 1205, 1213, 1041] {
         let error = crate::wire::Error::MySql(crate::wire::MySqlError {
             state: *b"HY000",

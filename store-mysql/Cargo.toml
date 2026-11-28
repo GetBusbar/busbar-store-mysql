@@ -17,10 +17,10 @@ workspace = true
 # header as `busbar_plugin` (`export!`).
 crate-type = ["rlib"]
 
-# DEPENDENCY POLICY. A plugin's busbar closure is busbar-plugin-abi (the MIN-3 SDK) and nothing else;
+# DEPENDENCY POLICY. A plugin's busbar closure is busbar-plugin-sdk and nothing else;
 # third-party crates come from the workspace table (`{ workspace = true }`).
 [dependencies]
-busbar-plugin-abi = { workspace = true }
+busbar-plugin-sdk = { workspace = true }
 # THE MYSQL CLIENT PROTOCOL WITHOUT A SOCKET: `mysql_common` is the sans-IO core the 1.5.5 `mysql` driver is
 # built on (the handshake packet, column definitions, `Value`/`Row`/`FromRow`/`Params`); `src/wire.rs` is the
 # connection logic, every byte over the host's connection Needs.
@@ -44,8 +44,8 @@ url = { workspace = true }
 serde_json = { workspace = true }
 # The live tests drive the client over a plain TCP stream with no host: SHA-256 for their crypto stand-in.
 sha2 = { workspace = true }
-# The safe test host (rule 1b: the only busbar dev-dependency).
-busbar-plugin-test = { workspace = true, features = ["target-sockets", "test-seal"] }
+# `secure::wipe_counts` (the wipe counters the freed-byte unit tests read): the sdk itself, never the shipped image.
+busbar-plugin-sdk = { workspace = true, features = ["test-support"] }
 # The live tests verify what landed INDEPENDENTLY of the store, with the 1.5.5 `mysql` driver (tests only; never
 # in the shipped image).
 mysql = { workspace = true }

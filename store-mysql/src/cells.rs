@@ -12,7 +12,7 @@
 //! name), then the row's primary-key cells; value = the TEXT table id, then every cell of the row in the table's
 //! column order, as stored. Core's migrate gives it meaning; this store converts, clamps and groups nothing.
 
-use busbar_plugin_abi::store as wire;
+use busbar_plugin_sdk::store as wire;
 
 /// The R0 tables by tag (`store::R0_*`). This store writes no row under the tags whose column order named plane
 /// meaning (1 key, 5 usage, 6 metering): those tables are legacy rows.

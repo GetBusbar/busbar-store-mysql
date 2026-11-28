@@ -10,8 +10,8 @@
 
 use std::collections::BTreeSet;
 
-use busbar_plugin_abi::fail::{refused, Fail};
-use busbar_plugin_abi::secure::SecureVec;
+use busbar_plugin_sdk::fail::{refused, Fail};
+use busbar_plugin_sdk::secure::SecureVec;
 
 /// The JSON Schema of the bag. It covers every shape `open` accepts (round 31): the current one and a 1.5.5 bag,
 /// whose other keys the store drops and states back through CONFIG, so it names no `additionalProperties`.
@@ -542,7 +542,7 @@ fn canonical_bag(url: &str, budget: u64) -> Result<SecureVec, Fail> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use busbar_plugin_abi::fail::refused;
+    use busbar_plugin_sdk::fail::refused;
     use serde_json::Value;
 
     const URL: &str = "mysql://u:p@127.0.0.1/db";
@@ -692,7 +692,7 @@ mod tests {
     /// `SecureVec`s.
     #[test]
     fn the_settled_url_and_canonical_bag_are_sdk_secure_vecs() {
-        use busbar_plugin_abi::secure::SecureVec;
+        use busbar_plugin_sdk::secure::SecureVec;
         let s = settle(&bag(&format!(r#"{{"url":"{URL}","pool_size":8}}"#))).unwrap();
         let url: &SecureVec = &s.url;
         assert_eq!(url.as_slice(), URL.as_bytes());

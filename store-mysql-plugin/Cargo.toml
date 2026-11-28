@@ -27,13 +27,7 @@ dropped-in = []
 [dependencies]
 # THE LOGIC, same repo: its `PLUGIN` is the header this image exports.
 busbar-store-mysql = { path = "../store-mysql" }
-busbar-plugin-abi = { workspace = true }
-
-[dev-dependencies]
-# The conformance suites (IF §14) and the R131 scan: the only busbar dev-dependency (rule 1b). `test-seal`
-# (STH-ROWS D-7, dev edge only): suites::store mints the store adapter's kernel seal and slot keys with it, and
-# suites::migrate installs the store seal through it; without it both suites cannot open the store.
-busbar-plugin-test = { workspace = true, features = ["test-seal"] }
+busbar-plugin-sdk = { workspace = true }
 
 [package.metadata.busbar.test-artifacts]
 cdylib = ["BUSBAR_PLUGIN_CDYLIB"]

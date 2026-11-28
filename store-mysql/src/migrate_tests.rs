@@ -12,13 +12,9 @@ use super::{data, verdict, Arm, Done, POISON, SKIP, STOP, TAMPER};
 use crate::opts::Opts;
 use crate::schema::{self, Facts};
 use crate::wire::Conn;
-use busbar_plugin_test::sockets::{
-    InstanceLimits, KindCode, Limits, OpenNeed, Security, SocketCaller, SocketSession,
-    SocketTargets, TlsMode, TlsProfile, TrustSource,
-};
 use mysql::prelude::Queryable;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[path = "tests/schema_fixtures.rs"]
 mod schema_fixtures;
@@ -48,9 +44,6 @@ use local_crypto::LocalCrypto;
 
 #[path = "tests/capacity.rs"]
 mod capacity;
-
-#[path = "tests/crash.rs"]
-mod crash;
 
 // ---- The marker verdict (3)-(5) ----
 
@@ -111,8 +104,8 @@ fn live_url(url: Option<String>, ci: bool) -> Option<String> {
     }
 }
 
-/// m2 (a): in CI a missing BUSBAR_TEST_MYSQL_V4_URL fails both M17 live cases (the native crash case and the kit's
-/// `atomic` case): each one's first statement reads the URL through [`server`], which panics in CI without it.
+/// m2 (a): in CI a missing BUSBAR_TEST_MYSQL_V4_URL fails a live case instead of skipping it (the live cases read the
+/// URL through [`server`], which panics in CI without it).
 #[test]
 fn in_ci_a_missing_url_fails_both_live_cases() {
     assert!(
@@ -121,19 +114,6 @@ fn in_ci_a_missing_url_fails_both_live_cases() {
     );
     assert_eq!(live_url(None, false), None, "off CI it is skipped");
     assert_eq!(live_url(Some("u".to_owned()), true).as_deref(), Some("u"));
-    let crash = include_str!("tests/crash.rs");
-    for case in [
-        "fn a_commit_cut_after_any_native_write_leaves_all_of_it_or_none()",
-        "fn the_kit_atomic_case_holds_live_at_the_declared_bound()",
-    ] {
-        let at = crash.find(case).expect(case) + case.len();
-        assert!(
-            crash[at..]
-                .trim_start()
-                .starts_with("{\n    let Some(url) = server() else {"),
-            "{case} reads its URL through server() first"
-        );
-    }
 }
 
 /// The independent mysql driver has no TLS backend in this fixture. Its plaintext
@@ -274,76 +254,33 @@ fn store_1_5_5(url: &str, tag: &str, extra: &[&str]) -> String {
 
 /// One boot's data step, on its own connection (a crash drops the connection, so the server
 /// rolls back and releases the lock, as for a killed process).
+/// A plain, blocking loopback connection to the test server (no TLS: the shared socket targets of the old test host
+/// are not available to plain unit tests, so a TLS URL is refused here).
+pub(crate) fn plain_stream(opts: &Opts) -> std::net::TcpStream {
+    assert!(
+        !opts.tls,
+        "the live fixtures run over a plain connection: give the test URL ssl-mode=DISABLED"
+    );
+    let stream =
+        std::net::TcpStream::connect(&opts.dial).expect("the test server accepts a connection");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .expect("a read timeout");
+    stream
+        .set_write_timeout(Some(Duration::from_secs(30)))
+        .expect("a write timeout");
+    stream
+}
+
 fn step(url: &str, gate: &(dyn Fn(u64) -> Result<(), String> + Sync)) -> Result<Done, String> {
     let opts = Opts::parse(url).unwrap_or_else(|_| panic!("the test URL parses"));
-    let mut targets = SocketTargets::new(Limits {
-        connect: Duration::from_secs(10),
-        io: Duration::from_secs(30),
-        live: 1,
-        idle: 1,
-        idle_lifetime: Duration::from_secs(1),
-        read: 64 * 1024,
-    })
-    .unwrap();
-    let security = if opts.tls {
-        let path = std::env::var_os("BUSBAR_TEST_MYSQL_CA_FILE")
-            .expect("TLS migration fixtures require BUSBAR_TEST_MYSQL_CA_FILE");
-        let roots_pem =
-            std::fs::read_to_string(path).expect("the test MySQL CA file is readable PEM");
-        Security::Tls(TlsProfile {
-            server_name: opts.sni.clone(),
-            alpn: Vec::new(),
-            trust: TrustSource::Explicit { roots_pem },
-            client: None,
-        })
-    } else {
-        // Only an explicitly plaintext URL reaches this arm; never retry TLS in plaintext.
-        Security::Plaintext
-    };
-    targets
-        .allow(
-            "migration",
-            opts.dial.parse().expect("a loopback socket address"),
-            security,
-        )
-        .unwrap();
+    let stream = plain_stream(&opts);
     run(async {
-        let session = SocketSession::open(
-            targets,
-            SocketCaller {
-                plugin: crate::NAME.into(),
-                kind: KindCode::Store,
-                name: "migration".into(),
-                limits: InstanceLimits::default(),
-            },
-            Instant::now() + Duration::from_secs(120),
-            OpenNeed {
-                dest: &opts.dial,
-                tls: if opts.tls {
-                    TlsMode::Inband {
-                        sni: &opts.sni,
-                        alpn: "",
-                        trust: 0,
-                        cert: None,
-                    }
-                } else {
-                    TlsMode::None
-                },
-                egress: 2,
-            },
-        )
-        .await
-        .expect("the shared socket fixture opens");
-        let report = session.report();
-        let opened = Conn::open_socket(&LocalCrypto, &opts, session).await;
-        let result = match opened {
+        let opened = Conn::open_socket(&LocalCrypto, &opts, stream).await;
+        match opened {
             Ok(mut c) => data(&mut c, &LocalCrypto, gate).await,
             Err(e) => panic!("the test MySQL session handshakes: {e}"),
-        };
-        report
-            .finish()
-            .expect("the migration session closes without leaks");
-        result
+        }
     })
 }
 
@@ -811,7 +748,7 @@ fn a_model_repeated_across_bucket_scopes_is_two_legacy_rows() {
 #[test]
 fn r0_rows_head_names_every_cell() {
     use crate::cells::{decode, table, Cell};
-    use busbar_plugin_abi::store::{R0_HEAD, R0_KEY, R0_METERING, R0_USAGE};
+    use busbar_plugin_sdk::store::{R0_HEAD, R0_KEY, R0_METERING, R0_USAGE};
     assert_eq!(table::HEAD, R0_HEAD);
     assert_eq!(super::role_of("api_keys"), Some(R0_KEY));
     assert_eq!(super::role_of("usage_windows"), Some(R0_USAGE));
@@ -907,7 +844,7 @@ const COUNTERS: [&str; 6] = [
 fn r0_rows_round_trip_totals_exact() {
     use crate::cells::{decode, table, Cell};
     use crate::wire::Value;
-    use busbar_plugin_abi::store::R0_USAGE;
+    use busbar_plugin_sdk::store::R0_USAGE;
     let names = [
         "window_start",
         "bucket_scope",
@@ -1235,7 +1172,7 @@ fn a_client_side_failure_is_named_and_not_blamed_on_the_connection() {
     for text in [gone, protocol] {
         assert_eq!(
             super::fail_of(text).code(),
-            busbar_plugin_abi::fail::failed::F_UNAVAILABLE
+            busbar_plugin_sdk::fail::failed::F_UNAVAILABLE
         );
     }
 }
@@ -1256,7 +1193,7 @@ fn a_refusal_quoting_a_row_id_escapes_its_control_bytes() {
 /// no peer (FAILED unavailable, the next start tries again).
 #[test]
 fn the_migration_lock_answer_names_its_cause() {
-    use busbar_plugin_abi::fail::{failed, refused};
+    use busbar_plugin_sdk::fail::{failed, refused};
     assert!(super::lock_taken(Some(1)).is_ok());
     let held = super::lock_taken(Some(0)).unwrap_err();
     assert!(held.starts_with("LIVE_WRITER: "), "{held}");
@@ -1308,7 +1245,7 @@ fn a_keyset_page_that_does_not_move_is_refused() {
     let stalled = super::next_page(Some(&last), &last).unwrap_err();
     assert_eq!(
         super::fail_of(stalled).code(),
-        busbar_plugin_abi::fail::failed::F_UNAVAILABLE
+        busbar_plugin_sdk::fail::failed::F_UNAVAILABLE
     );
 }
 

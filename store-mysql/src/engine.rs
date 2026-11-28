@@ -17,13 +17,13 @@
 
 use std::collections::BTreeMap;
 
-use busbar_plugin_abi::fail::{failed, refused, Fail};
-use busbar_plugin_abi::kinds::store::plumbing::{
+use busbar_plugin_sdk::fail::{failed, refused, Fail};
+use busbar_plugin_sdk::kinds::store::plumbing::{
     self as slot, CommitErr, CommitSlot, Judgement, SlotRow, Use, Verdict,
 };
-use busbar_plugin_abi::records::{record_size, tag, Rec, RecErr, Records, Reply, Writer};
-use busbar_plugin_abi::secure::SecureVec;
-use busbar_plugin_abi::store as wire;
+use busbar_plugin_sdk::records::{record_size, tag, Rec, RecErr, Records, Reply, Writer};
+use busbar_plugin_sdk::secure::SecureVec;
+use busbar_plugin_sdk::store as wire;
 
 use crate::schema::Facts;
 use crate::wire::{Conn, Crypto, Error, Params, Value};
@@ -394,7 +394,7 @@ fn hash_parts(crypto: &dyn Crypto, namespace: &[u8; 16], key: &[u8]) -> Result<[
     cat.extend(namespace).map_err(|_| limit())?;
     cat.extend(key).map_err(|_| limit())?;
     let digest = crypto
-        .digest(busbar_plugin_abi::host::Hash::Sha256, &cat)
+        .digest(busbar_plugin_sdk::host::Hash::Sha256, &cat)
         .map_err(db)?;
     <[u8; 32]>::try_from(digest.as_slice())
         .map_err(|_| Fail::failed_because(failed::F_INTERNAL, "the host's SHA-256 is not 32 bytes"))
@@ -1250,6 +1250,30 @@ pub(crate) mod cut {
         let mut armed = ARMED.lock().unwrap_or_else(PoisonError::into_inner);
         let at = armed.iter().position(|(at, _)| *at == dataset)?;
         Some(armed.swap_remove(at).1)
+    }
+
+    /// The injection point's own contract (the live crash case moved out with busbar-plugin-test): an armed cut is
+    /// taken once per dataset and disarms, a re-arm replaces the earlier one, and a taken cut fires exactly after
+    /// its number of native writes.
+    #[test]
+    fn an_armed_cut_is_taken_once_per_dataset_and_fires_after_its_writes() {
+        use super::Cut;
+        let (a, b) = ([0xA1; 16], [0xB2; 16]);
+        arm(a, 5);
+        arm(a, 2);
+        arm(b, 0);
+        assert_eq!(take(a), Some(2), "a re-arm replaces the earlier cut");
+        assert_eq!(take(a), None, "taking disarms");
+        assert_eq!(take(b), Some(0));
+        arm(a, 2);
+        let mut cut = Cut::take(a);
+        assert_eq!(
+            (cut.here(), cut.here(), cut.here()),
+            (false, false, true),
+            "cut after two native writes"
+        );
+        let mut none = Cut::take(a);
+        assert!(!none.here(), "a commit with no armed cut runs whole");
     }
 }
 

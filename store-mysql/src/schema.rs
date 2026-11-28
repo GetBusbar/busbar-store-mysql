@@ -11,8 +11,8 @@
 //! `busbar_v4_locks` one row per namespace: the lock a namespace's readers (shared) and writers (exclusive) take
 //! under READ COMMITTED, so there are no gap locks (M1 step 0).
 
-use busbar_plugin_abi::fail::{refused, Fail};
-use busbar_plugin_abi::store as wire;
+use busbar_plugin_sdk::fail::{refused, Fail};
+use busbar_plugin_sdk::store as wire;
 
 use crate::wire::{Conn, Error, Result};
 

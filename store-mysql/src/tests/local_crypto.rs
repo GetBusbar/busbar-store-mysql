@@ -8,8 +8,8 @@
 //! for `caching_sha2_password` full authentication over this plaintext stream is answered `Unavailable`, so the
 //! CI service's test user is a `mysql_native_password` user (or one whose sha2 password the server has cached).
 
-use busbar_plugin_abi::host::{CryptoErr, Hash};
-use busbar_plugin_abi::secure::SecureVec;
+use busbar_plugin_sdk::host::{CryptoErr, Hash};
+use busbar_plugin_sdk::secure::SecureVec;
 use sha2::Digest as _;
 
 use crate::wire::{Crypto, Error, Result};

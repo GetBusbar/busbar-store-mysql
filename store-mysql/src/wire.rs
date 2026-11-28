@@ -19,11 +19,11 @@ use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use base64::Engine as _;
-use busbar_plugin_abi::fail::{fact, failed, refused, Fail};
-use busbar_plugin_abi::host::{CryptoErr, Digest, Hash, Host, HostExt, Key};
-use busbar_plugin_abi::need::need as nd;
-use busbar_plugin_abi::need::{egress, TrustHandle};
-use busbar_plugin_abi::secure::SecureVec;
+use busbar_plugin_sdk::fail::{fact, failed, refused, Fail};
+use busbar_plugin_sdk::host::{CryptoErr, Digest, Hash, Host, HostExt, Key};
+use busbar_plugin_sdk::need::need as nd;
+use busbar_plugin_sdk::need::{egress, TrustHandle};
+use busbar_plugin_sdk::secure::SecureVec;
 use mysql_common::constants::{CapabilityFlags, ColumnFlags, ColumnType, StatusFlags};
 use mysql_common::io::ParseBuf;
 use mysql_common::misc::raw::bytes::{LenEnc, RawBytes};
@@ -185,7 +185,7 @@ impl From<CryptoErr> for Error {
 
 pub(crate) type Result<T, E = Error> = std::result::Result<T, E>;
 
-fn allocation(_: busbar_plugin_abi::secure::Overflow) -> Error {
+fn allocation(_: busbar_plugin_sdk::secure::Overflow) -> Error {
     Error::Verdict(Fail::failed(failed::F_LIMIT))
 }
 
@@ -591,9 +591,9 @@ fn convert<T: FromRow>(row: Row) -> Result<T> {
 
 enum Io {
     Need(nd::Conn),
-    /// This crate's live tests use the shared, verified-TLS socket host target.
+    /// This crate's live tests and loopback tests use a plain blocking TCP stream (no TLS: an upgrade is refused).
     #[cfg(test)]
-    Socket(busbar_plugin_test::sockets::SocketSession),
+    Socket(std::net::TcpStream),
 }
 
 /// ONE SERVER SESSION on one host connection.
@@ -661,12 +661,12 @@ impl Conn {
         Err(Error::Io("no usable connection"))
     }
 
-    /// A connection over the shared socket session (this crate's tests only).
+    /// A connection over a plain TCP stream (this crate's tests only).
     #[cfg(test)]
     pub(crate) async fn open_socket(
         crypto: &dyn Crypto,
         opts: &Opts,
-        session: busbar_plugin_test::sockets::SocketSession,
+        session: std::net::TcpStream,
     ) -> Result<Conn> {
         let mut c = Conn::new(Io::Socket(session), Session::new(opts), 0);
         c.handshake(crypto, opts).await?;
@@ -747,8 +747,9 @@ impl Conn {
             },
             #[cfg(test)]
             Io::Socket(s) => {
-                let mut chunk = SecureVec::zeroed(READ_CHUNK as usize);
-                match s.read_into(&mut chunk).await {
+                use std::io::Read;
+                let mut chunk = vec![0u8; READ_CHUNK as usize];
+                match s.read(&mut chunk) {
                     Ok(0) | Err(_) => {
                         self.broken = true;
                         Err(Error::Io("server disconnected"))
@@ -766,10 +767,11 @@ impl Conn {
         let written = match &mut self.io {
             Io::Need(c) => nd::write(c, bytes).await.map_err(Error::Need),
             #[cfg(test)]
-            Io::Socket(s) => s
-                .write_all(bytes)
-                .await
-                .map_err(|_| Error::Io("the test server closed the connection")),
+            Io::Socket(s) => {
+                use std::io::Write;
+                s.write_all(bytes)
+                    .map_err(|_| Error::Io("the test server closed the connection"))
+            }
         };
         if written.is_err() {
             self.broken = true;
@@ -782,12 +784,12 @@ impl Conn {
         let mut remaining = data
             .len()
             .checked_add(cmd.as_slice().len())
-            .ok_or_else(|| allocation(busbar_plugin_abi::secure::Overflow))?;
+            .ok_or_else(|| allocation(busbar_plugin_sdk::secure::Overflow))?;
         let packets = remaining / MAX_FRAME_BODY + 1;
         let size = packets
             .checked_mul(FRAME_HEADER)
             .and_then(|headers| remaining.checked_add(headers))
-            .ok_or_else(|| allocation(busbar_plugin_abi::secure::Overflow))?;
+            .ok_or_else(|| allocation(busbar_plugin_sdk::secure::Overflow))?;
         let mut out = SecureVec::with_capacity(size).map_err(allocation)?;
         loop {
             let n = remaining.min(MAX_FRAME_BODY);
@@ -819,7 +821,7 @@ impl Conn {
             .client_request_limit
             .is_some_and(|limit| data.len() >= limit)
         {
-            return Err(allocation(busbar_plugin_abi::secure::Overflow));
+            return Err(allocation(busbar_plugin_sdk::secure::Overflow));
         }
         self.send(Some(cmd), data).await
     }
@@ -1003,14 +1005,7 @@ impl Conn {
             .await
             .map_err(Error::Need),
             #[cfg(test)]
-            Io::Socket(s) => s
-                .starttls(busbar_plugin_test::sockets::TlsMode::Required {
-                    sni: &opts.sni,
-                    alpn: "",
-                    trust: 0,
-                })
-                .await
-                .map_err(|_| Error::Io("the test server TLS upgrade failed")),
+            Io::Socket(_) => Err(Error::Io("the test server TLS upgrade is not available")),
         };
         if let Err(e) = upgraded {
             self.broken = true;
@@ -1053,7 +1048,7 @@ impl Conn {
             .password
             .len()
             .checked_add(1)
-            .ok_or_else(|| allocation(busbar_plugin_abi::secure::Overflow))?;
+            .ok_or_else(|| allocation(busbar_plugin_sdk::secure::Overflow))?;
         let mut out = SecureVec::with_capacity(size).map_err(allocation)?;
         out.extend(&opts.password).map_err(allocation)?;
         out.push(0).map_err(allocation)?;
@@ -1304,7 +1299,7 @@ impl Conn {
                 storage = account_result_bytes(storage, row_cost)?;
                 rows.0
                     .try_reserve(1)
-                    .map_err(|_| allocation(busbar_plugin_abi::secure::Overflow))?;
+                    .map_err(|_| allocation(busbar_plugin_sdk::secure::Overflow))?;
             }
             if let Some(row) = parse_row(&packet, &columns, retain)? {
                 rows.0.push(row);
@@ -1427,7 +1422,7 @@ fn required_rsa_pin(opts: &Opts) -> Result<[u8; 32]> {
 /// The actual text-protocol renderer, shared by execution and the candidate's pre-send measurement.
 pub(crate) fn render_statement(sql: &str, params: Params) -> Result<SecureVec> {
     crate::sql::render_owned(sql, params).map_err(|m| match m {
-        crate::sql::Mismatch::Allocation => allocation(busbar_plugin_abi::secure::Overflow),
+        crate::sql::Mismatch::Allocation => allocation(busbar_plugin_sdk::secure::Overflow),
         other => Error::Sql(other.to_string()),
     })
 }
@@ -1502,7 +1497,7 @@ mod tests {
 
     #[test]
     fn failed_typed_conversion_wipes_all_remaining_byte_values() {
-        use busbar_plugin_test::wipe_counts;
+        use busbar_plugin_sdk::secure::wipe_counts;
         let row = mysql_common::row::new_row(
             vec![
                 Value::Bytes(b"text".to_vec()),
@@ -1518,7 +1513,7 @@ mod tests {
 
     #[test]
     fn partial_row_decode_releases_values_already_decoded() {
-        use busbar_plugin_test::wipe_counts;
+        use busbar_plugin_sdk::secure::wipe_counts;
         let columns = byte_columns(2);
         let (_, before) = wipe_counts();
         assert!(parse_row(&[1, b'a'], &columns, true).is_err());
@@ -1572,7 +1567,7 @@ mod tests {
 
     #[test]
     fn statement_rendering_wipes_all_bound_bytes_on_success_and_failure() {
-        use busbar_plugin_test::wipe_counts;
+        use busbar_plugin_sdk::secure::wipe_counts;
 
         for named in [false, true] {
             for succeeds in [false, true] {
@@ -1698,7 +1693,7 @@ mod tests {
     /// counts exactly five drop wipes, for both plugins.
     #[test]
     fn every_scramble_digest_wipes_in_an_sdk_owner() {
-        use busbar_plugin_test::wipe_counts;
+        use busbar_plugin_sdk::secure::wipe_counts;
         let nonce = [7u8; 20];
         for scramble in [scramble_native, scramble_sha2] {
             let (_, dropped) = wipe_counts();
@@ -1713,12 +1708,7 @@ mod tests {
     /// clear).
     #[test]
     fn a_server_that_does_not_offer_tls_is_refused_and_nothing_is_sent() {
-        use busbar_plugin_test::sockets::{
-            InstanceLimits, KindCode, Limits, OpenNeed, Security, SocketCaller, SocketSession,
-            SocketTargets, TlsMode,
-        };
         use std::io::Read;
-        use std::time::{Duration, Instant};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let opts = Opts::parse(&format!("mysql://u:p@127.0.0.1:{}/d", addr.port())).unwrap();
@@ -1728,36 +1718,8 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
-            let mut targets = SocketTargets::new(Limits {
-                connect: Duration::from_secs(5),
-                io: Duration::from_secs(5),
-                live: 1,
-                idle: 1,
-                idle_lifetime: Duration::from_secs(1),
-                read: 1024,
-            })
-            .unwrap();
-            // No TLS bytes are ever sent in this refusal case.
-            targets.allow("refusal", addr, Security::Plaintext).unwrap();
-            let session = SocketSession::open(
-                targets,
-                SocketCaller {
-                    plugin: crate::NAME.into(),
-                    kind: KindCode::Store,
-                    name: "refusal".into(),
-                    limits: InstanceLimits::default(),
-                },
-                Instant::now() + Duration::from_secs(10),
-                OpenNeed {
-                    dest: &addr.to_string(),
-                    tls: TlsMode::None,
-                    egress: 2,
-                },
-            )
-            .await
-            .unwrap();
-            let report = session.report();
-            let mut conn = Conn::new(Io::Socket(session), Session::new(&opts), 0);
+            let stream = std::net::TcpStream::connect(addr).unwrap();
+            let mut conn = Conn::new(Io::Socket(stream), Session::new(&opts), 0);
             let refused = conn
                 .secure(&opts, CapabilityFlags::CLIENT_PROTOCOL_41)
                 .await;
@@ -1767,7 +1729,6 @@ mod tests {
             }
             assert!(conn.broken, "the connection is dead after the refusal");
             drop(conn);
-            report.finish().unwrap();
         });
         let (mut server, _) = listener.accept().unwrap();
         server
@@ -1824,12 +1785,8 @@ mod tests {
     /// A server that never ends the authentication exchange is refused after a bounded number of packets.
     #[test]
     fn an_endless_authentication_exchange_is_refused() {
-        use busbar_plugin_test::sockets::{
-            InstanceLimits, KindCode, Limits, OpenNeed, Security, SocketCaller, SocketSession,
-            SocketTargets, TlsMode,
-        };
         use std::io::{Read, Write};
-        use std::time::{Duration, Instant};
+        use std::time::Duration;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
@@ -1856,35 +1813,11 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
-            let mut targets = SocketTargets::new(Limits {
-                connect: Duration::from_secs(5),
-                io: Duration::from_secs(5),
-                live: 1,
-                idle: 1,
-                idle_lifetime: Duration::from_secs(1),
-                read: READ_CHUNK as usize,
-            })
-            .unwrap();
-            targets.allow("auth", addr, Security::Plaintext).unwrap();
-            let session = SocketSession::open(
-                targets,
-                SocketCaller {
-                    plugin: crate::NAME.into(),
-                    kind: KindCode::Store,
-                    name: "auth".into(),
-                    limits: InstanceLimits::default(),
-                },
-                Instant::now() + Duration::from_secs(10),
-                OpenNeed {
-                    dest: &addr.to_string(),
-                    tls: TlsMode::None,
-                    egress: 2,
-                },
-            )
-            .await
-            .unwrap();
-            let report = session.report();
-            let mut conn = Conn::new(Io::Socket(session), Session::new(&opts), 0);
+            let stream = std::net::TcpStream::connect(addr).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut conn = Conn::new(Io::Socket(stream), Session::new(&opts), 0);
             conn.sess.plugin = Plug::Sha2;
             match conn.continue_auth(&Echo, &opts).await {
                 Err(Error::Protocol(text)) => assert_eq!(text, "too many authentication packets"),
@@ -1892,7 +1825,6 @@ mod tests {
             }
             assert!(conn.broken);
             drop(conn);
-            report.finish().unwrap();
         });
         server.join().unwrap();
     }

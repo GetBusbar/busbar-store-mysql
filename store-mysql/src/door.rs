@@ -1,20 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE KIND IMPL: the MySQL store on the store kind (`busbar_plugin_abi::Store`, IF §8.1). Every method decodes
+//! THE KIND IMPL: the MySQL store on the store kind (`busbar_plugin_sdk::Store`, IF §8.1). Every method decodes
 //! its request to owned values, takes one host connection (`need::open`), runs the [`engine`] on it and gives the
 //! connection back to the host's pool. `open` is the store's migration (§7.2, round 31): it settles an older
 //! settings bag, then runs the data step (`crate::migrate`: a 1.5.5 database is converted in place, an empty one
 //! created, a current one costs one marker read) before it answers INSTANCE.
 
-use busbar_plugin_abi::fail::{refused, Fail};
-use busbar_plugin_abi::host::{level, Digest, Host, HostExt};
-use busbar_plugin_abi::need::need_flag;
-use busbar_plugin_abi::need::{egress, ChainBytes};
-use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
-use busbar_plugin_abi::records::{endpoint_purpose, settled, Full, Out, Reply};
-use busbar_plugin_abi::secure::SecureVec;
-use busbar_plugin_abi::{store, Store};
+use busbar_plugin_sdk::fail::{refused, Fail};
+use busbar_plugin_sdk::host::{level, Digest, Host, HostExt};
+use busbar_plugin_sdk::need::need_flag;
+use busbar_plugin_sdk::need::{egress, ChainBytes};
+use busbar_plugin_sdk::plugin::{Describe, Endpoints, Open};
+use busbar_plugin_sdk::records::{endpoint_purpose, settled, Full, Out, Reply};
+use busbar_plugin_sdk::secure::SecureVec;
+use busbar_plugin_sdk::store::HostExt as _;
+use busbar_plugin_sdk::{store, Store};
 
 use crate::engine::{self, CommitReq, ReadReq, ScanReq};
 use crate::migrate::{self, Arm};
@@ -193,11 +194,11 @@ impl Store for MysqlStore {
         let request = cand.with(|bytes| {
             commit_request(bytes, self.budget, |bytes| {
                 let mut digest = Digest::empty();
-                HostExt::digest_into(h, busbar_plugin_abi::host::Hash::Sha256, bytes, &mut digest)
+                HostExt::digest_into(h, busbar_plugin_sdk::host::Hash::Sha256, bytes, &mut digest)
                     .map_err(Fail::from)?;
                 <[u8; 32]>::try_from(digest.as_slice()).map_err(|_| {
                     Fail::failed_because(
-                        busbar_plugin_abi::fail::failed::F_INTERNAL,
+                        busbar_plugin_sdk::fail::failed::F_INTERNAL,
                         "the host's SHA-256 is not 32 bytes",
                     )
                 })
@@ -220,13 +221,13 @@ impl Store for MysqlStore {
     }
 
     fn info(&self, _h: &Host, out: &mut Out<'_>) -> Result<(), Fail> {
-        use busbar_plugin_abi::records::Writer as _;
+        use busbar_plugin_sdk::records::Writer as _;
         out.put_pod(store::tag::INFO, &self.facts.info_rec())?;
         Ok(())
     }
 }
 
-busbar_plugin_abi::plugin!(
+busbar_plugin_sdk::plugin!(
     Store,
     MysqlStore,
     former_names: "mysql,busbar-store-mysql-plugin"

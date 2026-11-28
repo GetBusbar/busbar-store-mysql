@@ -9,7 +9,7 @@
 
 use std::io::Write as _;
 
-use busbar_plugin_abi::secure::{SecureVec, Tail};
+use busbar_plugin_sdk::secure::{SecureVec, Tail};
 use mysql_common::params::Params;
 use mysql_common::value::Value;
 
