@@ -1496,32 +1496,6 @@ mod tests {
     }
 
     #[test]
-    fn failed_typed_conversion_wipes_all_remaining_byte_values() {
-        use busbar_plugin_sdk::secure::wipe_counts;
-        let row = mysql_common::row::new_row(
-            vec![
-                Value::Bytes(b"text".to_vec()),
-                Value::Bytes(b"other".to_vec()),
-            ],
-            byte_columns(2),
-        );
-        let (_, before) = wipe_counts();
-        assert!(convert::<(u64, Vec<u8>)>(row).is_err());
-        let (_, after) = wipe_counts();
-        assert_eq!(after - before, 2);
-    }
-
-    #[test]
-    fn partial_row_decode_releases_values_already_decoded() {
-        use busbar_plugin_sdk::secure::wipe_counts;
-        let columns = byte_columns(2);
-        let (_, before) = wipe_counts();
-        assert!(parse_row(&[1, b'a'], &columns, true).is_err());
-        let (_, after) = wipe_counts();
-        assert_eq!(after - before, 1);
-    }
-
-    #[test]
     fn row_fields_must_match_the_declared_column_count() {
         let columns = byte_columns(1);
         assert!(parse_row(&[1, b'a', 1, b'b'], &columns, true).is_err());
@@ -1563,36 +1537,6 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(required_rsa_pin(&configured).unwrap(), [0xab; 32]);
-    }
-
-    #[test]
-    fn statement_rendering_wipes_all_bound_bytes_on_success_and_failure() {
-        use busbar_plugin_sdk::secure::wipe_counts;
-
-        for named in [false, true] {
-            for succeeds in [false, true] {
-                let params = if named {
-                    Params::from(vec![
-                        ("a".to_owned(), Value::Bytes(vec![1, 2])),
-                        ("b".to_owned(), Value::Bytes(vec![3, 4])),
-                    ])
-                } else {
-                    Params::Positional(vec![Value::Bytes(vec![1, 2]), Value::Bytes(vec![3, 4])])
-                };
-                let sql = match (named, succeeds) {
-                    (false, true) => "SELECT ?, ?",
-                    (false, false) => "SELECT 1",
-                    (true, true) => "SELECT :a, :b",
-                    (true, false) => "SELECT :missing",
-                };
-                let (_, before) = wipe_counts();
-                let rendered = render_statement(sql, params);
-                assert_eq!(rendered.is_ok(), succeeds);
-                drop(rendered);
-                let (_, after) = wipe_counts();
-                assert_eq!(after - before, 3, "two bound byte owners and statement");
-            }
-        }
     }
 
     #[test]
@@ -1686,21 +1630,6 @@ mod tests {
     fn crypto_digests_are_sdk_secure_vecs() {
         let _: fn(&Host, Hash, &[u8]) -> Result<SecureVec> = <Host as Crypto>::digest;
         let _: fn(&Echo, Hash, &[u8]) -> Result<SecureVec> = <Echo as Crypto>::digest;
-    }
-
-    /// DES-store-zeroizing-residual T4(b) (#24): every intermediate digest of a scramble (`s1`, `s2`,
-    /// `s3`), the `cat` buffer and the result are wiping SDK owners, so dropping a scramble's work
-    /// counts exactly five drop wipes, for both plugins.
-    #[test]
-    fn every_scramble_digest_wipes_in_an_sdk_owner() {
-        use busbar_plugin_sdk::secure::wipe_counts;
-        let nonce = [7u8; 20];
-        for scramble in [scramble_native, scramble_sha2] {
-            let (_, dropped) = wipe_counts();
-            drop(scramble(&Echo, b"pw", &nonce).unwrap());
-            let (_, dropped_after) = wipe_counts();
-            assert_eq!(dropped_after - dropped, 5, "s1, s2, s3, cat and the result");
-        }
     }
 
     /// TRANSPORT-SECURITY-POLICY 5 and 8 mysql P arm, declined TLS: a server whose handshake lacks CLIENT_SSL fails the

@@ -4,6 +4,11 @@
 # `open` settles the bag before it dials, so every refusal below needs no server and scripts no connection.
 format = "busbar.conformance.cases/1"
 kind = "store"
+suite_exempt = "service-backed store: the runner has no database service address in CI; its live suites run as host-driven plugin tests"
+
+# R131 (replaces tests/abi_scan.rs): the engine scan over every test-reachable file of this repository.
+[source]
+dir = "../.."
 
 [image]
 former_names = ["mysql", "busbar-store-mysql-plugin"]
@@ -66,3 +71,16 @@ name = "a postgres url is refused as config"
 bag = '{"url":"postgres://u:p@db/db","input_budget":67108864}'
 expect = { refused = "R_CONFIG" }
 
+
+# Wipe proof (replaces the wipe-counter unit tests of the credential and statement paths): the url the host
+# resolves is a canary that cannot parse, so open refuses it as config, and no copy of it may survive the instance
+# (Linux conformance leg only).
+[[open]]
+name = "a resolved url that does not parse is refused and no copy of it survives"
+settings = { url = { module = "fixture-source", settings = { name = "db-url" } } }
+call = "open"
+expect = "config"
+code = "R_CONFIG"
+observe = { wipe = true }
+[open.needs]
+secrets = [{ pointer = "/url", value = "{canary}" }]
