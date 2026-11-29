@@ -2,7 +2,9 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 use super::*;
+use busbar_plugin_sdk::records::{Reply, Writer};
 use busbar_plugin_sdk::secure::SecureVec;
+use busbar_plugin_sdk::store as wire;
 
 fn candidate() -> Reply {
     let mut out = Reply::new();

@@ -12,7 +12,7 @@
 //! under READ COMMITTED, so there are no gap locks (M1 step 0).
 
 use busbar_plugin_sdk::fail::{refused, Fail};
-use busbar_plugin_sdk::store as wire;
+use busbar_plugin_sdk::typed::store as wire;
 
 use crate::wire::{Conn, Error, Result};
 
