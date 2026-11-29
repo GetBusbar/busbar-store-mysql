@@ -28,7 +28,7 @@ members = [
 # SDK-SAFE-TEST-HOST §10.6 check 4: no member feature starts with `test` or forwards to a
 # contract test feature or a loader/facade feature (`dropped-in` is the packaging switch).
 [workspace.metadata.busbar]
-test-only-features = []
+test-only-features = ["golden"]
 
 [workspace.package]
 edition = "2021"
