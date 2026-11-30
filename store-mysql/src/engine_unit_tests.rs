@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 use super::*;
-use busbar_plugin_sdk::records::{record_size, Records, Reply, Writer};
+use busbar_plugin_sdk::records::{record_size, Reply, Writer};
 use busbar_plugin_sdk::store as wire;
 
 fn read_request(budget: usize, with_address: bool) -> Result<ReadReq> {
@@ -286,8 +286,8 @@ fn a_dataset_is_exactly_sixteen_bytes() {
 
 #[test]
 fn the_input_budget_admits_exactly_its_size_on_every_entry() {
-    assert!(admit(&[0; 16], 16).is_ok());
-    assert_eq!(admit(&[0; 16], 15).unwrap_err().code(), refused::R_INVALID);
+    assert!(admit(16, 16).is_ok());
+    assert_eq!(admit(16, 15).unwrap_err().code(), refused::R_INVALID);
     assert!(decode_dataset(&[0; 16], 16).is_ok());
     assert_eq!(
         decode_dataset(&[0; 16], 15).unwrap_err().code(),
