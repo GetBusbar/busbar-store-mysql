@@ -60,7 +60,7 @@ large_stack_arrays = "deny"
 large_futures = "deny"
 
 [workspace.dependencies]
-busbar-plugin-sdk = { git = "https://github.com/GetBusbar/busbar.git", rev = "6015e74e2d07b096bb4dc88bfa54b2469d01502a", version = "=1.6.0-rc.2" }
+busbar-plugin-sdk = { git = "https://github.com/GetBusbar/busbar.git", rev = "6015e74e2d07b096bb4dc88bfa54b2469d01502a", version = "=1.6.0-rc.2", features = ["json"] }
 # The sanctioned fast map hasher (ruling 311).
 foldhash = "0.2"
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
