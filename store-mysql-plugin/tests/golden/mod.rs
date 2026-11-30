@@ -181,3 +181,31 @@ pub fn store(
     });
     log
 }
+
+/// Core's answer to one open NEED step when the database cannot be reached (no server runs under the recorder): one
+/// NEED_RES per NEED record of `need`, in order (§6.1): the first UNAVAILABLE, the rest of the step SKIPPED, each
+/// echoing its op with no data. Every field native-endian, each record padded to 8.
+pub fn unreachable(need: &[u8]) -> Vec<u8> {
+    use busbar_plugin_sdk::need::need_status;
+    use busbar_plugin_sdk::records::{tag, Records};
+    let mut out = Vec::new();
+    let needs = Records::new(need)
+        .map(|rec| rec.expect("a framed NEED answer"))
+        .filter(|rec| rec.tag == tag::NEED);
+    for (n, rec) in needs.enumerate() {
+        let op = rec.body.first_chunk::<4>().expect("a NeedRec op");
+        let status = if n == 0 {
+            need_status::UNAVAILABLE
+        } else {
+            need_status::SKIPPED
+        };
+        out.extend_from_slice(&tag::NEED_RES.to_ne_bytes());
+        out.extend_from_slice(&[0, 0]);
+        out.extend_from_slice(&40_u32.to_ne_bytes());
+        out.extend_from_slice(op);
+        out.extend_from_slice(&status.to_ne_bytes());
+        // a, b, lens[2], _r: all zero (a non-OK answer carries only its status).
+        out.extend_from_slice(&[0; 32]);
+    }
+    out
+}
