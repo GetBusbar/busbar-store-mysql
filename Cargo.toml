@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 #
-# RENDERED by `busbar-release plugin heal`, in part: only the block between the BEGIN and END RENDERED
-# markers in [patch.crates-io], and core's git URL. That block is core's root [patch.crates-io]
-# (GetBusbar/busbar Cargo.toml at the `.busbar-ref` revision), the rows this Cargo.lock reaches; core's
-# crates are named https://github.com/GetBusbar/busbar.git (CI fetches it from the forge). Heal rewrites both
-# on repin, so a hand edit is overwritten. Everything else in this file is this repository's own.
+# RENDERED by `busbar-release plugin heal`, in part: the busbar-plugin-sdk row and the block between the BEGIN
+# and END RENDERED markers in [patch.crates-io]. The row names the engine on the forge at the `.busbar-ref`
+# revision: by that commit (rev, the default) or, with `heal --sdk-tag`, by its sdk-v tag; version = the sdk's
+# version there. The block is core's root [patch.crates-io] at that revision, the rows this Cargo.lock reaches,
+# only while the sdk's json or memio feature is on (a patch applies only at the consuming root). Heal rewrites
+# both, so a hand edit is overwritten. Everything else in this file is this repository's own.
 #
 # One repo per plugin, every repo a twin: this workspace is exactly two crates, the logic (the rlib a
 # busbar build links) and the thin cdylib that packages it as a droppable `kind: store` plugin
