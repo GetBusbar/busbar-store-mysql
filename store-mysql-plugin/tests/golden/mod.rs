@@ -6,16 +6,14 @@
 //! deterministic host, and records every answer byte for byte, one line per crossing: `<label> <status> <hex>`.
 //! Equal transcripts are identical wire bytes.
 
-#![allow(dead_code)]
-
 use std::fmt::Write as _;
 
 use busbar_plugin_sdk::ffi::header::OPEN_DRY_RUN;
-use busbar_plugin_sdk::ffi::host::{ChainBufs, OpenAnswer, OutLease, Resumed, Started};
+use busbar_plugin_sdk::ffi::host::{OpenAnswer, OutLease, Resumed};
 use busbar_plugin_sdk::ffi::image::Admitted;
 use busbar_plugin_sdk::ffi::LinkedPlugin;
 use busbar_plugin_sdk::host::Host;
-use busbar_plugin_sdk::types::{Call, Status};
+use busbar_plugin_sdk::types::Status;
 
 /// The answer block every crossing writes into (16 MiB, the reply cap).
 const MAX_OUT: usize = 16 << 20;
@@ -78,13 +76,6 @@ pub mod det {
         }
     }
 
-    /// The `n`th 16-byte draw of a transcript (1 is the first), as `random` answers it.
-    pub fn draw(n: u64) -> [u8; 16] {
-        let mut out = [0; 16];
-        mix(0, &n.to_le_bytes(), b"random", &mut out);
-        out
-    }
-
     pub struct Det;
 
     impl HostCrypto for Det {
@@ -133,22 +124,11 @@ pub mod det {
     );
 }
 
-/// One store request, as core encodes it (the method's request bytes).
-#[derive(Clone, Copy)]
-pub enum StoreOp<'a> {
-    Read(&'a [u8]),
-    Scan(&'a [u8]),
-    Commit(&'a [u8]),
-    Clock(&'a [u8]),
-}
-
 /// A store image's transcript over the deterministic host ([`det`]): describe; check, then open, with `settings`
-/// (answering each NEED step of the open with `answer`); info; then each of `ops` with every NEED step. The open's
-/// NEED steps are recorded as `open.<n>`.
+/// (answering each NEED step of the open with `answer`); then info. The open's NEED steps are recorded as `open.<n>`.
 pub fn store(
     plugin: &'static LinkedPlugin,
     settings: &[u8],
-    ops: &[StoreOp<'_>],
     mut answer: impl FnMut(&[u8]) -> Vec<u8>,
 ) -> String {
     use busbar_plugin_sdk::store as kind;
@@ -199,48 +179,5 @@ pub fn store(
     cross(&mut log, "info", |lease| {
         kind::pack::info(0, |call| inst.call(kind::slot::info, call, lease))
     });
-    for (n, op) in ops.iter().enumerate() {
-        let (label, slot, bytes) = match *op {
-            StoreOp::Read(b) => ("read", kind::slot::read, b),
-            StoreOp::Scan(b) => ("scan", kind::slot::scan, b),
-            StoreOp::Commit(b) => ("commit", kind::slot::commit, b),
-            StoreOp::Clock(b) => ("clock", kind::slot::clock, b),
-        };
-        let mut bufs = ChainBufs::new();
-        let at = bufs.push(bytes.to_vec());
-        let mut chain = None;
-        let mut need = cross(&mut log, &format!("{label}.{n}"), |lease| {
-            let pack = |b: &ChainBufs, f: &mut dyn FnMut(&Call<'_>) -> Status| match *op {
-                StoreOp::Read(_) => kind::pack::read(0, b.get(at), |c| f(c)),
-                StoreOp::Scan(_) => kind::pack::scan(0, b.get(at), |c| f(c)),
-                StoreOp::Commit(_) => kind::pack::commit(0, b.get(at), |c| f(c)),
-                StoreOp::Clock(_) => kind::pack::clock(0, b.get(at), |c| f(c)),
-            };
-            match inst.start(slot, bufs, pack, lease) {
-                Started::Done(status) => status,
-                Started::Need(c) => {
-                    chain = Some(c);
-                    Status::NEED
-                }
-            }
-        });
-        for step in 1..=64 {
-            let Some(c) = chain.as_mut() else { break };
-            let results = answer(&need);
-            let mut done = false;
-            need = cross(&mut log, &format!("{label}.{n}.{step}"), |lease| {
-                match c.resume(results, lease) {
-                    Resumed::Need => Status::NEED,
-                    Resumed::Done(status, _) => {
-                        done = true;
-                        status
-                    }
-                }
-            });
-            if done {
-                chain = None;
-            }
-        }
-    }
     log
 }
