@@ -251,5 +251,8 @@ allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 allow-git = [
     # BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar 407f4613352ef2960984e4876fde31ce5a633e15 deny.toml: the engine (busbar-plugin-sdk) and the fork of each [patch.crates-io] row heal renders into Cargo.toml; a hand edit inside is overwritten
     "https://github.com/GetBusbar/busbar.git",
+    # JSON (SERDE-NUMBERS r17, SERDE-JSON-EXIT): exact numbers through foreign deserializers; offered upstream. Exact revisions in the
+    # root/dist [patch.crates-io] rows and locks.
+    "https://github.com/MattJackson/sonic-rs",
     # END RENDERED by `busbar-release plugin heal`
 ]
