@@ -10,8 +10,8 @@
 
 use std::collections::BTreeSet;
 
-use busbar_plugin_abi::fail::{refused, Fail};
-use busbar_plugin_abi::secure::SecureVec;
+use busbar_plugin_sdk::fail::{refused, Fail};
+use busbar_plugin_sdk::secure::SecureVec;
 
 /// The JSON Schema of the bag. It covers every shape `open` accepts (round 31): the current one and a 1.5.5 bag,
 /// whose other keys the store drops and states back through CONFIG, so it names no `additionalProperties`.
@@ -542,7 +542,7 @@ fn canonical_bag(url: &str, budget: u64) -> Result<SecureVec, Fail> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use busbar_plugin_abi::fail::refused;
+    use busbar_plugin_sdk::fail::refused;
     use serde_json::Value;
 
     const URL: &str = "mysql://u:p@127.0.0.1/db";
@@ -646,14 +646,14 @@ mod tests {
     #[test]
     fn a_1_5_5_bag_keeps_url_drops_the_rest_and_gains_the_input_budget() {
         let s = settle(&bag(&format!(
-            r#"{{"url":"{URL}","pool_size":8,"license_key":"x"}}"#
+            r#"{{"url":"{URL}","pool_size":8,"dropped_key":"x"}}"#
         )))
         .unwrap();
         assert_eq!(s.budget, 67_108_864);
         assert_eq!(
             s.report,
             [
-                "removed settings.license_key: busbar 1.5.5's mysql store never read it",
+                "removed settings.dropped_key: busbar 1.5.5's mysql store never read it",
                 "removed settings.pool_size: busbar 1.5.5's mysql store never read it",
                 "added settings.input_budget: 67108864 (1.6.0 requires an explicit input budget)",
             ]
@@ -692,7 +692,7 @@ mod tests {
     /// `SecureVec`s.
     #[test]
     fn the_settled_url_and_canonical_bag_are_sdk_secure_vecs() {
-        use busbar_plugin_abi::secure::SecureVec;
+        use busbar_plugin_sdk::secure::SecureVec;
         let s = settle(&bag(&format!(r#"{{"url":"{URL}","pool_size":8}}"#))).unwrap();
         let url: &SecureVec = &s.url;
         assert_eq!(url.as_slice(), URL.as_bytes());
@@ -735,9 +735,9 @@ mod tests {
         for json in [
             format!(r#"{{"url":"{URL}"}}"#),
             format!(r#"{{"url":"{URL}","input_budget":16777216}}"#),
-            format!(r#"{{"url":"{URL}","license_key":"x","pool_size":3}}"#),
+            format!(r#"{{"url":"{URL}","dropped_key":"x","pool_size":3}}"#),
             // u1: a 1.5.x bag's budget under max_out is dropped at settle, so the upgraded bag opens.
-            format!(r#"{{"url":"{URL}","license_key":"x","input_budget":4096}}"#),
+            format!(r#"{{"url":"{URL}","dropped_key":"x","input_budget":4096}}"#),
         ] {
             let v: Value = serde_json::from_str(&json).unwrap();
             assert!(validator.is_valid(&v), "{json}");
@@ -779,7 +779,7 @@ mod tests {
         assert!(budget_floor(max_out).is_ok(), "a budget of max_out opens");
         for json in [
             format!(r#"{{"url":"{URL}"}}"#),
-            format!(r#"{{"url":"{URL}","license_key":"x","pool_size":3}}"#),
+            format!(r#"{{"url":"{URL}","dropped_key":"x","pool_size":3}}"#),
         ] {
             let settled = settle(json.as_bytes()).unwrap();
             assert_eq!(settled.budget, 67_108_864, "{json}");
@@ -796,7 +796,7 @@ mod tests {
     #[test]
     fn a_1_5_x_bags_budget_under_max_out_is_dropped_with_its_line_and_the_bag_opens() {
         let s = settle(&bag(&format!(
-            r#"{{"url":"{URL}","license_key":"x","input_budget":4096}}"#
+            r#"{{"url":"{URL}","dropped_key":"x","input_budget":4096}}"#
         )))
         .unwrap();
         assert_eq!(
@@ -806,7 +806,7 @@ mod tests {
         assert_eq!(
             s.report,
             [
-                "removed settings.license_key: busbar 1.5.5's mysql store never read it",
+                "removed settings.dropped_key: busbar 1.5.5's mysql store never read it",
                 "removed settings.input_budget: 4096 is below this store's max_out 16777216, so the upgraded bag \
                  takes the default",
                 "added settings.input_budget: 67108864 (1.6.0 requires an explicit input budget)",
@@ -821,7 +821,7 @@ mod tests {
         assert!(again.canonical.is_none() && again.report.is_empty());
         // max_out itself stays.
         let at = settle(&bag(&format!(
-            r#"{{"url":"{URL}","license_key":"x","input_budget":16777216}}"#
+            r#"{{"url":"{URL}","dropped_key":"x","input_budget":16777216}}"#
         )))
         .unwrap();
         assert_eq!(at.budget, 16_777_216);

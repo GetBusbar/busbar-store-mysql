@@ -15,4 +15,4 @@ pub use busbar_store_mysql::{MysqlStore, PLUGIN};
 // one macro; its single `#[unsafe(no_mangle)]` is the reviewed exemption (UNSAFE-MIN section 4.2), expanded
 // from the SDK's macro, so this crate writes no `unsafe` and forbids it.
 #[cfg(feature = "dropped-in")]
-busbar_plugin_abi::export!(busbar_store_mysql::PLUGIN);
+busbar_plugin_sdk::export!(busbar_store_mysql::PLUGIN);

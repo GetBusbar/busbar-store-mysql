@@ -17,10 +17,10 @@ workspace = true
 # header as `busbar_plugin` (`export!`).
 crate-type = ["rlib"]
 
-# DEPENDENCY POLICY. A plugin's busbar closure is busbar-plugin-abi (the MIN-3 SDK) and nothing else;
+# DEPENDENCY POLICY. A plugin's busbar closure is busbar-plugin-sdk and nothing else;
 # third-party crates come from the workspace table (`{ workspace = true }`).
 [dependencies]
-busbar-plugin-abi = { workspace = true }
+busbar-plugin-sdk = { workspace = true }
 # THE MYSQL CLIENT PROTOCOL WITHOUT A SOCKET: `mysql_common` is the sans-IO core the 1.5.5 `mysql` driver is
 # built on (the handshake packet, column definitions, `Value`/`Row`/`FromRow`/`Params`); `src/wire.rs` is the
 # connection logic, every byte over the host's connection Needs.
@@ -37,6 +37,11 @@ base64 = { workspace = true }
 # (DES-store-zeroizing-residual S2); credentials and stored values are held in the SDK's SecureVec.
 sonic-rs = { workspace = true }
 
+[features]
+# Test-only (workspace.metadata.busbar test-only-features): the plugin crate's wire golden recorder drives
+# this image over the SDK's host side.
+golden = ["busbar-plugin-sdk/host"]
+
 [dev-dependencies]
 jsonschema = { workspace = true }
 # The parsers the store replaced, kept to prove the hand split and the bag reader read as they did.
@@ -44,14 +49,7 @@ url = { workspace = true }
 serde_json = { workspace = true }
 # The live tests drive the client over a plain TCP stream with no host: SHA-256 for their crypto stand-in.
 sha2 = { workspace = true }
-# The safe test host (rule 1b: the only busbar dev-dependency).
-busbar-plugin-test = { workspace = true, features = ["target-sockets", "test-seal"] }
 # The live tests verify what landed INDEPENDENTLY of the store, with the 1.5.5 `mysql` driver (tests only; never
 # in the shipped image).
 mysql = { workspace = true }
 tokio = { workspace = true, features = ["rt"] }
-
-[target.'cfg(target_os = "linux")'.dev-dependencies]
-# Q24 (DES-store-zeroizing-residual T4d) proves freed-byte wiping with the shipped allocator and both
-# scanner controls.
-tikv-jemallocator = { workspace = true }

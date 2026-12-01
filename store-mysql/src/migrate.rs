@@ -15,10 +15,10 @@
 use crate::cells::{self, table, Cell};
 use crate::schema::{self, Facts};
 use crate::wire::{Conn, Crypto, Error as Wire, Params, Row, Value};
-use busbar_plugin_abi::fail::{failed, refused, Fail};
-use busbar_plugin_abi::host::Hash;
-use busbar_plugin_abi::secure::SecureVec;
-use busbar_plugin_abi::store::IMPORT_NS;
+use busbar_plugin_sdk::fail::{failed, refused, Fail};
+use busbar_plugin_sdk::host::Hash;
+use busbar_plugin_sdk::secure::SecureVec;
+use busbar_plugin_sdk::typed::store::IMPORT_NS;
 use std::fmt::Write as _;
 
 /// The recoverable gate (§5): `Ok` when core can seal `n` recoverable credentials, else its text.
@@ -756,7 +756,7 @@ struct Legacy {
 /// The role of each legacy table (DESIGN-REFINE R2): the retired R0 tag its records held in 1.5.5. The store states
 /// which of its own tables held which records; what a column means stays core's.
 pub(crate) fn role_of(name: &str) -> Option<u8> {
-    use busbar_plugin_abi::store::{R0_KEY, R0_METERING, R0_USAGE};
+    use busbar_plugin_sdk::typed::store::{R0_KEY, R0_METERING, R0_USAGE};
     [
         ("api_keys", R0_KEY),
         ("usage_windows", R0_USAGE),

@@ -12,7 +12,7 @@
 //! name), then the row's primary-key cells; value = the TEXT table id, then every cell of the row in the table's
 //! column order, as stored. Core's migrate gives it meaning; this store converts, clamps and groups nothing.
 
-use busbar_plugin_abi::store as wire;
+use busbar_plugin_sdk::typed::store as wire;
 
 /// The R0 tables by tag (`store::R0_*`). This store writes no row under the tags whose column order named plane
 /// meaning (1 key, 5 usage, 6 metering): those tables are legacy rows.
@@ -97,7 +97,7 @@ pub(crate) fn encode(cells: &[Cell<'_>], out: &mut Vec<u8>) {
             Cell::Blob(bytes) => (wire::CELL_BLOB, bytes),
         };
         let len = 8 + tail.len();
-        out.extend_from_slice(&wire::tag::CELL.to_le_bytes());
+        out.extend_from_slice(&wire::CELL_RECORD.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(&u32::try_from(len).unwrap_or(u32::MAX).to_le_bytes());
         out.extend_from_slice(&kind.to_le_bytes());
@@ -137,7 +137,7 @@ pub(crate) fn decode(mut bytes: &[u8]) -> Result<Vec<Cell<'_>>, Malformed> {
         let reserved = u16::from_le_bytes(word::<2>(bytes, 2)?);
         let len =
             usize::try_from(u32::from_le_bytes(word::<4>(bytes, 4)?)).map_err(|_| Malformed)?;
-        if tag != wire::tag::CELL || reserved != 0 || len < 8 {
+        if tag != wire::CELL_RECORD || reserved != 0 || len < 8 {
             return Err(Malformed);
         }
         let padded = len.checked_add(8 + (8 - len % 8) % 8).ok_or(Malformed)?;

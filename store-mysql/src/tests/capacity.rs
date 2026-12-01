@@ -3,64 +3,15 @@
 
 use super::*;
 use crate::engine::{self, CommitReq};
-use busbar_plugin_abi::records::{Records, Reply, Writer};
-use busbar_plugin_abi::store as wire;
+use busbar_plugin_sdk::records::{Records, Reply, Writer};
+use busbar_plugin_sdk::store as wire;
+use busbar_plugin_sdk::typed::store::{Rows, Values};
 
 async fn connection(url: &str, client_limit: Option<usize>) -> Conn {
     let mut opts = Opts::parse(url).unwrap();
     opts.max_allowed_packet = client_limit;
-    let mut targets = SocketTargets::new(Limits {
-        connect: Duration::from_secs(10),
-        io: Duration::from_secs(30),
-        live: 1,
-        idle: 1,
-        idle_lifetime: Duration::from_secs(1),
-        read: 64 * 1024,
-    })
-    .unwrap();
-    let security = if opts.tls {
-        let path = std::env::var_os("BUSBAR_TEST_MYSQL_CA_FILE").unwrap();
-        Security::Tls(TlsProfile {
-            server_name: opts.sni.clone(),
-            alpn: Vec::new(),
-            trust: TrustSource::Explicit {
-                roots_pem: std::fs::read_to_string(path).unwrap(),
-            },
-            client: None,
-        })
-    } else {
-        Security::Plaintext
-    };
-    targets
-        .allow("capacity", opts.dial.parse().unwrap(), security)
-        .unwrap();
-    let session = SocketSession::open(
-        targets,
-        SocketCaller {
-            plugin: crate::NAME.into(),
-            kind: KindCode::Store,
-            name: "capacity".into(),
-            limits: InstanceLimits::default(),
-        },
-        Instant::now() + Duration::from_secs(120),
-        OpenNeed {
-            dest: &opts.dial,
-            tls: if opts.tls {
-                TlsMode::Inband {
-                    sni: &opts.sni,
-                    alpn: "",
-                    trust: 0,
-                    cert: None,
-                }
-            } else {
-                TlsMode::None
-            },
-            egress: 2,
-        },
-    )
-    .await
-    .unwrap();
-    Conn::open_socket(&LocalCrypto, &opts, session)
+    let stream = super::plain_stream(&opts);
+    Conn::open_socket(&LocalCrypto, &opts, stream)
         .await
         .unwrap()
 }
@@ -146,15 +97,9 @@ fn rendered_put_len(value: &[u8]) -> usize {
 }
 
 async fn answer(conn: &mut Conn, req: &CommitReq) -> wire::Committed {
-    let mut out = Reply::new();
-    engine::commit(conn, &LocalCrypto, &facts(), req, &mut out)
+    let answer = engine::commit(conn, &LocalCrypto, &facts(), req)
         .await
         .unwrap();
-    let mut records = Records::new(out.as_bytes());
-    let record = records.next_rec().unwrap().unwrap();
-    assert_eq!(record.tag, wire::tag::COMMITTED);
-    let answer = record.pod::<wire::Committed>().unwrap();
-    assert!(records.next_rec().is_none());
     assert_eq!(answer.authority, facts().clock_authority);
     assert!(answer.observed_at > 0);
     answer
@@ -269,18 +214,15 @@ fn unqualified_native_server_packet_failure_remains_unknown() {
         // settings do not establish an exact preflight ceiling; a server-side error stays unknown.
         let value = vec![0xff; server / 2 + 4096];
         assert!(rendered_put_len(&value) > server);
-        let mut out = Reply::new();
-        assert!(engine::commit(
-            &mut conn,
-            &LocalCrypto,
-            &facts(),
-            &candidate(&value, true, 1),
-            &mut out
-        )
-        .await
-        .is_err());
         assert!(
-            out.as_bytes().is_empty(),
+            engine::commit(
+                &mut conn,
+                &LocalCrypto,
+                &facts(),
+                &candidate(&value, true, 1)
+            )
+            .await
+            .is_err(),
             "a native packet failure is never a typed COMMITTED verdict"
         );
     });
@@ -288,7 +230,7 @@ fn unqualified_native_server_packet_failure_remains_unknown() {
 
 #[test]
 fn server_packet_and_pressure_errors_are_not_typed_capacity() {
-    use busbar_plugin_abi::fail::failed;
+    use busbar_plugin_sdk::fail::failed;
     for code in [1153, 1205, 1213, 1041] {
         let error = crate::wire::Error::MySql(crate::wire::MySqlError {
             state: *b"HY000",
@@ -308,21 +250,18 @@ fn server_packet_and_pressure_errors_are_not_typed_capacity() {
 }
 
 #[test]
-fn reply_allocation_failure_after_native_effect_remains_unknown_and_replay_applied() {
+fn a_verdict_lost_after_native_effect_replays_applied() {
     let Some(url) = server() else { return };
     let db = empty_database(&url, "capacity_reply");
     run(async {
         let mut conn = connection(&db, None).await;
         let req = candidate(b"committed", false, 1);
-        let mut full = Reply::new();
-        full.put(wire::tag::RESULT, &vec![0; (16 << 20) - 8])
-            .unwrap();
         let before = image(&db);
-        assert!(
-            engine::commit(&mut conn, &LocalCrypto, &facts(), &req, &mut full)
-                .await
-                .is_err()
-        );
+        // The SDK adapter writes the verdict after `commit` returns; drop it, as a reply that cannot be written
+        // loses it after the native effect.
+        let _lost = engine::commit(&mut conn, &LocalCrypto, &facts(), &req)
+            .await
+            .unwrap();
         let after = image(&db);
         assert_ne!(after, before);
         assert_eq!(answer(&mut conn, &req).await.code, wire::COMMIT_APPLIED);
@@ -345,17 +284,14 @@ fn failed_session_stays_unknown_without_candidate_effect() {
             .query_drop(format!("KILL CONNECTION {id}"))
             .unwrap();
         let before = image(&db);
-        let mut out = Reply::new();
         assert!(engine::commit(
             &mut conn,
             &LocalCrypto,
             &facts(),
-            &candidate(b"small", true, 1),
-            &mut out
+            &candidate(b"small", true, 1)
         )
         .await
         .is_err());
-        assert!(out.as_bytes().is_empty());
         assert_eq!(image(&db), before);
     });
 }
@@ -369,17 +305,11 @@ fn ordinary_commit_read_clock_and_scan_pages_agree() {
         let committed = answer(&mut conn, &candidate(b"payload", true, 1)).await;
         assert_eq!(committed.code, wire::COMMIT_APPLIED);
 
-        let mut out = Reply::new();
-        engine::clock(&mut conn, &facts(), facts().dataset, &mut out)
+        let clock = engine::clock(&mut conn, &facts(), facts().dataset)
             .await
             .unwrap();
-        let mut records = Records::new(out.as_bytes());
-        let record = records.next_rec().unwrap().unwrap();
-        assert_eq!(record.tag, wire::tag::CLOCK);
-        let clock = record.pod::<wire::ClockRec>().unwrap();
         assert_eq!(clock.authority, facts().clock_authority);
         assert!(clock.observed_at > 0);
-        assert!(records.next_rec().is_none());
 
         let mut request = Reply::new();
         request
@@ -406,11 +336,11 @@ fn ordinary_commit_read_clock_and_scan_pages_agree() {
                 .unwrap();
         }
         let request = engine::ReadReq::decode(request.as_bytes(), usize::MAX).unwrap();
-        let mut out = Reply::new();
+        let mut out = Values::new();
         engine::read(&mut conn, &LocalCrypto, &facts(), &request, &mut out)
             .await
             .unwrap();
-        let mut records = Records::new(out.as_bytes());
+        let mut records = Records::new(out.bytes());
         let record = records.next_rec().unwrap().unwrap();
         assert_eq!(record.tag, wire::tag::READ_DONE);
         let done = record.pod::<wire::ReadDone>().unwrap();
@@ -463,11 +393,11 @@ fn ordinary_commit_read_clock_and_scan_pages_agree() {
                 request.put(wire::tag::SCAN_AFTER, after).unwrap();
             }
             let request = engine::ScanReq::decode(request.as_bytes(), usize::MAX).unwrap();
-            let mut out = Reply::new();
+            let mut out = Rows::new();
             engine::scan(&mut conn, &LocalCrypto, &facts(), &request, &mut out)
                 .await
                 .unwrap();
-            let mut records = Records::new(out.as_bytes());
+            let mut records = Records::new(out.bytes());
             let record = records.next_rec().unwrap().unwrap();
             assert_eq!(record.tag, wire::tag::SCAN_DONE);
             let done = record.pod::<wire::ScanDone>().unwrap();
@@ -521,17 +451,14 @@ fn point_mutation_refuses_mismatched_stored_identity_without_changing_rows() {
             )
             .unwrap();
         let before = image(&db);
-        let mut out = Reply::new();
         assert!(engine::commit(
             &mut conn,
             &LocalCrypto,
             &facts(),
-            &candidate(b"replacement", true, 2),
-            &mut out
+            &candidate(b"replacement", true, 2)
         )
         .await
         .is_err());
-        assert!(out.as_bytes().is_empty());
         // Drain the transaction's deferred rollback before inspecting through another connection.
         let ready: Option<u64> = conn.query_first("SELECT 1").await.unwrap();
         assert_eq!(ready, Some(1));

@@ -1,0 +1,96 @@
+# SPDX-License-Identifier: Apache-2.0
+# The MySQL store's conformance data (busbar.conformance.cases/1), run by `busbar-plugin-conformance` against the
+# built image in CI. Converted from store-mysql-plugin/tests/{conformance,endpoint_paths}.rs (see the MR inventory).
+# `open` settles the bag before it dials, so every refusal below needs no server and scripts no connection.
+format = "busbar.conformance.cases/1"
+kind = "store"
+
+# R131 (replaces tests/abi_scan.rs): the engine scan over every test-reachable file of this repository.
+[source]
+dir = "../.."
+
+[image]
+former_names = ["mysql", "busbar-store-mysql-plugin"]
+
+# INTERFACE-MOVE row 17: describe states the url as its one operator-written fetch position (purpose FETCH = 1,
+# pointer /url): item D_ENDPOINT_PATH (0x004F), body = EndpointPathRec { purpose u32, _r u32 } then the pointer.
+[describe]
+[[describe.items]]
+tag = 79
+body = { hex = "01 00 00 00 00 00 00 00 2f 75 72 6c" }
+
+[[open]]
+name = "open refuses an input budget one byte under max_out"
+settings = { url = "mysql://u:p@127.0.0.1/db", input_budget = 16777215 }
+call = "open"
+expect = "config"
+code = "R_CONFIG"
+text = "max_out 16777216"
+
+[[open]]
+name = "check refuses an input budget one byte under max_out"
+settings = { url = "mysql://u:p@127.0.0.1/db", input_budget = 16777215 }
+call = "check"
+expect = "config"
+code = "R_CONFIG"
+text = "max_out 16777216"
+
+[[migrate]]
+name = "a bag without a url is refused as config"
+bag = '{}'
+expect = { refused = "R_CONFIG" }
+
+[[migrate]]
+name = "a bag with a budget and no url is refused as config"
+bag = '{"input_budget":67108864}'
+expect = { refused = "R_CONFIG" }
+
+[[migrate]]
+name = "an input budget of zero is refused as config"
+bag = '{"url":"mysql://u:p@127.0.0.1/db","input_budget":0}'
+expect = { refused = "R_CONFIG" }
+
+[[migrate]]
+name = "a non-numeric input budget is refused as config"
+bag = '{"url":"mysql://u:p@127.0.0.1/db","input_budget":"big"}'
+expect = { refused = "R_CONFIG" }
+
+[[migrate]]
+name = "PREFERRED ssl-mode is refused as config"
+bag = '{"url":"mysql://u:p@db.internal/db?ssl-mode=PREFERRED","input_budget":67108864}'
+expect = { refused = "R_CONFIG" }
+
+[[migrate]]
+name = "a socket with ssl-mode REQUIRED is refused as config"
+bag = '{"url":"mysql://u:p@db/db?socket=/run/mysqld.sock&ssl-mode=REQUIRED","input_budget":67108864}'
+expect = { refused = "R_CONFIG" }
+
+[[migrate]]
+name = "a postgres url is refused as config"
+bag = '{"url":"postgres://u:p@db/db","input_budget":67108864}'
+expect = { refused = "R_CONFIG" }
+
+
+# Wipe proof (replaces the wipe-counter unit tests of the credential and statement paths): the url the host
+# resolves is a canary that cannot parse, so open refuses it as config, and no copy of it may survive the instance
+# (Linux conformance leg only).
+[[open]]
+name = "a resolved url that does not parse is refused and no copy of it survives"
+settings = { url = { module = "fixture-source", settings = { name = "db-url" } } }
+call = "open"
+expect = "config"
+code = "R_CONFIG"
+observe = { wipe = true }
+[open.needs]
+secrets = [{ pointer = "/url", value = "{canary}" }]
+
+# The store suite (C-STORE-INFO, the commit/read/scan cases, atomic commit) over the CI MySQL service container: the
+# values of busbar-ci's `ci-mysql` job (BUSBAR_TEST_MYSQL_URL = mysql://busbar:busbar@127.0.0.1:3306/busbar_store_qa),
+# spelled out because cases.toml has no environment interpolation. Plaintext on the loopback service, so the url
+# states ssl-mode=DISABLED. Run by the `conformance-kind-mysql` leg (conformance-linux.yml).
+[[store]]
+name = "the store suite over the CI mysql service"
+settings = { url = "mysql://busbar:busbar@127.0.0.1:3306/busbar_store_qa?ssl-mode=DISABLED" }
+[store.needs.sockets]
+limits = { connect_ms = 5000, io_ms = 30000, live = 8, idle = 4, idle_lifetime_ms = 30000, read = 65536 }
+targets = [{ instance = "conformance", addr = "127.0.0.1:3306" }]

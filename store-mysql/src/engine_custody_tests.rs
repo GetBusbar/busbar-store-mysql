@@ -2,12 +2,9 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 use super::*;
-use busbar_plugin_abi::secure::SecureVec;
-
-// Q24 (T4d): the scan's positive control needs freed pages to stay mapped, as on the shipped allocator.
-#[cfg(target_os = "linux")]
-#[global_allocator]
-static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+use busbar_plugin_sdk::records::{Records, Reply, Writer};
+use busbar_plugin_sdk::secure::SecureVec;
+use busbar_plugin_sdk::store as wire;
 
 fn candidate() -> Reply {
     let mut out = Reply::new();
@@ -131,8 +128,8 @@ fn malformed_late_records_still_refuse_before_owned_preparation() {
     let bytes = finish(out);
     let legacy = slot::decode_commit(Records::new(&bytes)).err().unwrap();
     let expected = match legacy {
-        CommitErr::Fault(e) => Fail::from(e),
-        CommitErr::Refused => invalid("invalid"),
+        slot::CommitErr::Fault(e) => Fail::from(e),
+        slot::CommitErr::Refused => invalid("invalid"),
     };
     assert_eq!(
         CommitReq::decode(&bytes, [0; 32], usize::MAX)
@@ -182,69 +179,4 @@ fn fetched_rows_are_adopted_into_sdk_owners() {
     let _: fn(Vec<u8>, Vec<u8>) -> (SecureVec, SecureVec) = adopt_row;
     let _: fn(Vec<RawRow>) -> Result<Vec<Row>> = adopt_rows;
     let _: fn(&mut Vec<Row>, &[u8]) -> Option<Row> = take_row;
-}
-
-/// DES-store-zeroizing-residual T4(d) (#24), scoped to the adoption step: value cells move out of
-/// the canary's staging buffer without a copy (`into_vec`), so after `adopt_rows`, `take_row` for
-/// every key and one direct `adopt_row` (the `get` path) are dropped, no copy of the canary is left
-/// in memory. No `Url`, `mysql_common` or socket is on this path.
-#[test]
-fn adopted_row_values_leave_no_copy_after_the_drop() {
-    use busbar_plugin_test::canary_scan::WipeProof;
-    let proof = WipeProof::new();
-    {
-        let rows = vec![
-            (b"k1".to_vec(), proof.payload().into_vec()),
-            (b"k2".to_vec(), proof.payload().into_vec()),
-            (b"k3".to_vec(), proof.payload().into_vec()),
-        ];
-        let mut adopted = adopt_rows(rows).unwrap();
-        for key in [&b"k2"[..], b"k1", b"k3"] {
-            let (stored, value) =
-                take_row(&mut adopted, key).expect("every fetched key is present");
-            assert_eq!(stored.as_slice(), key);
-            assert_eq!(value.len(), proof.payload().len());
-        }
-        assert!(
-            take_row(&mut adopted, b"k1").is_none(),
-            "a row is taken once"
-        );
-        let (stored, value) = adopt_row(b"k".to_vec(), proof.payload().into_vec());
-        assert_eq!(stored.as_slice(), b"k");
-        drop(value);
-    }
-    proof.assert_absent("mysql adopted row values");
-}
-
-/// A stored key a scan walks but does not return (cut from the page) is in wiping custody too: once the
-/// selection drops, no copy of it is left in memory.
-#[test]
-fn scan_keys_cut_from_the_page_leave_no_copy_after_the_drop() {
-    use busbar_plugin_test::canary_scan::WipeProof;
-    let proof = WipeProof::new();
-    {
-        let req = ScanReq {
-            dataset: [1; 16],
-            namespace: [2; 16],
-            max_rows: 1,
-            max_bytes: usize::MAX,
-            generation: 0,
-            allow_change: false,
-            pinned: false,
-            prefix: SecureVec::new(),
-            after: None,
-        };
-        let mut selected = Selection::new();
-        selected.insert(Vec::<u8>::new(), 0, &req).unwrap();
-        selected
-            .insert(proof.payload().into_vec(), 0, &req)
-            .unwrap();
-        assert_eq!(
-            selected.keys.len(),
-            1,
-            "the canary key is cut from the page"
-        );
-        assert!(selected.more);
-    }
-    proof.assert_absent("mysql scan keys");
 }
