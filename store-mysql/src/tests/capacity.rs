@@ -3,7 +3,6 @@
 
 use super::*;
 use crate::engine::{self, CommitReq};
-use crate::wire::Crypto as _;
 use busbar_plugin_sdk::records::{Records, Reply, Writer};
 use busbar_plugin_sdk::store as wire;
 use busbar_plugin_sdk::typed::store::{Rows, Values};
