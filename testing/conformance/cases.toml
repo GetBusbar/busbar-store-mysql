@@ -85,7 +85,8 @@ observe = { wipe = true }
 secrets = [{ pointer = "/url", value = "{canary}" }]
 
 # Verified TLS against the throwaway service; mysql-init.sh creates an empty database per instance.
-# The test-only CA is testing/native/tls/ca.pem. The same fixture runs on MySQL and MariaDB.
+# The CA is the one busbar-ci draws for the job (SERVICE_TLS; its key deleted once it signs, nothing committed), which
+# the leg exports as BUSBAR_TEST_SERVICE_CA_PEM. The same PKI serves MySQL and MariaDB.
 [[store]]
 name = "the store suite over the CI mysql service"
 settings = { url = "mysql://busbar:busbar@127.0.0.1:3306/{instance}?ssl-mode=VERIFY_IDENTITY" }
@@ -98,188 +99,58 @@ instance = "store-info"
 addr = "127.0.0.1:3306"
 [store.needs.sockets.targets.tls]
 server_name = "127.0.0.1"
-roots_pem = '''
------BEGIN CERTIFICATE-----
-MIIBrjCCAVSgAwIBAgIUJyUpcBRWYn88/tSH6ms96RLTapkwCgYIKoZIzj0EAwIw
-NDEyMDAGA1UEAwwpYnVzYmFyLXN0b3JlLXBvc3RncmVzIGNvbmZvcm1hbmNlIHRl
-c3QgQ0EwIBcNMjYxMTAxMDAwMDAwWhgPMjA1NjExMDEwMDAwMDBaMDQxMjAwBgNV
-BAMMKWJ1c2Jhci1zdG9yZS1wb3N0Z3JlcyBjb25mb3JtYW5jZSB0ZXN0IENBMFkw
-EwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEOJ+t0fGd/WPJ2zemw3sLJ8E/8k1Hono2
-KvTpkhHcTzJ8GdjKQep6gvCSx76RPKNkWY2NmxgP7BWdouFGnuaNTaNCMEAwDwYD
-VR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwHQYDVR0OBBYEFFBv+Fyb+y7N
-pmYBdGZ/+IBIFfG6MAoGCCqGSM49BAMCA0gAMEUCIQDYrvA483O+TaRp1Y5+54yO
-b65f4swlJYVQ3uunYEdrngIgIi27jVukRZPcnM6j+IZWUxFgWosEN7djVnGchy27
-IFE=
------END CERTIFICATE-----
-'''
+roots_pem = "{env:BUSBAR_TEST_SERVICE_CA_PEM}"
 [[store.needs.sockets.targets]]
 instance = "store-8.1"
 addr = "127.0.0.1:3306"
 [store.needs.sockets.targets.tls]
 server_name = "127.0.0.1"
-roots_pem = '''
------BEGIN CERTIFICATE-----
-MIIBrjCCAVSgAwIBAgIUJyUpcBRWYn88/tSH6ms96RLTapkwCgYIKoZIzj0EAwIw
-NDEyMDAGA1UEAwwpYnVzYmFyLXN0b3JlLXBvc3RncmVzIGNvbmZvcm1hbmNlIHRl
-c3QgQ0EwIBcNMjYxMTAxMDAwMDAwWhgPMjA1NjExMDEwMDAwMDBaMDQxMjAwBgNV
-BAMMKWJ1c2Jhci1zdG9yZS1wb3N0Z3JlcyBjb25mb3JtYW5jZSB0ZXN0IENBMFkw
-EwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEOJ+t0fGd/WPJ2zemw3sLJ8E/8k1Hono2
-KvTpkhHcTzJ8GdjKQep6gvCSx76RPKNkWY2NmxgP7BWdouFGnuaNTaNCMEAwDwYD
-VR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwHQYDVR0OBBYEFFBv+Fyb+y7N
-pmYBdGZ/+IBIFfG6MAoGCCqGSM49BAMCA0gAMEUCIQDYrvA483O+TaRp1Y5+54yO
-b65f4swlJYVQ3uunYEdrngIgIi27jVukRZPcnM6j+IZWUxFgWosEN7djVnGchy27
-IFE=
------END CERTIFICATE-----
-'''
+roots_pem = "{env:BUSBAR_TEST_SERVICE_CA_PEM}"
 [[store.needs.sockets.targets]]
 instance = "store-8.2"
 addr = "127.0.0.1:3306"
 [store.needs.sockets.targets.tls]
 server_name = "127.0.0.1"
-roots_pem = '''
------BEGIN CERTIFICATE-----
-MIIBrjCCAVSgAwIBAgIUJyUpcBRWYn88/tSH6ms96RLTapkwCgYIKoZIzj0EAwIw
-NDEyMDAGA1UEAwwpYnVzYmFyLXN0b3JlLXBvc3RncmVzIGNvbmZvcm1hbmNlIHRl
-c3QgQ0EwIBcNMjYxMTAxMDAwMDAwWhgPMjA1NjExMDEwMDAwMDBaMDQxMjAwBgNV
-BAMMKWJ1c2Jhci1zdG9yZS1wb3N0Z3JlcyBjb25mb3JtYW5jZSB0ZXN0IENBMFkw
-EwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEOJ+t0fGd/WPJ2zemw3sLJ8E/8k1Hono2
-KvTpkhHcTzJ8GdjKQep6gvCSx76RPKNkWY2NmxgP7BWdouFGnuaNTaNCMEAwDwYD
-VR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwHQYDVR0OBBYEFFBv+Fyb+y7N
-pmYBdGZ/+IBIFfG6MAoGCCqGSM49BAMCA0gAMEUCIQDYrvA483O+TaRp1Y5+54yO
-b65f4swlJYVQ3uunYEdrngIgIi27jVukRZPcnM6j+IZWUxFgWosEN7djVnGchy27
-IFE=
------END CERTIFICATE-----
-'''
+roots_pem = "{env:BUSBAR_TEST_SERVICE_CA_PEM}"
 [[store.needs.sockets.targets]]
 instance = "store-8.2b"
 addr = "127.0.0.1:3306"
 [store.needs.sockets.targets.tls]
 server_name = "127.0.0.1"
-roots_pem = '''
------BEGIN CERTIFICATE-----
-MIIBrjCCAVSgAwIBAgIUJyUpcBRWYn88/tSH6ms96RLTapkwCgYIKoZIzj0EAwIw
-NDEyMDAGA1UEAwwpYnVzYmFyLXN0b3JlLXBvc3RncmVzIGNvbmZvcm1hbmNlIHRl
-c3QgQ0EwIBcNMjYxMTAxMDAwMDAwWhgPMjA1NjExMDEwMDAwMDBaMDQxMjAwBgNV
-BAMMKWJ1c2Jhci1zdG9yZS1wb3N0Z3JlcyBjb25mb3JtYW5jZSB0ZXN0IENBMFkw
-EwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEOJ+t0fGd/WPJ2zemw3sLJ8E/8k1Hono2
-KvTpkhHcTzJ8GdjKQep6gvCSx76RPKNkWY2NmxgP7BWdouFGnuaNTaNCMEAwDwYD
-VR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwHQYDVR0OBBYEFFBv+Fyb+y7N
-pmYBdGZ/+IBIFfG6MAoGCCqGSM49BAMCA0gAMEUCIQDYrvA483O+TaRp1Y5+54yO
-b65f4swlJYVQ3uunYEdrngIgIi27jVukRZPcnM6j+IZWUxFgWosEN7djVnGchy27
-IFE=
------END CERTIFICATE-----
-'''
+roots_pem = "{env:BUSBAR_TEST_SERVICE_CA_PEM}"
 [[store.needs.sockets.targets]]
 instance = "store-8.2c"
 addr = "127.0.0.1:3306"
 [store.needs.sockets.targets.tls]
 server_name = "127.0.0.1"
-roots_pem = '''
------BEGIN CERTIFICATE-----
-MIIBrjCCAVSgAwIBAgIUJyUpcBRWYn88/tSH6ms96RLTapkwCgYIKoZIzj0EAwIw
-NDEyMDAGA1UEAwwpYnVzYmFyLXN0b3JlLXBvc3RncmVzIGNvbmZvcm1hbmNlIHRl
-c3QgQ0EwIBcNMjYxMTAxMDAwMDAwWhgPMjA1NjExMDEwMDAwMDBaMDQxMjAwBgNV
-BAMMKWJ1c2Jhci1zdG9yZS1wb3N0Z3JlcyBjb25mb3JtYW5jZSB0ZXN0IENBMFkw
-EwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEOJ+t0fGd/WPJ2zemw3sLJ8E/8k1Hono2
-KvTpkhHcTzJ8GdjKQep6gvCSx76RPKNkWY2NmxgP7BWdouFGnuaNTaNCMEAwDwYD
-VR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwHQYDVR0OBBYEFFBv+Fyb+y7N
-pmYBdGZ/+IBIFfG6MAoGCCqGSM49BAMCA0gAMEUCIQDYrvA483O+TaRp1Y5+54yO
-b65f4swlJYVQ3uunYEdrngIgIi27jVukRZPcnM6j+IZWUxFgWosEN7djVnGchy27
-IFE=
------END CERTIFICATE-----
-'''
+roots_pem = "{env:BUSBAR_TEST_SERVICE_CA_PEM}"
 [[store.needs.sockets.targets]]
 instance = "store-8.3"
 addr = "127.0.0.1:3306"
 [store.needs.sockets.targets.tls]
 server_name = "127.0.0.1"
-roots_pem = '''
------BEGIN CERTIFICATE-----
-MIIBrjCCAVSgAwIBAgIUJyUpcBRWYn88/tSH6ms96RLTapkwCgYIKoZIzj0EAwIw
-NDEyMDAGA1UEAwwpYnVzYmFyLXN0b3JlLXBvc3RncmVzIGNvbmZvcm1hbmNlIHRl
-c3QgQ0EwIBcNMjYxMTAxMDAwMDAwWhgPMjA1NjExMDEwMDAwMDBaMDQxMjAwBgNV
-BAMMKWJ1c2Jhci1zdG9yZS1wb3N0Z3JlcyBjb25mb3JtYW5jZSB0ZXN0IENBMFkw
-EwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEOJ+t0fGd/WPJ2zemw3sLJ8E/8k1Hono2
-KvTpkhHcTzJ8GdjKQep6gvCSx76RPKNkWY2NmxgP7BWdouFGnuaNTaNCMEAwDwYD
-VR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwHQYDVR0OBBYEFFBv+Fyb+y7N
-pmYBdGZ/+IBIFfG6MAoGCCqGSM49BAMCA0gAMEUCIQDYrvA483O+TaRp1Y5+54yO
-b65f4swlJYVQ3uunYEdrngIgIi27jVukRZPcnM6j+IZWUxFgWosEN7djVnGchy27
-IFE=
------END CERTIFICATE-----
-'''
+roots_pem = "{env:BUSBAR_TEST_SERVICE_CA_PEM}"
 [[store.needs.sockets.targets]]
 instance = "store-8.4"
 addr = "127.0.0.1:3306"
 [store.needs.sockets.targets.tls]
 server_name = "127.0.0.1"
-roots_pem = '''
------BEGIN CERTIFICATE-----
-MIIBrjCCAVSgAwIBAgIUJyUpcBRWYn88/tSH6ms96RLTapkwCgYIKoZIzj0EAwIw
-NDEyMDAGA1UEAwwpYnVzYmFyLXN0b3JlLXBvc3RncmVzIGNvbmZvcm1hbmNlIHRl
-c3QgQ0EwIBcNMjYxMTAxMDAwMDAwWhgPMjA1NjExMDEwMDAwMDBaMDQxMjAwBgNV
-BAMMKWJ1c2Jhci1zdG9yZS1wb3N0Z3JlcyBjb25mb3JtYW5jZSB0ZXN0IENBMFkw
-EwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEOJ+t0fGd/WPJ2zemw3sLJ8E/8k1Hono2
-KvTpkhHcTzJ8GdjKQep6gvCSx76RPKNkWY2NmxgP7BWdouFGnuaNTaNCMEAwDwYD
-VR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwHQYDVR0OBBYEFFBv+Fyb+y7N
-pmYBdGZ/+IBIFfG6MAoGCCqGSM49BAMCA0gAMEUCIQDYrvA483O+TaRp1Y5+54yO
-b65f4swlJYVQ3uunYEdrngIgIi27jVukRZPcnM6j+IZWUxFgWosEN7djVnGchy27
-IFE=
------END CERTIFICATE-----
-'''
+roots_pem = "{env:BUSBAR_TEST_SERVICE_CA_PEM}"
 [[store.needs.sockets.targets]]
 instance = "store-c13"
 addr = "127.0.0.1:3306"
 [store.needs.sockets.targets.tls]
 server_name = "127.0.0.1"
-roots_pem = '''
------BEGIN CERTIFICATE-----
-MIIBrjCCAVSgAwIBAgIUJyUpcBRWYn88/tSH6ms96RLTapkwCgYIKoZIzj0EAwIw
-NDEyMDAGA1UEAwwpYnVzYmFyLXN0b3JlLXBvc3RncmVzIGNvbmZvcm1hbmNlIHRl
-c3QgQ0EwIBcNMjYxMTAxMDAwMDAwWhgPMjA1NjExMDEwMDAwMDBaMDQxMjAwBgNV
-BAMMKWJ1c2Jhci1zdG9yZS1wb3N0Z3JlcyBjb25mb3JtYW5jZSB0ZXN0IENBMFkw
-EwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEOJ+t0fGd/WPJ2zemw3sLJ8E/8k1Hono2
-KvTpkhHcTzJ8GdjKQep6gvCSx76RPKNkWY2NmxgP7BWdouFGnuaNTaNCMEAwDwYD
-VR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwHQYDVR0OBBYEFFBv+Fyb+y7N
-pmYBdGZ/+IBIFfG6MAoGCCqGSM49BAMCA0gAMEUCIQDYrvA483O+TaRp1Y5+54yO
-b65f4swlJYVQ3uunYEdrngIgIi27jVukRZPcnM6j+IZWUxFgWosEN7djVnGchy27
-IFE=
------END CERTIFICATE-----
-'''
+roots_pem = "{env:BUSBAR_TEST_SERVICE_CA_PEM}"
 [[store.needs.sockets.targets]]
 instance = "store-c20"
 addr = "127.0.0.1:3306"
 [store.needs.sockets.targets.tls]
 server_name = "127.0.0.1"
-roots_pem = '''
------BEGIN CERTIFICATE-----
-MIIBrjCCAVSgAwIBAgIUJyUpcBRWYn88/tSH6ms96RLTapkwCgYIKoZIzj0EAwIw
-NDEyMDAGA1UEAwwpYnVzYmFyLXN0b3JlLXBvc3RncmVzIGNvbmZvcm1hbmNlIHRl
-c3QgQ0EwIBcNMjYxMTAxMDAwMDAwWhgPMjA1NjExMDEwMDAwMDBaMDQxMjAwBgNV
-BAMMKWJ1c2Jhci1zdG9yZS1wb3N0Z3JlcyBjb25mb3JtYW5jZSB0ZXN0IENBMFkw
-EwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEOJ+t0fGd/WPJ2zemw3sLJ8E/8k1Hono2
-KvTpkhHcTzJ8GdjKQep6gvCSx76RPKNkWY2NmxgP7BWdouFGnuaNTaNCMEAwDwYD
-VR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwHQYDVR0OBBYEFFBv+Fyb+y7N
-pmYBdGZ/+IBIFfG6MAoGCCqGSM49BAMCA0gAMEUCIQDYrvA483O+TaRp1Y5+54yO
-b65f4swlJYVQ3uunYEdrngIgIi27jVukRZPcnM6j+IZWUxFgWosEN7djVnGchy27
-IFE=
------END CERTIFICATE-----
-'''
+roots_pem = "{env:BUSBAR_TEST_SERVICE_CA_PEM}"
 [[store.needs.sockets.targets]]
 instance = "store-atomic"
 addr = "127.0.0.1:3306"
 [store.needs.sockets.targets.tls]
 server_name = "127.0.0.1"
-roots_pem = '''
------BEGIN CERTIFICATE-----
-MIIBrjCCAVSgAwIBAgIUJyUpcBRWYn88/tSH6ms96RLTapkwCgYIKoZIzj0EAwIw
-NDEyMDAGA1UEAwwpYnVzYmFyLXN0b3JlLXBvc3RncmVzIGNvbmZvcm1hbmNlIHRl
-c3QgQ0EwIBcNMjYxMTAxMDAwMDAwWhgPMjA1NjExMDEwMDAwMDBaMDQxMjAwBgNV
-BAMMKWJ1c2Jhci1zdG9yZS1wb3N0Z3JlcyBjb25mb3JtYW5jZSB0ZXN0IENBMFkw
-EwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEOJ+t0fGd/WPJ2zemw3sLJ8E/8k1Hono2
-KvTpkhHcTzJ8GdjKQep6gvCSx76RPKNkWY2NmxgP7BWdouFGnuaNTaNCMEAwDwYD
-VR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwHQYDVR0OBBYEFFBv+Fyb+y7N
-pmYBdGZ/+IBIFfG6MAoGCCqGSM49BAMCA0gAMEUCIQDYrvA483O+TaRp1Y5+54yO
-b65f4swlJYVQ3uunYEdrngIgIi27jVukRZPcnM6j+IZWUxFgWosEN7djVnGchy27
-IFE=
------END CERTIFICATE-----
-'''
+roots_pem = "{env:BUSBAR_TEST_SERVICE_CA_PEM}"
