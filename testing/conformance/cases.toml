@@ -84,14 +84,202 @@ observe = { wipe = true }
 [open.needs]
 secrets = [{ pointer = "/url", value = "{canary}" }]
 
-# The store suite (C-STORE-INFO, the commit/read/scan cases, atomic commit) over the CI MySQL service container: the
-# values of busbar-ci's `ci-mysql` job (BUSBAR_TEST_MYSQL_URL = mysql://busbar:busbar@127.0.0.1:3306/busbar_store_qa),
-# spelled out because cases.toml has no environment interpolation. Plaintext on the loopback service, so the url
-# states ssl-mode=DISABLED. Run by the `conformance-kind-mysql` leg (conformance-linux.yml) and, unchanged, by
-# `conformance-kind-mariadb` (MariaDB 11.4 on the same address, user, password and database).
+# Verified TLS against the throwaway service; mysql-init.sh creates an empty database per instance.
+# The test-only CA is testing/native/tls/ca.pem. The same fixture runs on MySQL and MariaDB.
 [[store]]
 name = "the store suite over the CI mysql service"
-settings = { url = "mysql://busbar:busbar@127.0.0.1:3306/busbar_store_qa?ssl-mode=DISABLED" }
+settings = { url = "mysql://busbar:busbar@127.0.0.1:3306/{instance}?ssl-mode=VERIFY_IDENTITY" }
 [store.needs.sockets]
 limits = { connect_ms = 5000, io_ms = 30000, live = 8, idle = 4, idle_lifetime_ms = 30000, read = 65536 }
-targets = [{ instance = "conformance", addr = "127.0.0.1:3306" }]
+# One target per instance the suite opens (store-<case>: busbar-plugin-test suites/store.rs), each the same TLS
+# service; the check instance (store-check) dials nothing.
+[[store.needs.sockets.targets]]
+instance = "store-info"
+addr = "127.0.0.1:3306"
+[store.needs.sockets.targets.tls]
+server_name = "127.0.0.1"
+roots_pem = '''
+-----BEGIN CERTIFICATE-----
+MIIBrjCCAVSgAwIBAgIUJyUpcBRWYn88/tSH6ms96RLTapkwCgYIKoZIzj0EAwIw
+NDEyMDAGA1UEAwwpYnVzYmFyLXN0b3JlLXBvc3RncmVzIGNvbmZvcm1hbmNlIHRl
+c3QgQ0EwIBcNMjYxMTAxMDAwMDAwWhgPMjA1NjExMDEwMDAwMDBaMDQxMjAwBgNV
+BAMMKWJ1c2Jhci1zdG9yZS1wb3N0Z3JlcyBjb25mb3JtYW5jZSB0ZXN0IENBMFkw
+EwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEOJ+t0fGd/WPJ2zemw3sLJ8E/8k1Hono2
+KvTpkhHcTzJ8GdjKQep6gvCSx76RPKNkWY2NmxgP7BWdouFGnuaNTaNCMEAwDwYD
+VR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwHQYDVR0OBBYEFFBv+Fyb+y7N
+pmYBdGZ/+IBIFfG6MAoGCCqGSM49BAMCA0gAMEUCIQDYrvA483O+TaRp1Y5+54yO
+b65f4swlJYVQ3uunYEdrngIgIi27jVukRZPcnM6j+IZWUxFgWosEN7djVnGchy27
+IFE=
+-----END CERTIFICATE-----
+'''
+[[store.needs.sockets.targets]]
+instance = "store-8.1"
+addr = "127.0.0.1:3306"
+[store.needs.sockets.targets.tls]
+server_name = "127.0.0.1"
+roots_pem = '''
+-----BEGIN CERTIFICATE-----
+MIIBrjCCAVSgAwIBAgIUJyUpcBRWYn88/tSH6ms96RLTapkwCgYIKoZIzj0EAwIw
+NDEyMDAGA1UEAwwpYnVzYmFyLXN0b3JlLXBvc3RncmVzIGNvbmZvcm1hbmNlIHRl
+c3QgQ0EwIBcNMjYxMTAxMDAwMDAwWhgPMjA1NjExMDEwMDAwMDBaMDQxMjAwBgNV
+BAMMKWJ1c2Jhci1zdG9yZS1wb3N0Z3JlcyBjb25mb3JtYW5jZSB0ZXN0IENBMFkw
+EwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEOJ+t0fGd/WPJ2zemw3sLJ8E/8k1Hono2
+KvTpkhHcTzJ8GdjKQep6gvCSx76RPKNkWY2NmxgP7BWdouFGnuaNTaNCMEAwDwYD
+VR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwHQYDVR0OBBYEFFBv+Fyb+y7N
+pmYBdGZ/+IBIFfG6MAoGCCqGSM49BAMCA0gAMEUCIQDYrvA483O+TaRp1Y5+54yO
+b65f4swlJYVQ3uunYEdrngIgIi27jVukRZPcnM6j+IZWUxFgWosEN7djVnGchy27
+IFE=
+-----END CERTIFICATE-----
+'''
+[[store.needs.sockets.targets]]
+instance = "store-8.2"
+addr = "127.0.0.1:3306"
+[store.needs.sockets.targets.tls]
+server_name = "127.0.0.1"
+roots_pem = '''
+-----BEGIN CERTIFICATE-----
+MIIBrjCCAVSgAwIBAgIUJyUpcBRWYn88/tSH6ms96RLTapkwCgYIKoZIzj0EAwIw
+NDEyMDAGA1UEAwwpYnVzYmFyLXN0b3JlLXBvc3RncmVzIGNvbmZvcm1hbmNlIHRl
+c3QgQ0EwIBcNMjYxMTAxMDAwMDAwWhgPMjA1NjExMDEwMDAwMDBaMDQxMjAwBgNV
+BAMMKWJ1c2Jhci1zdG9yZS1wb3N0Z3JlcyBjb25mb3JtYW5jZSB0ZXN0IENBMFkw
+EwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEOJ+t0fGd/WPJ2zemw3sLJ8E/8k1Hono2
+KvTpkhHcTzJ8GdjKQep6gvCSx76RPKNkWY2NmxgP7BWdouFGnuaNTaNCMEAwDwYD
+VR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwHQYDVR0OBBYEFFBv+Fyb+y7N
+pmYBdGZ/+IBIFfG6MAoGCCqGSM49BAMCA0gAMEUCIQDYrvA483O+TaRp1Y5+54yO
+b65f4swlJYVQ3uunYEdrngIgIi27jVukRZPcnM6j+IZWUxFgWosEN7djVnGchy27
+IFE=
+-----END CERTIFICATE-----
+'''
+[[store.needs.sockets.targets]]
+instance = "store-8.2b"
+addr = "127.0.0.1:3306"
+[store.needs.sockets.targets.tls]
+server_name = "127.0.0.1"
+roots_pem = '''
+-----BEGIN CERTIFICATE-----
+MIIBrjCCAVSgAwIBAgIUJyUpcBRWYn88/tSH6ms96RLTapkwCgYIKoZIzj0EAwIw
+NDEyMDAGA1UEAwwpYnVzYmFyLXN0b3JlLXBvc3RncmVzIGNvbmZvcm1hbmNlIHRl
+c3QgQ0EwIBcNMjYxMTAxMDAwMDAwWhgPMjA1NjExMDEwMDAwMDBaMDQxMjAwBgNV
+BAMMKWJ1c2Jhci1zdG9yZS1wb3N0Z3JlcyBjb25mb3JtYW5jZSB0ZXN0IENBMFkw
+EwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEOJ+t0fGd/WPJ2zemw3sLJ8E/8k1Hono2
+KvTpkhHcTzJ8GdjKQep6gvCSx76RPKNkWY2NmxgP7BWdouFGnuaNTaNCMEAwDwYD
+VR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwHQYDVR0OBBYEFFBv+Fyb+y7N
+pmYBdGZ/+IBIFfG6MAoGCCqGSM49BAMCA0gAMEUCIQDYrvA483O+TaRp1Y5+54yO
+b65f4swlJYVQ3uunYEdrngIgIi27jVukRZPcnM6j+IZWUxFgWosEN7djVnGchy27
+IFE=
+-----END CERTIFICATE-----
+'''
+[[store.needs.sockets.targets]]
+instance = "store-8.2c"
+addr = "127.0.0.1:3306"
+[store.needs.sockets.targets.tls]
+server_name = "127.0.0.1"
+roots_pem = '''
+-----BEGIN CERTIFICATE-----
+MIIBrjCCAVSgAwIBAgIUJyUpcBRWYn88/tSH6ms96RLTapkwCgYIKoZIzj0EAwIw
+NDEyMDAGA1UEAwwpYnVzYmFyLXN0b3JlLXBvc3RncmVzIGNvbmZvcm1hbmNlIHRl
+c3QgQ0EwIBcNMjYxMTAxMDAwMDAwWhgPMjA1NjExMDEwMDAwMDBaMDQxMjAwBgNV
+BAMMKWJ1c2Jhci1zdG9yZS1wb3N0Z3JlcyBjb25mb3JtYW5jZSB0ZXN0IENBMFkw
+EwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEOJ+t0fGd/WPJ2zemw3sLJ8E/8k1Hono2
+KvTpkhHcTzJ8GdjKQep6gvCSx76RPKNkWY2NmxgP7BWdouFGnuaNTaNCMEAwDwYD
+VR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwHQYDVR0OBBYEFFBv+Fyb+y7N
+pmYBdGZ/+IBIFfG6MAoGCCqGSM49BAMCA0gAMEUCIQDYrvA483O+TaRp1Y5+54yO
+b65f4swlJYVQ3uunYEdrngIgIi27jVukRZPcnM6j+IZWUxFgWosEN7djVnGchy27
+IFE=
+-----END CERTIFICATE-----
+'''
+[[store.needs.sockets.targets]]
+instance = "store-8.3"
+addr = "127.0.0.1:3306"
+[store.needs.sockets.targets.tls]
+server_name = "127.0.0.1"
+roots_pem = '''
+-----BEGIN CERTIFICATE-----
+MIIBrjCCAVSgAwIBAgIUJyUpcBRWYn88/tSH6ms96RLTapkwCgYIKoZIzj0EAwIw
+NDEyMDAGA1UEAwwpYnVzYmFyLXN0b3JlLXBvc3RncmVzIGNvbmZvcm1hbmNlIHRl
+c3QgQ0EwIBcNMjYxMTAxMDAwMDAwWhgPMjA1NjExMDEwMDAwMDBaMDQxMjAwBgNV
+BAMMKWJ1c2Jhci1zdG9yZS1wb3N0Z3JlcyBjb25mb3JtYW5jZSB0ZXN0IENBMFkw
+EwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEOJ+t0fGd/WPJ2zemw3sLJ8E/8k1Hono2
+KvTpkhHcTzJ8GdjKQep6gvCSx76RPKNkWY2NmxgP7BWdouFGnuaNTaNCMEAwDwYD
+VR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwHQYDVR0OBBYEFFBv+Fyb+y7N
+pmYBdGZ/+IBIFfG6MAoGCCqGSM49BAMCA0gAMEUCIQDYrvA483O+TaRp1Y5+54yO
+b65f4swlJYVQ3uunYEdrngIgIi27jVukRZPcnM6j+IZWUxFgWosEN7djVnGchy27
+IFE=
+-----END CERTIFICATE-----
+'''
+[[store.needs.sockets.targets]]
+instance = "store-8.4"
+addr = "127.0.0.1:3306"
+[store.needs.sockets.targets.tls]
+server_name = "127.0.0.1"
+roots_pem = '''
+-----BEGIN CERTIFICATE-----
+MIIBrjCCAVSgAwIBAgIUJyUpcBRWYn88/tSH6ms96RLTapkwCgYIKoZIzj0EAwIw
+NDEyMDAGA1UEAwwpYnVzYmFyLXN0b3JlLXBvc3RncmVzIGNvbmZvcm1hbmNlIHRl
+c3QgQ0EwIBcNMjYxMTAxMDAwMDAwWhgPMjA1NjExMDEwMDAwMDBaMDQxMjAwBgNV
+BAMMKWJ1c2Jhci1zdG9yZS1wb3N0Z3JlcyBjb25mb3JtYW5jZSB0ZXN0IENBMFkw
+EwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEOJ+t0fGd/WPJ2zemw3sLJ8E/8k1Hono2
+KvTpkhHcTzJ8GdjKQep6gvCSx76RPKNkWY2NmxgP7BWdouFGnuaNTaNCMEAwDwYD
+VR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwHQYDVR0OBBYEFFBv+Fyb+y7N
+pmYBdGZ/+IBIFfG6MAoGCCqGSM49BAMCA0gAMEUCIQDYrvA483O+TaRp1Y5+54yO
+b65f4swlJYVQ3uunYEdrngIgIi27jVukRZPcnM6j+IZWUxFgWosEN7djVnGchy27
+IFE=
+-----END CERTIFICATE-----
+'''
+[[store.needs.sockets.targets]]
+instance = "store-c13"
+addr = "127.0.0.1:3306"
+[store.needs.sockets.targets.tls]
+server_name = "127.0.0.1"
+roots_pem = '''
+-----BEGIN CERTIFICATE-----
+MIIBrjCCAVSgAwIBAgIUJyUpcBRWYn88/tSH6ms96RLTapkwCgYIKoZIzj0EAwIw
+NDEyMDAGA1UEAwwpYnVzYmFyLXN0b3JlLXBvc3RncmVzIGNvbmZvcm1hbmNlIHRl
+c3QgQ0EwIBcNMjYxMTAxMDAwMDAwWhgPMjA1NjExMDEwMDAwMDBaMDQxMjAwBgNV
+BAMMKWJ1c2Jhci1zdG9yZS1wb3N0Z3JlcyBjb25mb3JtYW5jZSB0ZXN0IENBMFkw
+EwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEOJ+t0fGd/WPJ2zemw3sLJ8E/8k1Hono2
+KvTpkhHcTzJ8GdjKQep6gvCSx76RPKNkWY2NmxgP7BWdouFGnuaNTaNCMEAwDwYD
+VR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwHQYDVR0OBBYEFFBv+Fyb+y7N
+pmYBdGZ/+IBIFfG6MAoGCCqGSM49BAMCA0gAMEUCIQDYrvA483O+TaRp1Y5+54yO
+b65f4swlJYVQ3uunYEdrngIgIi27jVukRZPcnM6j+IZWUxFgWosEN7djVnGchy27
+IFE=
+-----END CERTIFICATE-----
+'''
+[[store.needs.sockets.targets]]
+instance = "store-c20"
+addr = "127.0.0.1:3306"
+[store.needs.sockets.targets.tls]
+server_name = "127.0.0.1"
+roots_pem = '''
+-----BEGIN CERTIFICATE-----
+MIIBrjCCAVSgAwIBAgIUJyUpcBRWYn88/tSH6ms96RLTapkwCgYIKoZIzj0EAwIw
+NDEyMDAGA1UEAwwpYnVzYmFyLXN0b3JlLXBvc3RncmVzIGNvbmZvcm1hbmNlIHRl
+c3QgQ0EwIBcNMjYxMTAxMDAwMDAwWhgPMjA1NjExMDEwMDAwMDBaMDQxMjAwBgNV
+BAMMKWJ1c2Jhci1zdG9yZS1wb3N0Z3JlcyBjb25mb3JtYW5jZSB0ZXN0IENBMFkw
+EwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEOJ+t0fGd/WPJ2zemw3sLJ8E/8k1Hono2
+KvTpkhHcTzJ8GdjKQep6gvCSx76RPKNkWY2NmxgP7BWdouFGnuaNTaNCMEAwDwYD
+VR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwHQYDVR0OBBYEFFBv+Fyb+y7N
+pmYBdGZ/+IBIFfG6MAoGCCqGSM49BAMCA0gAMEUCIQDYrvA483O+TaRp1Y5+54yO
+b65f4swlJYVQ3uunYEdrngIgIi27jVukRZPcnM6j+IZWUxFgWosEN7djVnGchy27
+IFE=
+-----END CERTIFICATE-----
+'''
+[[store.needs.sockets.targets]]
+instance = "store-atomic"
+addr = "127.0.0.1:3306"
+[store.needs.sockets.targets.tls]
+server_name = "127.0.0.1"
+roots_pem = '''
+-----BEGIN CERTIFICATE-----
+MIIBrjCCAVSgAwIBAgIUJyUpcBRWYn88/tSH6ms96RLTapkwCgYIKoZIzj0EAwIw
+NDEyMDAGA1UEAwwpYnVzYmFyLXN0b3JlLXBvc3RncmVzIGNvbmZvcm1hbmNlIHRl
+c3QgQ0EwIBcNMjYxMTAxMDAwMDAwWhgPMjA1NjExMDEwMDAwMDBaMDQxMjAwBgNV
+BAMMKWJ1c2Jhci1zdG9yZS1wb3N0Z3JlcyBjb25mb3JtYW5jZSB0ZXN0IENBMFkw
+EwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEOJ+t0fGd/WPJ2zemw3sLJ8E/8k1Hono2
+KvTpkhHcTzJ8GdjKQep6gvCSx76RPKNkWY2NmxgP7BWdouFGnuaNTaNCMEAwDwYD
+VR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwHQYDVR0OBBYEFFBv+Fyb+y7N
+pmYBdGZ/+IBIFfG6MAoGCCqGSM49BAMCA0gAMEUCIQDYrvA483O+TaRp1Y5+54yO
+b65f4swlJYVQ3uunYEdrngIgIi27jVukRZPcnM6j+IZWUxFgWosEN7djVnGchy27
+IFE=
+-----END CERTIFICATE-----
+'''
