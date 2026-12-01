@@ -645,8 +645,10 @@ fn verify_refuses_an_invented_or_a_dropped_row_and_rolls_back() {
 
 /// (26) The recreated-table rule on resume: a 1.5.5 open after the RENAME recreates its tables;
 /// seed-only ones are dropped; one with a user row refuses LIVE_WRITER every boot and is kept.
-/// That is MariaDB (constraint names per table). On MySQL 8 the recreate itself is refused
-/// (constraint names per schema, held by the renamed tables) and the store is left unchanged.
+/// On MariaDB, CHECK names are per table but InnoDB foreign key names are per schema: 1.5.5's
+/// recreate makes `store_sequence` and `api_keys`, then stops at `credentials` (its `fk_cred_key`
+/// is still held by the renamed `busbar155_credentials`, ER 1005 errno 121). On MySQL 8 the
+/// recreate is refused at its first table (CHECK names per schema) and the store is unchanged.
 #[test]
 fn recreated_1_5_5_tables_are_quarantined_and_dropped_only_when_seed_only() {
     let Some(url) = server() else { return };
@@ -660,7 +662,7 @@ fn recreated_1_5_5_tables_are_quarantined_and_dropped_only_when_seed_only() {
         ("seed", "INSERT INTO store_sequence (id, revision) VALUES (1, 0)", false),
         (
             "user",
-            "INSERT INTO denylist (sub, reason, revoked_at, expires_at) VALUES ('alice', 'x', 1, 2)",
+            "INSERT INTO api_keys (id, labels, created_at, updated_at) VALUES ('k_user', '{}', 1, 1)",
             true,
         ),
     ] {
@@ -688,9 +690,25 @@ fn recreated_1_5_5_tables_are_quarantined_and_dropped_only_when_seed_only() {
             assert!(!names.iter().any(|t| t.starts_with("busbar16_orphan_")), "{names:?}");
             continue;
         }
+        // 1.0.6 runs its DDL in order and stops at the first refusal, as its open does.
+        let mut recreated = 0;
         for statement in ddl.iter().skip(1).filter(|s| s.starts_with("CREATE TABLE")) {
-            old.query_drop(*statement).unwrap();
+            match old.query_drop(*statement) {
+                Ok(()) => recreated += 1,
+                Err(refused) => {
+                    assert!(
+                        matches!(&refused, mysql::Error::MySqlError(e) if e.code == 1005),
+                        "{case}: {refused}"
+                    );
+                    assert!(
+                        statement.starts_with("CREATE TABLE IF NOT EXISTS credentials ("),
+                        "{case}: the recreate stops at the first foreign key: {statement}"
+                    );
+                    break;
+                }
+            }
         }
+        assert_eq!(recreated, 2, "{case}: store_sequence and api_keys are recreated");
         old.query_drop(row).unwrap();
         drop(old);
         let result = step(&db, &never);
@@ -698,8 +716,8 @@ fn recreated_1_5_5_tables_are_quarantined_and_dropped_only_when_seed_only() {
         if refused {
             let text = result.unwrap_err();
             assert!(text.starts_with("LIVE_WRITER: "), "{text}");
-            assert!(text.contains("busbar16_orphan_denylist_"), "{text}");
-            assert!(names.iter().any(|t| t.starts_with("busbar16_orphan_denylist_")));
+            assert!(text.contains("busbar16_orphan_api_keys_"), "{text}");
+            assert!(names.iter().any(|t| t.starts_with("busbar16_orphan_api_keys_")));
             assert_eq!(step(&db, &never).unwrap_err().split(';').next(), text.split(';').next());
         } else {
             assert_eq!(result.unwrap().arm, Arm::Resume);
