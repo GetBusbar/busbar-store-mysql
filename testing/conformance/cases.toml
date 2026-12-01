@@ -87,7 +87,8 @@ secrets = [{ pointer = "/url", value = "{canary}" }]
 # The store suite (C-STORE-INFO, the commit/read/scan cases, atomic commit) over the CI MySQL service container: the
 # values of busbar-ci's `ci-mysql` job (BUSBAR_TEST_MYSQL_URL = mysql://busbar:busbar@127.0.0.1:3306/busbar_store_qa),
 # spelled out because cases.toml has no environment interpolation. Plaintext on the loopback service, so the url
-# states ssl-mode=DISABLED. Run by the `conformance-kind-mysql` leg (conformance-linux.yml).
+# states ssl-mode=DISABLED. Run by the `conformance-kind-mysql` leg (conformance-linux.yml) and, unchanged, by
+# `conformance-kind-mariadb` (MariaDB 11.4 on the same address, user, password and database).
 [[store]]
 name = "the store suite over the CI mysql service"
 settings = { url = "mysql://busbar:busbar@127.0.0.1:3306/busbar_store_qa?ssl-mode=DISABLED" }

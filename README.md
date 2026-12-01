@@ -19,6 +19,10 @@ Targets the common SQL subset supported by MySQL 8.0.16+, MariaDB, and Aurora My
 protocol-compatible with all three, same reasoning as busbar's Valkey store covering any server that
 speaks the standard RESP protocol — broad coverage via standard SQL, not three separate builds.
 
+Qualification: CI runs the live tests and the kind conformance suite against MySQL 8 and MariaDB 11.4
+(LTS), each in a service container. Aurora MySQL is compatible by design but not CI-qualified: no CI
+leg runs against it.
+
 Point a fleet of busbar nodes at one MySQL/MariaDB server and they share every record core commits
 through the store kind across the cluster.
 
@@ -225,7 +229,7 @@ cargo build --release --locked -p busbar-store-mysql-plugin --features dropped-i
 
 ## Tests
 
-The live tests use a dedicated MySQL instance and a loopback socket address. Set
+The live tests use a dedicated MySQL or MariaDB instance and a loopback socket address. Set
 `BUSBAR_TEST_MYSQL_URL` to its connection URL and `BUSBAR_TEST_MYSQL_ROOT_PASSWORD` to its
 root password (default `busbar`). The root account must be able to create sibling test databases
 and grant the store user access. For a TLS connection set `BUSBAR_TEST_MYSQL_CA_FILE` to the
@@ -242,13 +246,15 @@ cargo test --workspace --locked
 ```
 
 With the URL unset, the live cases skip locally and fail when `CI` is set.
+MariaDB needs `max_allowed_packet` of at least 33555456 (its default, 16 MiB, is below the open floor;
+see Server packet size). CI runs the same tests against MySQL 8 and MariaDB 11.4 by pointing
+`BUSBAR_TEST_MYSQL_URL` at each server in turn.
 
 ### Status
 
-Built on the MIN-3 SDK (`busbar-plugin-abi`): the store kind's neutral `read`, `scan`, `commit`, `clock` and `info` primitives (ABI-MIN3-INTERFACE §8.1, STORE-TRANSACTIONS §2.5 M1). MariaDB compatibility is
-validated by schema/query design (standard SQL, no MySQL-8-only syntax used) but not yet exercised
-against a live MariaDB container in this repo's test suite — flagged as a follow-up, not a
-guarantee. MySQL 8 is the fully tested target.
+Built on the MIN-3 SDK (`busbar-plugin-abi`): the store kind's neutral `read`, `scan`, `commit`, `clock` and `info` primitives (ABI-MIN3-INTERFACE §8.1, STORE-TRANSACTIONS §2.5 M1). Qualified servers: MySQL 8 and MariaDB 11.4, both in CI (the live tests and the kind suite run against
+each). Aurora MySQL is compatible by design but not CI-qualified. Other server versions are supported by
+the same SQL subset but are not exercised.
 
 ## License
 
