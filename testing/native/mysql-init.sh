@@ -3,6 +3,9 @@
 # SERVICE_INIT for conformance-kind-mysql and conformance-kind-mariadb only.
 # Both official service images include /etc/mysql/conf.d/*.cnf. Restart after
 # installing the fixture so MariaDB also enables TLS (it starts without it).
+# TLS: busbar-ci draws the test PKI for this job (SERVICE_TLS, the leg's SERVICE_PRE) in $CI_PROJECT_DIR/.service-tls:
+# a CA whose key is deleted once it signs, and the server certificate it signed for 127.0.0.1 and localhost. Nothing
+# is committed; the cases trust that CA through {env:BUSBAR_TEST_SERVICE_CA_PEM}.
 set -eu
 cd "$(dirname "$0")/../.."
 
@@ -19,7 +22,7 @@ timeout 180 sh -c 'until docker exec -e MYSQL_PWD=busbar service "$MYSQL_FIXTURE
 tls=/var/lib/mysql/busbar-ci-tls
 docker exec service mkdir -p "$tls"
 for f in ca.pem server.pem server.key; do
-  docker cp "testing/native/tls/$f" "service:$tls/$f"
+  docker cp "$CI_PROJECT_DIR/.service-tls/$f" "service:$tls/$f"
 done
 docker exec service sh -c "chown -R mysql:mysql '$tls' && chmod 0700 '$tls' && chmod 0600 '$tls/server.key'"
 docker exec -i service sh -c 'cat > /etc/mysql/conf.d/busbar-conformance-tls.cnf' <<EOF
