@@ -1,23 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE KIND IMPL: the MySQL store on the store kind (`busbar_plugin_sdk::Store`, IF §8.1). Every method decodes
-//! its request to owned values, takes one host connection (`need::open`), runs the [`engine`] on it and gives the
-//! connection back to the host's pool. `open` is the store's migration (§7.2, round 31): it settles an older
-//! settings bag, then runs the data step (`crate::migrate`: a 1.5.5 database is converted in place, an empty one
-//! created, a current one costs one marker read) before it answers INSTANCE.
+//! THE KIND IMPL: the MySQL store on the typed store trait (`busbar_plugin_sdk::typed::store::Store`, IF §8.1). Every
+//! method copies its request view to owned values, takes one host connection (the `Open` need), runs the [`engine`]
+//! on it and gives the connection back to the host's pool. `open` is the store's migration (§7.2, round 31): it
+//! settles an older settings bag, then `opened` runs the data step (`crate::migrate`: a 1.5.5 database is converted
+//! in place, an empty one created, a current one costs one marker read) before the instance answers.
 
 use busbar_plugin_sdk::fail::{refused, Fail};
-use busbar_plugin_sdk::host::{level, Digest, Host, HostExt};
+use busbar_plugin_sdk::host::{level, HostExt};
 use busbar_plugin_sdk::need::need_flag;
-use busbar_plugin_sdk::need::{egress, ChainBytes};
-use busbar_plugin_sdk::plugin::{Describe, Endpoints, Open};
-use busbar_plugin_sdk::records::{endpoint_purpose, settled, Full, Out, Reply};
 use busbar_plugin_sdk::secure::SecureVec;
-use busbar_plugin_sdk::store::HostExt as _;
-use busbar_plugin_sdk::{store, Store};
+use busbar_plugin_sdk::typed::store::{
+    migrate_admit, ClockRec, CommitReq, Committed, InfoRec, ReadReq, Rows, ScanReq, Store, Values,
+    DUR_LOCAL,
+};
+use busbar_plugin_sdk::typed::{
+    egress, endpoint_purpose, Ctx, Describe, Endpoints, Full, Plugin, Settled,
+};
 
-use crate::engine::{self, CommitReq, ReadReq, ScanReq};
+use crate::engine;
 use crate::migrate::{self, Arm};
 use crate::opts::Opts;
 use crate::schema::{self, Facts};
@@ -32,7 +34,8 @@ const OUT_MAX: u64 = engine::REPLY_BYTES as u64;
 pub struct MysqlStore {
     opts: Opts,
     kept: Kept,
-    facts: Facts,
+    /// The dataset `opened` admitted.
+    facts: Option<Facts>,
     /// The most request bytes one entry accepts (`input_budget`).
     budget: usize,
     /// The canonical bag `open` converted an older one to; `settled` states it back to core.
@@ -57,50 +60,65 @@ fn not_admitted(n: u64) -> String {
 
 impl MysqlStore {
     /// One connection for one entry.
-    async fn connect(&self, h: &'static Host) -> Result<Conn, Fail> {
-        Conn::open(h, &self.opts, &self.kept)
+    async fn connect(&self, cx: Ctx<'static>) -> Result<Conn, Fail> {
+        Conn::open(cx, &self.opts, &self.kept)
             .await
             .map_err(crate::wire::Error::into_fail)
     }
+
+    fn facts(&self) -> Result<&Facts, Fail> {
+        self.facts.as_ref().ok_or_else(|| {
+            Fail::failed_because(
+                busbar_plugin_sdk::fail::failed::F_INTERNAL,
+                "the mysql store is not open",
+            )
+        })
+    }
 }
 
-impl Open for MysqlStore {
-    async fn open(h: &'static Host, config: ChainBytes) -> Result<Self, Fail> {
-        let settled = config.with(settings::settle)?;
+impl Plugin for MysqlStore {
+    const SCHEMA: &'static str = SETTINGS_SCHEMA;
+
+    fn open(cx: Ctx<'static>, config: &[u8]) -> Result<Self, Fail> {
+        let settled = settings::settle(config)?;
         settings::budget_floor(settled.budget)?;
         for line in &settled.report {
-            h.log(level::WARN, line);
+            cx.services().log(level::WARN, line);
         }
         let opts = opts_of(&settled.url)?;
-        let kept = Kept::new();
-        let mut conn = Conn::open(h, &opts, &kept)
-            .await
-            .map_err(crate::wire::Error::into_fail)?;
-        let facts = start(&mut conn, h).await;
+        Ok(MysqlStore {
+            opts,
+            kept: Kept::new(),
+            facts: None,
+            budget: settled.budget,
+            canonical: settled.canonical,
+        })
+    }
+
+    async fn opened(self, cx: Ctx<'static>) -> Result<Self, Fail> {
+        let mut conn = self.connect(cx).await?;
+        let facts = start(&mut conn, cx).await;
         if facts.is_ok() {
-            conn.release(&kept).await;
+            conn.release(&self.kept).await;
         } else {
             // A failed open keeps no idle session on the database: a peer node's migration would count it as a
             // live 1.5.5 writer.
             conn.discard().await;
         }
         Ok(MysqlStore {
-            opts,
-            kept,
-            facts: facts?,
-            budget: settled.budget,
-            canonical: settled.canonical,
+            facts: Some(facts?),
+            ..self
         })
     }
 
-    fn settled(&self, w: &mut Out<'_>) -> Result<(), Full> {
+    fn settled(&self, out: &mut Settled<'_, '_>) -> Result<(), Full> {
         match &self.canonical {
-            Some(bag) => settled::config(w, bag),
+            Some(bag) => out.config(bag),
             None => Ok(()),
         }
     }
 
-    fn check(_h: &Host, config: &[u8], ends: &mut Endpoints<'_>) -> Result<(), Fail> {
+    fn check(_cx: Ctx<'static>, config: &[u8], ends: &mut Endpoints<'_>) -> Result<(), Fail> {
         let settled = settings::settle(config)?;
         // k1: the same floor `open` runs, so `--validate` refuses the budget `open` refuses.
         settings::budget_floor(settled.budget)?;
@@ -114,14 +132,12 @@ impl Open for MysqlStore {
     fn describe(d: &mut Describe<'_>) {
         // The URL carries the login: the operator may write it as a secret reference (core hands `open` the
         // resolved text). No fact bits: a network store is neither ephemeral nor blocking.
-        // `FB_ATOMIC_COMMIT` (M17): `engine::commit` runs the candidate as one InnoDB transaction (every table is
+        // `ATOMIC_COMMIT` (M17): `engine::commit` runs the candidate as one InnoDB transaction (every table is
         // InnoDB): the namespace locks, the slot row, the fences, the guard and every predicate are read before the
         // first mutation, and the mutations, the generations and the slot row are written in that transaction and made
         // durable by its one COMMIT. An error, a dropped transaction or a lost connection rolls it back. The native
         // crash case (`tests/crash.rs`) cuts a commit after each of its native writes.
-        d.facts(store::FB_ATOMIC_COMMIT)
-            .schema(SETTINGS_SCHEMA)
-            .ref_path("/url")
+        d.ref_path("/url")
             .endpoint_path(endpoint_purpose::FETCH, "/url")
             .max_out(OUT_MAX);
     }
@@ -129,33 +145,21 @@ impl Open for MysqlStore {
 
 /// The open's work on its one connection: the server posture, the data step (gated by the host's
 /// `migrate_admit`), then the native tables and the marker as the step left them.
-async fn start(conn: &mut Conn, h: &'static Host) -> Result<Facts, Fail> {
+async fn start(conn: &mut Conn, cx: Ctx<'static>) -> Result<Facts, Fail> {
     schema::posture(conn)
         .await
         .map_err(crate::wire::Error::into_fail)?;
-    let crypto: &dyn Crypto = h;
-    let gate = |n: u64| h.migrate_admit(n).map_err(|_| not_admitted(n));
+    let crypto: &dyn Crypto = &cx;
+    let gate = |n: u64| migrate_admit(cx, n).map_err(|_| not_admitted(n));
     let done = migrate::data(conn, crypto, &gate)
         .await
         .map_err(migrate::fail_of)?;
     if done.arm != Arm::Current {
-        h.log(level::INFO, &done.report());
+        cx.services().log(level::INFO, &done.report());
     }
     schema::inspect_current(conn)
         .await
         .map_err(crate::wire::Error::into_fail)
-}
-
-/// A commit candidate, budget first: an over-budget candidate is refused before `fingerprint` (the host's
-/// SHA-256 of exactly what core sent) does any work on it.
-fn commit_request(
-    bytes: &[u8],
-    budget: usize,
-    fingerprint: impl FnOnce(&[u8]) -> Result<[u8; 32], Fail>,
-) -> Result<CommitReq, Fail> {
-    engine::admit(bytes, budget)?;
-    let fp = fingerprint(bytes)?;
-    CommitReq::decode(bytes, fp, budget)
 }
 
 /// The TLS mode the OPEN states: in band (the SSL-request packet, then the host's verified upgrade) for no `ssl-mode`
@@ -170,91 +174,68 @@ pub(crate) fn tls_of(opts: &Opts) -> u32 {
 }
 
 impl Store for MysqlStore {
-    async fn read(&self, h: &'static Host, req: ChainBytes) -> Result<Reply, Fail> {
-        let request = req.with(|bytes| ReadReq::decode(bytes, self.budget))?;
-        let mut reply = Reply::new();
-        let mut conn = self.connect(h).await?;
-        let done = engine::read(&mut conn, h, &self.facts, &request, &mut reply).await;
-        conn.release(&self.kept).await;
-        done.map(|()| reply)
+    const ATOMIC_COMMIT: bool = true;
+
+    /// `input_budget`: an over-budget request is refused before it is decoded, and a candidate before the host
+    /// hashes it.
+    fn admit(&self, size: usize) -> Result<(), Fail> {
+        engine::admit(size, self.budget)
     }
 
-    async fn scan(&self, h: &'static Host, req: ChainBytes) -> Result<Reply, Fail> {
-        let request = req.with(|bytes| ScanReq::decode(bytes, self.budget))?;
-        let mut reply = Reply::new();
-        let mut conn = self.connect(h).await?;
-        let done = engine::scan(&mut conn, h, &self.facts, &request, &mut reply).await;
-        conn.release(&self.kept).await;
-        done.map(|()| reply)
+    fn info(&self) -> InfoRec {
+        match &self.facts {
+            Some(facts) => facts.info_rec(),
+            None => InfoRec {
+                dataset: [0; 16],
+                atomic_domain: [0; 16],
+                clock_authority: [0; 16],
+                physical_version: 0,
+                durability: DUR_LOCAL,
+            },
+        }
     }
 
-    async fn commit(&self, h: &'static Host, cand: ChainBytes) -> Result<Reply, Fail> {
+    async fn read(&self, cx: Ctx<'static>, q: ReadReq, out: &mut Values) -> Result<(), Fail> {
+        let request = q.with(engine::ReadReq::of)?;
+        let facts = self.facts()?;
+        let mut conn = self.connect(cx).await?;
+        let done = engine::read(&mut conn, &cx, facts, &request, out).await;
+        conn.release(&self.kept).await;
+        done
+    }
+
+    async fn scan(&self, cx: Ctx<'static>, q: ScanReq, out: &mut Rows) -> Result<(), Fail> {
+        let request = q.with(engine::ScanReq::of)?;
+        let facts = self.facts()?;
+        let mut conn = self.connect(cx).await?;
+        let done = engine::scan(&mut conn, &cx, facts, &request, out).await;
+        conn.release(&self.kept).await;
+        done
+    }
+
+    async fn commit(&self, cx: Ctx<'static>, c: CommitReq) -> Result<Committed, Fail> {
         // The candidate's fingerprint: the digest of exactly what core sent. A retry of the same candidate is the
         // same bytes, so an equal sequence with an equal fingerprint replays its recorded verdict.
-        let request = cand.with(|bytes| {
-            commit_request(bytes, self.budget, |bytes| {
-                let mut digest = Digest::empty();
-                HostExt::digest_into(h, busbar_plugin_sdk::host::Hash::Sha256, bytes, &mut digest)
-                    .map_err(Fail::from)?;
-                <[u8; 32]>::try_from(digest.as_slice()).map_err(|_| {
-                    Fail::failed_because(
-                        busbar_plugin_sdk::fail::failed::F_INTERNAL,
-                        "the host's SHA-256 is not 32 bytes",
-                    )
-                })
-            })
-        })?;
-        let mut reply = Reply::new();
-        let mut conn = self.connect(h).await?;
-        let done = engine::commit(&mut conn, h, &self.facts, &request, &mut reply).await;
+        let fp = c.fingerprint()?;
+        let request = c.with(|commit| engine::CommitReq::of(commit, fp))?;
+        let facts = self.facts()?;
+        let mut conn = self.connect(cx).await?;
+        let done = engine::commit(&mut conn, &cx, facts, &request).await;
         conn.release(&self.kept).await;
-        done.map(|()| reply)
+        done
     }
 
-    async fn clock(&self, h: &'static Host, dataset: ChainBytes) -> Result<Reply, Fail> {
-        let dataset = dataset.with(|bytes| engine::decode_dataset(bytes, self.budget))?;
-        let mut reply = Reply::new();
-        let mut conn = self.connect(h).await?;
-        let done = engine::clock(&mut conn, &self.facts, dataset, &mut reply).await;
+    async fn clock(&self, cx: Ctx<'static>, dataset: [u8; 16]) -> Result<ClockRec, Fail> {
+        let facts = self.facts()?;
+        let mut conn = self.connect(cx).await?;
+        let done = engine::clock(&mut conn, facts, dataset).await;
         conn.release(&self.kept).await;
-        done.map(|()| reply)
-    }
-
-    fn info(&self, _h: &Host, out: &mut Out<'_>) -> Result<(), Fail> {
-        use busbar_plugin_sdk::records::Writer as _;
-        out.put_pod(store::tag::INFO, &self.facts.info_rec())?;
-        Ok(())
+        done
     }
 }
 
-busbar_plugin_sdk::plugin!(
+busbar_plugin_sdk::typed_plugin!(
     Store,
     MysqlStore,
     former_names: "mysql,busbar-store-mysql-plugin"
 );
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The store-memory lesson: an over-budget candidate is refused before it is hashed.
-    #[test]
-    fn an_over_budget_commit_is_refused_before_it_is_fingerprinted() {
-        let hashed = std::cell::Cell::new(false);
-        let over = commit_request(&[0u8; 32], 31, |_| {
-            hashed.set(true);
-            Ok([0; 32])
-        });
-        assert_eq!(over.err().unwrap().code(), refused::R_INVALID);
-        assert!(
-            !hashed.get(),
-            "the fingerprint ran on an over-budget candidate"
-        );
-        // Within the budget the fingerprint runs (whatever the decode then makes of these bytes).
-        drop(commit_request(&[0u8; 32], 32, |_| {
-            hashed.set(true);
-            Ok([0; 32])
-        }));
-        assert!(hashed.get());
-    }
-}

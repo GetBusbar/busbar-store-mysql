@@ -2,7 +2,9 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 use super::*;
+use busbar_plugin_sdk::records::{Records, Reply, Writer};
 use busbar_plugin_sdk::secure::SecureVec;
+use busbar_plugin_sdk::store as wire;
 
 fn candidate() -> Reply {
     let mut out = Reply::new();
@@ -126,8 +128,8 @@ fn malformed_late_records_still_refuse_before_owned_preparation() {
     let bytes = finish(out);
     let legacy = slot::decode_commit(Records::new(&bytes)).err().unwrap();
     let expected = match legacy {
-        CommitErr::Fault(e) => Fail::from(e),
-        CommitErr::Refused => invalid("invalid"),
+        slot::CommitErr::Fault(e) => Fail::from(e),
+        slot::CommitErr::Refused => invalid("invalid"),
     };
     assert_eq!(
         CommitReq::decode(&bytes, [0; 32], usize::MAX)

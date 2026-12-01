@@ -20,10 +20,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use base64::Engine as _;
 use busbar_plugin_sdk::fail::{fact, failed, refused, Fail};
-use busbar_plugin_sdk::host::{CryptoErr, Digest, Hash, Host, HostExt, Key};
-use busbar_plugin_sdk::need::need as nd;
-use busbar_plugin_sdk::need::{egress, TrustHandle};
+use busbar_plugin_sdk::host::{CryptoErr, Digest, Hash, HostExt, Key};
 use busbar_plugin_sdk::secure::SecureVec;
+use busbar_plugin_sdk::typed::conn::{Conn as HostConn, Tls};
+use busbar_plugin_sdk::typed::{egress, Ctx, NeedErr, TrustHandle};
 use mysql_common::constants::{CapabilityFlags, ColumnFlags, ColumnType, StatusFlags};
 use mysql_common::io::ParseBuf;
 use mysql_common::misc::raw::bytes::{LenEnc, RawBytes};
@@ -111,7 +111,7 @@ impl fmt::Debug for MySqlError {
 /// What a statement or a connection can fail with.
 pub(crate) enum Error {
     /// The host's connection Need failed.
-    Need(nd::NeedErr),
+    Need(NeedErr),
     /// The byte stream failed or ended.
     Io(&'static str),
     /// The server answered with an error.
@@ -191,7 +191,7 @@ fn allocation(_: busbar_plugin_sdk::secure::Overflow) -> Error {
 
 // ---- crypto ----
 
-/// The digests and the RSA step the handshake needs. The host's backend in production ([`Host`]); a test host
+/// The digests and the RSA step the handshake needs. The host's backend in production ([`Ctx`]); a test host
 /// supplies its own.
 pub(crate) trait Crypto: Sync {
     fn digest(&self, hash: Hash, data: &[u8]) -> Result<SecureVec>;
@@ -200,23 +200,21 @@ pub(crate) trait Crypto: Sync {
     fn random(&self, buf: &mut [u8]) -> Result<()>;
 }
 
-impl Crypto for Host {
+impl Crypto for Ctx<'_> {
     fn digest(&self, hash: Hash, data: &[u8]) -> Result<SecureVec> {
         // DIGEST-INTO: the host writes the digest in place; it is copied once into the wiping owner the caller
         // reads, and the in-place `Digest` is wiped when it drops.
         let mut digest = Digest::empty();
-        HostExt::digest_into(self, hash, data, &mut digest)?;
+        self.services().digest_into(hash, data, &mut digest)?;
         Ok(SecureVec::from(digest.as_slice()))
     }
     fn rsa_oaep_sha1(&self, spki_der: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
-        Ok(HostExt::rsa_oaep_sha1_encrypt(
-            self,
-            Key::SpkiDer(spki_der),
-            plain,
-        )?)
+        Ok(self
+            .services()
+            .rsa_oaep_sha1_encrypt(Key::SpkiDer(spki_der), plain)?)
     }
     fn random(&self, buf: &mut [u8]) -> Result<()> {
-        Ok(HostExt::random_into(self, buf)?)
+        Ok(self.services().random_into(buf)?)
     }
 }
 
@@ -590,7 +588,7 @@ fn convert<T: FromRow>(row: Row) -> Result<T> {
 // ---- the connection ----
 
 enum Io {
-    Need(nd::Conn),
+    Need(Ctx<'static>, HostConn),
     /// This crate's live tests and loopback tests use a plain blocking TCP stream (no TLS: an upgrade is refused).
     #[cfg(test)]
     Socket(std::net::TcpStream),
@@ -624,24 +622,25 @@ impl Conn {
 
     /// THE OP'S CONNECTION: a pooled one this store holds the session of (checked with a ping), else a fresh dial
     /// and its handshake, authentication and the `INIT` statements.
-    pub(crate) async fn open(crypto: &dyn Crypto, opts: &Opts, kept: &Kept) -> Result<Conn> {
+    pub(crate) async fn open(cx: Ctx<'static>, opts: &Opts, kept: &Kept) -> Result<Conn> {
         for _ in 0..REDIAL {
             let tls = if opts.tls {
-                nd::Tls::Inband {
+                Tls::Inband {
                     sni: &opts.sni,
                     alpn: &[],
                     trust: TrustHandle::NONE,
                     cert: None,
                 }
             } else {
-                nd::Tls::None
+                Tls::None
             };
-            let opened = nd::open(&opts.dial, tls, egress::OPERATOR_INFRASTRUCTURE)
+            let opened = cx
+                .conn_open(&opts.dial, tls, egress::OPERATOR_INFRASTRUCTURE)
                 .await
                 .map_err(Error::Need)?;
-            let mut c = Conn::new(Io::Need(opened.conn), Session::new(opts), opened.pooled);
+            let mut c = Conn::new(Io::Need(cx, opened.conn), Session::new(opts), opened.pooled);
             if !opened.reused {
-                return match c.handshake(crypto, opts).await {
+                return match c.handshake(&cx, opts).await {
                     Ok(()) => Ok(c),
                     Err(e) => {
                         c.discard().await;
@@ -690,8 +689,8 @@ impl Conn {
         } = self;
         kept.put(pooled, sess);
         match io {
-            Io::Need(conn) => {
-                let _ = nd::close(conn, true).await;
+            Io::Need(cx, conn) => {
+                let _ = cx.close(conn, true).await;
             }
             #[cfg(test)]
             Io::Socket(_) => {}
@@ -701,8 +700,8 @@ impl Conn {
     /// Close the connection without REUSABLE (the host drops it from its pool).
     pub(crate) async fn discard(self) {
         match self.io {
-            Io::Need(conn) => {
-                let _ = nd::close(conn, false).await;
+            Io::Need(cx, conn) => {
+                let _ = cx.close(conn, false).await;
             }
             #[cfg(test)]
             Io::Socket(_) => {}
@@ -734,7 +733,7 @@ impl Conn {
     /// Read more bytes onto the input buffer.
     async fn fill(&mut self) -> Result<()> {
         match &mut self.io {
-            Io::Need(c) => match nd::read_into(c, READ_CHUNK, &mut self.inbuf).await {
+            Io::Need(cx, c) => match cx.read_into(c, READ_CHUNK, &mut self.inbuf).await {
                 Ok(false) => Ok(()),
                 Ok(true) => {
                     self.broken = true;
@@ -765,7 +764,7 @@ impl Conn {
 
     async fn write_raw(&mut self, bytes: &[u8]) -> Result<()> {
         let written = match &mut self.io {
-            Io::Need(c) => nd::write(c, bytes).await.map_err(Error::Need),
+            Io::Need(cx, c) => cx.write(c, bytes).await.map_err(Error::Need),
             #[cfg(test)]
             Io::Socket(s) => {
                 use std::io::Write;
@@ -994,16 +993,17 @@ impl Conn {
             ));
         }
         let upgraded = match &mut self.io {
-            Io::Need(c) => nd::starttls(
-                c,
-                nd::Tls::Required {
-                    sni: &opts.sni,
-                    alpn: &[],
-                    trust: TrustHandle::NONE,
-                },
-            )
-            .await
-            .map_err(Error::Need),
+            Io::Need(cx, c) => cx
+                .starttls(
+                    c,
+                    Tls::Required {
+                        sni: &opts.sni,
+                        alpn: &[],
+                        trust: TrustHandle::NONE,
+                    },
+                )
+                .await
+                .map_err(Error::Need),
             #[cfg(test)]
             Io::Socket(_) => Err(Error::Io("the test server TLS upgrade is not available")),
         };
@@ -1628,7 +1628,8 @@ mod tests {
     /// `SecureVec`, from the host and from a test stand-in alike.
     #[test]
     fn crypto_digests_are_sdk_secure_vecs() {
-        let _: fn(&Host, Hash, &[u8]) -> Result<SecureVec> = <Host as Crypto>::digest;
+        let _: fn(&Ctx<'static>, Hash, &[u8]) -> Result<SecureVec> =
+            <Ctx<'static> as Crypto>::digest;
         let _: fn(&Echo, Hash, &[u8]) -> Result<SecureVec> = <Echo as Crypto>::digest;
     }
 

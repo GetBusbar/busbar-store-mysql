@@ -37,6 +37,11 @@ base64 = { workspace = true }
 # (DES-store-zeroizing-residual S2); credentials and stored values are held in the SDK's SecureVec.
 sonic-rs = { workspace = true }
 
+[features]
+# Test-only (workspace.metadata.busbar test-only-features): the plugin crate's wire golden recorder drives
+# this image over the SDK's host side.
+golden = ["busbar-plugin-sdk/host"]
+
 [dev-dependencies]
 jsonschema = { workspace = true }
 # The parsers the store replaced, kept to prove the hand split and the bag reader read as they did.
