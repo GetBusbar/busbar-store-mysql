@@ -88,7 +88,7 @@ pub mod det {
     use busbar_plugin_sdk::host_side::host_vt::{host, CryptoOut, HostCrypto, Req, StreamDigest};
 
     /// The clock every crossing reads: 2026-01-01T00:00:00Z, in nanoseconds.
-    pub const NOW_NS: u64 = 1_767_225_600_000_000_000;
+    const NOW_NS: u64 = 1_767_225_600_000_000_000;
 
     std::thread_local! {
         static DRAWS: Cell<u64> = const { Cell::new(0) };

@@ -469,3 +469,93 @@ fn point_mutation_refuses_mismatched_stored_identity_without_changing_rows() {
         );
     });
 }
+
+/// Counts the host SHA-256 digests a commit asks for (the digest is a host call: an allocation plus a hash).
+struct CountingCrypto(std::sync::atomic::AtomicUsize);
+
+impl crate::wire::Crypto for CountingCrypto {
+    fn digest(
+        &self,
+        hash: busbar_plugin_sdk::host::Hash,
+        data: &[u8],
+    ) -> crate::wire::Result<busbar_plugin_sdk::secure::SecureVec> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        LocalCrypto.digest(hash, data)
+    }
+
+    fn rsa_oaep_sha1(&self, spki_der: &[u8], plain: &[u8]) -> crate::wire::Result<Vec<u8>> {
+        LocalCrypto.rsa_oaep_sha1(spki_der, plain)
+    }
+
+    fn random(&self, buf: &mut [u8]) -> crate::wire::Result<()> {
+        LocalCrypto.random(buf)
+    }
+}
+
+fn many_namespaces_candidate(namespaces: u8) -> CommitReq {
+    let mut out = Reply::new();
+    out.put_pod(
+        wire::tag::CAND_HEAD,
+        &wire::CandHead {
+            id: wire::AttemptId {
+                dataset: facts().dataset,
+                writer: [7; 16],
+                operation: [8; 16],
+                writer_epoch: 1,
+                execution_epoch: 1,
+            },
+            codec: wire::CODEC_VERSION,
+            slot: 0,
+            seq: 1,
+            guard: wire::TimeGuard {
+                flags: 0,
+                _r: 0,
+                not_before: 0,
+                before: 0,
+            },
+        },
+    )
+    .unwrap();
+    for n in 1..=namespaces {
+        out.put_pod_tail(
+            wire::tag::MUTATION,
+            &wire::MutationRec {
+                namespace: [0x40 + n; 16],
+                tag: wire::MUTATION_PUT,
+                key_len: 1,
+                exact_length: 0,
+            },
+            b"kv",
+        )
+        .unwrap();
+    }
+    out.put(wire::tag::RESULT, b"result").unwrap();
+    CommitReq::decode(out.as_bytes(), [9; 32], usize::MAX).unwrap()
+}
+
+#[test]
+fn commit_hashes_each_address_once_per_exclusive_namespace() {
+    let Some(url) = server() else { return };
+    let db = empty_database(&url, "capacity_digests");
+    const N: usize = 4;
+    run(async {
+        let mut conn = connection(&db, None).await;
+        let crypto = CountingCrypto(std::sync::atomic::AtomicUsize::new(0));
+        let req = many_namespaces_candidate(N as u8);
+        let answer = engine::commit(&mut conn, &crypto, &facts(), &req)
+            .await
+            .unwrap();
+        let digests = crypto.0.load(std::sync::atomic::Ordering::Relaxed);
+        println!("commit digests: {digests} for {N} exclusive namespaces (mutation + generation address each)");
+        assert_eq!(answer.code, wire::COMMIT_APPLIED);
+        let generations: Option<u64> = raw(&db)
+            .query_first("SELECT COUNT(*) FROM busbar_v4_records WHERE value = X'0100000000000000'")
+            .unwrap();
+        assert_eq!(generations, Some(N as u64));
+        assert!(
+            digests <= 2 * N,
+            "one digest per mutation and one per generation record: {digests} > {}",
+            2 * N
+        );
+    });
+}

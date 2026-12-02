@@ -370,6 +370,16 @@ async fn get(
     key: &[u8],
 ) -> Result<Option<SecureVec>> {
     let hash = hash_parts(crypto, namespace, key)?;
+    get_hashed(conn, &hash, namespace, key).await
+}
+
+/// `get` for a key whose address `hash` the caller already made.
+async fn get_hashed(
+    conn: &mut Conn,
+    hash: &[u8; 32],
+    namespace: &[u8; 16],
+    key: &[u8],
+) -> Result<Option<SecureVec>> {
     let row: Option<(Vec<u8>, Vec<u8>)> = conn
         .exec_first(GET, (namespace.as_slice(), hash.as_slice()))
         .await
@@ -406,7 +416,13 @@ async fn clock_now(conn: &mut Conn) -> Result<u64> {
 
 /// The generation of `namespace`: the nonzero record `commit` keeps for it, or 0 when it was never mutated.
 async fn generation(conn: &mut Conn, crypto: &dyn Crypto, namespace: &[u8; 16]) -> Result<u64> {
-    match get(conn, crypto, &wire::GENERATION_NS, namespace).await? {
+    let hash = hash_parts(crypto, &wire::GENERATION_NS, namespace)?;
+    generation_hashed(conn, &hash, namespace).await
+}
+
+/// `generation` for a record address `hash` the caller already made.
+async fn generation_hashed(conn: &mut Conn, hash: &[u8; 32], namespace: &[u8; 16]) -> Result<u64> {
+    match get_hashed(conn, hash, &wire::GENERATION_NS, namespace).await? {
         None => Ok(0),
         Some(bytes) => {
             let bytes: [u8; 8] = bytes.as_slice().try_into().map_err(|_| corrupt())?;
@@ -1314,11 +1330,11 @@ pub(crate) async fn commit(
         .iter()
         .filter_map(|(ns, exclusive)| exclusive.then_some(ns))
     {
-        let next = generation(&mut tx, crypto, ns)
+        let hash = hash_parts(crypto, &wire::GENERATION_NS, ns)?;
+        let next = generation_hashed(&mut tx, &hash, ns)
             .await?
             .checked_add(1)
             .ok_or_else(|| invalid("a namespace's generation counter is exhausted"))?;
-        let hash = hash_parts(crypto, &wire::GENERATION_NS, ns)?;
         cut.at()?;
         put(
             &mut tx,
