@@ -9,6 +9,7 @@
 //! (`export!`).
 
 #![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
 
 /// The R0 cell codec of this store's own data step.
 mod cells;
