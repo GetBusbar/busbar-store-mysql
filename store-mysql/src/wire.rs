@@ -1759,3 +1759,8 @@ mod tests {
         server.join().unwrap();
     }
 }
+
+// The rc1 promise suite: caching_sha2_password full authentication (PROM-4de5ddc6fa5270a3, PROM-0d66b0a3e1d4e68a).
+#[cfg(test)]
+#[path = "tests/rc1_promises.rs"]
+mod rc1_promises;
