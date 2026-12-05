@@ -162,7 +162,7 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
 /// `server_public_key_sha256`, a full-authentication request is refused with a sentence that names the missing pin,
 /// before the store asks for the server's key or sends anything: the server receives nothing at all.
 #[test]
-fn promise_mysql_full_auth_over_tcp__without_a_pin_the_open_is_refused_and_nothing_is_sent() {
+fn promise_mysql_full_auth_over_tcp_without_a_pin_the_open_is_refused_and_nothing_is_sent() {
     let ran = exchange(
         "mysql://u:rc1-Zq9-pw@127.0.0.1:3306/d?ssl-mode=DISABLED",
         packet(0, &[0x01, 0x04]),
@@ -198,7 +198,7 @@ fn promise_mysql_full_auth_over_tcp__without_a_pin_the_open_is_refused_and_nothi
 /// it against the pin, and sends the password only RSA-encrypted to exactly that key: the password XORed with the
 /// scramble goes to the RSA step with the pinned key, and the wire carries only the key request and the ciphertext.
 #[test]
-fn promise_mysql_full_auth_over_tcp__the_password_goes_only_to_the_pinned_key() {
+fn promise_mysql_full_auth_over_tcp_the_password_goes_only_to_the_pinned_key() {
     let url = format!(
         "mysql://u:rc1-Zq9-pw@127.0.0.1:3306/d?ssl-mode=DISABLED&server_public_key_sha256={}",
         pin_of(OPERATOR_KEY_DER)
@@ -235,7 +235,7 @@ fn promise_mysql_full_auth_over_tcp__the_password_goes_only_to_the_pinned_key() 
 /// encrypted to whatever key arrived) gets no password: the open is refused with a sentence naming the pin mismatch,
 /// no RSA step runs, and the server received only the key request.
 #[test]
-fn promise_mysql_full_auth_over_tcp__a_server_supplied_key_that_is_not_the_pin_gets_no_password() {
+fn promise_mysql_full_auth_over_tcp_a_server_supplied_key_that_is_not_the_pin_gets_no_password() {
     let url = format!(
         "mysql://u:rc1-Zq9-pw@127.0.0.1:3306/d?ssl-mode=DISABLED&server_public_key_sha256={}",
         pin_of(OPERATOR_KEY_DER)
@@ -265,7 +265,7 @@ fn promise_mysql_full_auth_over_tcp__a_server_supplied_key_that_is_not_the_pin_g
 /// PROM-4de5ddc6fa5270a3 (unix socket clause): over `socket=` full authentication is unchanged: no pin is needed and
 /// the password goes as is (libmysqlclient's rule), with no key request and no RSA step.
 #[test]
-fn promise_mysql_full_auth_over_a_unix_socket__nothing_changes() {
+fn promise_mysql_full_auth_over_a_unix_socket_nothing_changes() {
     let mut script = packet(0, &[0x01, 0x04]);
     script.extend_from_slice(&packet(2, &OK));
     let ran = exchange(
@@ -290,7 +290,7 @@ fn promise_mysql_full_auth_over_a_unix_socket__nothing_changes() {
 /// PROM-4de5ddc6fa5270a3 (fast authentication clause): a cached account's fast authentication (`01 03`, then OK) over
 /// plaintext TCP still opens without a pin, and the store sends nothing after its handshake response.
 #[test]
-fn promise_mysql_fast_auth_of_a_cached_account__nothing_changes() {
+fn promise_mysql_fast_auth_of_a_cached_account_nothing_changes() {
     let mut script = packet(0, &[0x01, 0x03]);
     script.extend_from_slice(&packet(1, &OK));
     let ran = exchange(

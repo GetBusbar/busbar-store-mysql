@@ -9,7 +9,7 @@
 
 use super::*;
 use crate::engine::{self, CommitReq, ReadReq};
-use busbar_plugin_sdk::records::{Records, Reply};
+use busbar_plugin_sdk::records::{Records, Reply, Writer};
 use busbar_plugin_sdk::store as wire;
 use busbar_plugin_sdk::typed::store::Values;
 
@@ -133,7 +133,7 @@ const RECORDS: [([u8; 16], &[u8], &[u8], bool); 3] = [
 ];
 
 #[test]
-fn promise_mysql_store_is_durable_and_cluster_shared__every_node_reads_what_any_node_committed() {
+fn promise_mysql_store_is_durable_and_cluster_shared_every_node_reads_what_any_node_committed() {
     let Some(url) = server() else { return };
     let db = database(&url, "rc1_cluster");
     run(async {
