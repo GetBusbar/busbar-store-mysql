@@ -120,8 +120,11 @@ async fn read(conn: &mut Conn, facts: &Facts, namespace: [u8; 16], key: &[u8]) -
     (value.found == 1).then(|| bytes.to_vec())
 }
 
+/// One record: namespace, key, value, and whether node A (not B) writes it.
+type Record = ([u8; 16], &'static [u8], &'static [u8], bool);
+
 /// Three records the way core keeps keys, usage and audit: each in its own namespace, each written by one node.
-const RECORDS: [([u8; 16], &[u8], &[u8], bool); 3] = [
+const RECORDS: [Record; 3] = [
     ([0x4b; 16], b"vk_rc1_cluster", b"a virtual key record", true),
     (
         [0x55; 16],
