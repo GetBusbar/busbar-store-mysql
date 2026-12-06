@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-# The MySQL store's conformance data (busbar.conformance.cases/1), run by `busbar-plugin-conformance` against the
-# built image in CI. Converted from store-mysql-plugin/tests/{conformance,endpoint_paths}.rs (see the MR inventory).
+# The MySQL store's conformance data (busbar.conformance.cases/1), run by `busbar-plugin-conformance` (busbar-release's
+# runner: crates/busbar-release-plugin-conformance) against the built image in CI. Converted from store-mysql-plugin/tests/{conformance,endpoint_paths}.rs (see the MR inventory).
 # `open` settles the bag before it dials, so every refusal below needs no server and scripts no connection.
 format = "busbar.conformance.cases/1"
 kind = "store"
