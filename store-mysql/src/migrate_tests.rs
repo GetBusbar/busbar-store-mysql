@@ -45,6 +45,10 @@ use local_crypto::LocalCrypto;
 #[path = "tests/capacity.rs"]
 mod capacity;
 
+// The rc1 promise suite: a durable, cluster-shared store (PROM-3e82de1c6a9cb154), live.
+#[path = "tests/rc1_cluster.rs"]
+mod rc1_cluster;
+
 // ---- The marker verdict (3)-(5) ----
 
 fn facts(physical_version: u32) -> Vec<u8> {
