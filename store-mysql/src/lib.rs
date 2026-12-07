@@ -32,3 +32,7 @@ mod wire;
 pub(crate) const NAME: &str = "busbar-store-mysql";
 
 pub use door::{MysqlStore, PLUGIN};
+
+#[cfg(test)]
+#[path = "tests/oss_refusals.rs"]
+mod oss_refusals;
