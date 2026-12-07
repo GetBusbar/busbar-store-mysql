@@ -130,6 +130,21 @@ pub(crate) async fn posture(conn: &mut Conn) -> Result<()> {
         .await?
         .ok_or(Error::Protocol("the server answered no posture row"))?;
     packet_floor(packet)?;
+    judge_posture(&mode, flush, binlog, sync, format.as_deref())
+}
+
+/// The posture verdict on what `posture` read: the session's `sql_mode`, `innodb_flush_log_at_trx_commit`,
+/// `log_bin`, `sync_binlog` and `binlog_format` (`None`: the server names none).
+///
+/// # Errors
+/// REFUSED R_CONFIG: the first requirement the server misses, in fixed words.
+pub(crate) fn judge_posture(
+    mode: &str,
+    flush: u64,
+    binlog: u64,
+    sync: u64,
+    format: Option<&str>,
+) -> Result<()> {
     if !mode.split(',').any(|m| m == "STRICT_ALL_TABLES") {
         return Err(refuse(
             "the mysql server is not in a strict sql_mode: busbar sets STRICT_ALL_TABLES per session, \
@@ -147,11 +162,7 @@ pub(crate) async fn posture(conn: &mut Conn) -> Result<()> {
             "the mysql server's binary log is not synced on every commit: set sync_binlog=1",
         ));
     }
-    if binlog != 0
-        && format
-            .as_deref()
-            .is_some_and(|f| f.eq_ignore_ascii_case("STATEMENT"))
-    {
+    if binlog != 0 && format.is_some_and(|f| f.eq_ignore_ascii_case("STATEMENT")) {
         return Err(refuse(
             "the mysql server logs statements (binlog_format=STATEMENT), which InnoDB refuses under READ \
              COMMITTED: use ROW or MIXED",

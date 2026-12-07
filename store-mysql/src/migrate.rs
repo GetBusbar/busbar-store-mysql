@@ -490,23 +490,34 @@ async fn native(c: &mut Conn) -> Result<(), String> {
 async fn stub(c: &mut Conn) -> Result<(), String> {
     c.query_drop(POISON_DDL).await.map_err(lost)?;
     c.query_drop(POISON_ROW).await.map_err(lost)?;
-    match c
+    let probe = c
         .query_drop("INSERT INTO busbar16_poison VALUES ('probe', 'x')")
-        .await
-    {
-        // ER_CHECK_CONSTRAINT_VIOLATED (MySQL), ER_CONSTRAINT_FAILED (MariaDB).
-        Err(Wire::MySql(e)) if e.code == 3819 || e.code == 4025 => Ok(()),
+        .await;
+    if check_enforced(probe)? {
+        return Ok(());
+    }
+    let _ = c
+        .query_drop("DELETE FROM busbar16_poison WHERE k = 'probe'")
+        .await;
+    Err(NO_CHECK_ENFORCEMENT.into())
+}
+
+/// The refusal of a server that accepted the CHECK probe's row.
+pub(crate) const NO_CHECK_ENFORCEMENT: &str =
+    "CONFIG: this server does not enforce CHECK constraints, so the 1.5.5 stub \
+     cannot be made; busbar 1.6 needs MySQL 8.0.16+ or MariaDB 10.2.1+";
+
+/// The CHECK probe's verdict: `true` when the server refused the probe row as a CHECK violation
+/// (`ER_CHECK_CONSTRAINT_VIOLATED` 3819 on MySQL, `ER_CONSTRAINT_FAILED` 4025 on MariaDB), `false` when it
+/// accepted the row (it does not enforce CHECK).
+///
+/// # Errors
+/// Any other failure: the connection's, worded by [`lost`].
+pub(crate) fn check_enforced(probe: Result<(), Wire>) -> Result<bool, String> {
+    match probe {
+        Err(Wire::MySql(e)) if e.code == 3819 || e.code == 4025 => Ok(true),
         Err(e) => Err(lost(e)),
-        Ok(()) => {
-            let _ = c
-                .query_drop("DELETE FROM busbar16_poison WHERE k = 'probe'")
-                .await;
-            Err(
-                "CONFIG: this server does not enforce CHECK constraints, so the 1.5.5 stub \
-                 cannot be made; busbar 1.6 needs MySQL 8.0.16+ or MariaDB 10.2.1+"
-                    .into(),
-            )
-        }
+        Ok(()) => Ok(false),
     }
 }
 
