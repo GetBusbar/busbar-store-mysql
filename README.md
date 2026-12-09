@@ -31,9 +31,12 @@ through the store kind across the cluster.
 ```yaml
 store:
   module: mysql
+  private_reach: ["tcp://mysql.internal:3306"]   # a private database: its exact host:port
   settings:
-    url: "mysql://user:pass@host:3306/busbar"
+    url: "mysql://user:pass@mysql.internal:3306/busbar"
 ```
+
+A database on a private, loopback or cluster address (the usual case) is reached only through the store's `private_reach`, which lists its exact `tcp://host:port` (core's key beside `module`, never in `settings`); without it the open is refused with BUSBAR-5051.
 
 Drop the built `.so`/`.dll`/`.dylib` into busbar's `plugins_dir`, or install it live via
 `POST /plugins` — see busbar's admin API docs.
@@ -197,7 +200,7 @@ fixed words that never quote a value (a field's refusal names the field).
 
 | setting | type | default | meaning |
 |---|---|---|---|
-| `url` | string | none (required) | `mysql://user:pass@host:3306/db`, or `socket=` for a unix socket; accepts `{env:}`/`{file:}` references |
+| `url` | string | none (required) | `mysql://user:pass@host:3306/db`, or `socket=` for a unix socket; accepts `{env:}`/`{file:}` references. A private or loopback host also needs the store's `private_reach: ["tcp://host:3306"]` (see Install) |
 | `input_budget` | integer | 67108864 | the most request bytes one call accepts; at least the store's `max_out` (16777216) |
 
 `input_budget` (integer, optional, default 67108864) is the most request bytes one call accepts. It may not be below the store's `max_out` (16777216, 16 MiB): core sizes one commit up to that bound, so `open` and `check` refuse a smaller budget as config, naming both numbers, and the settings schema states that minimum for a current bag. `open` also refuses, as config naming both numbers, a server whose `max_allowed_packet` is below 33554664, the largest packet one commit of `max_out` bytes sends (every byte goes out as two hex digits; see "Server packet size" under the upgrade notes). `open` accepts a 1.5.5 bag too: every key other than `url` is dropped with one report line naming it, an `input_budget` in it below `max_out` is dropped with its line (so an upgraded bag always opens), `input_budget` is added, and the converted bag is stated back to core (`settled`); a bag that is already current settles to nothing. A settings value that is not a JSON object, or a `url` that is not a string, is refused as config naming the field or JSON type, without quoting its value. A server that cannot be reached fails the open (FAILED, unavailable).
