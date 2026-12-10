@@ -849,4 +849,17 @@ mod tests {
             "the max_out minimum binds every bag that holds only the keys 1.6 reads"
         );
     }
+
+    #[test]
+    fn non_u64_or_non_positive_input_budgets_are_refused() {
+        for raw_budget in ["-1", "16777216.0", "1e7", "18446744073709551616", "null"] {
+            let doc = format!(r#"{{"url":"{URL}","input_budget":{raw_budget}}}"#);
+            let err = match settle(doc.as_bytes()) {
+                Err(err) => err,
+                Ok(_) => panic!("expected R_CONFIG refusal for input_budget {raw_budget}"),
+            };
+            assert_eq!(err.code(), refused::R_CONFIG, "{raw_budget}");
+            assert!(!err.text().contains("u:p@"), "{raw_budget}: {}", err.text());
+        }
+    }
 }

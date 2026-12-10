@@ -215,8 +215,10 @@ limit is inferred from the handshake default. Native server packet errors remain
 raw `max_allowed_packet` setting alone does not establish its exact receive-buffer boundary.
 
 URL parameters REFUSED (never silently ignored), each with a fixed CONFIG text that does not name the
-parameter (a parameter name can be the tail of an unencoded password; with a password in the URL every URL
-refusal is the one withheld text):
+parameter (a parameter name can be the tail of an unencoded password; with a password in the URL,
+parameter parsing and unknown-parameter refusals return the one withheld text, while fixed policy/range
+errors such as `ssl-mode=PREFERRED`, `max_allowed_packet` range, `socket=` with TLS, non-`mysql://`
+scheme, and missing host return their fixed policy/range message without quoting the URL):
 `pool_min`, `pool_max` (the host's connector owns the pool), `prefer_socket`,
 `reset_connection`, `check_health`, `tcp_keepalive_time_ms`, `tcp_keepalive_probe_interval_secs`,
 `tcp_keepalive_probe_count`, `tcp_user_timeout_ms`, `tcp_connect_timeout_ms`, `stmt_cache_size`, `compress`, `secure_auth=false`, and every TLS parameter
@@ -232,17 +234,17 @@ cargo build --release --locked -p busbar-store-mysql-plugin --features dropped-i
 
 ## Tests
 
-The live tests use a dedicated MySQL or MariaDB instance and a loopback socket address. Set
-`BUSBAR_TEST_MYSQL_URL` to its connection URL and `BUSBAR_TEST_MYSQL_ROOT_PASSWORD` to its
-root password (default `busbar`). The root account must be able to create sibling test databases
-and grant the store user access. For a TLS connection set `BUSBAR_TEST_MYSQL_CA_FILE` to the
-PEM CA bundle and configure a server certificate valid for the URL host.
+The live Rust tests in `cargo test --workspace --locked` use a dedicated MySQL or MariaDB instance
+and a literal loopback TCP address with `ssl-mode=DISABLED` in `BUSBAR_TEST_MYSQL_URL` (the live
+fixture connection `plain_stream()` requires plaintext). Set `BUSBAR_TEST_MYSQL_ROOT_PASSWORD` to
+its root password (default `busbar`); the root account must be able to create sibling test databases
+and grant the store user access.
 
-The independent fixture driver uses plaintext on a literal loopback IP to create and inspect test
-data. If the plugin URL explicitly requires TLS, supply a separate `BUSBAR_TEST_MYSQL_OBSERVER_URL`
-with `ssl-mode=DISABLED` for that driver. The observer must reach the same MySQL instance and
-have access to the test databases. The plugin keeps the transport mode and trust configuration
-from `BUSBAR_TEST_MYSQL_URL`.
+The independent fixture driver also uses plaintext on a literal loopback IP to create and inspect
+test data. If you supply a separate `BUSBAR_TEST_MYSQL_OBSERVER_URL`, it must explicitly set
+`ssl-mode=DISABLED` and reach the same MySQL instance with access to the test databases. TLS live
+testing runs through the conformance suite (`testing/conformance/cases.toml`) using
+`BUSBAR_TEST_SERVICE_CA_PEM`.
 
 ```bash
 cargo test --workspace --locked

@@ -49,8 +49,7 @@ const COMPRESSION: &str = "mysql store: compress is not supported by busbar 1.6'
 const PACKET_RANGE: &str =
     "mysql store: max_allowed_packet must be between 1024 and 1073741824 bytes";
 /// `ssl-mode=PREFERRED` (TRANSPORT-SECURITY-POLICY §5, BUSBAR-3142 in this store's range).
-pub(crate) const PREFERRED_REFUSED: &str =
-    "BUSBAR-3142: ssl-mode=PREFERRED is opportunistic: it falls back \
+const PREFERRED_REFUSED: &str = "BUSBAR-3142: ssl-mode=PREFERRED is opportunistic: it falls back \
      to plaintext without telling anyone, which busbar never does. Set ssl-mode=REQUIRED (busbar \
      verifies the server against advanced.tls), or set ssl-mode=DISABLED and add this line to \
      this instance's block: insecure_transport: { accept: plaintext, reason: \"<why this is \
@@ -111,6 +110,14 @@ fn decoded(s: &str) -> String {
     percent_encoding::percent_decode_str(s)
         .decode_utf8_lossy()
         .into_owned()
+}
+
+fn decoded_checked(s: &str, bad: impl Fn(&'static str) -> OptsError) -> Result<String, OptsError> {
+    let out = decoded(s);
+    if out.contains('\0') {
+        return Err(bad(BAD_VALUE));
+    }
+    Ok(out)
 }
 
 fn hex32(value: &str) -> Option<[u8; 32]> {
@@ -396,8 +403,12 @@ impl Opts {
         let held = held(text);
         let text = std::str::from_utf8(&held).map_err(|_| OptsError(WITHHELD))?;
         let parts = split(text)?;
-        let mut user = Some(parts.user).filter(|u| !u.is_empty()).map(decoded);
         let has_password = !parts.password.is_empty();
+        let bad = |text: &'static str| OptsError(if has_password { WITHHELD } else { text });
+        let mut user = Some(parts.user)
+            .filter(|u| !u.is_empty())
+            .map(|u| decoded_checked(u, bad))
+            .transpose()?;
         let password = if has_password {
             decoded_password(parts.password)
         } else {
@@ -405,7 +416,11 @@ impl Opts {
         };
         let mut host = parts.host;
         let mut port = parts.port.unwrap_or(3306);
-        let mut db_name = parts.db.filter(|d| !d.is_empty()).map(decoded);
+        let mut db_name = parts
+            .db
+            .filter(|d| !d.is_empty())
+            .map(|d| decoded_checked(d, bad))
+            .transpose()?;
         let mut socket: Option<String> = None;
         let mut enable_cleartext_plugin = false;
         let mut rsa_pin = None;
@@ -422,16 +437,36 @@ impl Opts {
             }) {
                 continue;
             }
-            let bad = |text: &'static str| OptsError(if has_password { WITHHELD } else { text });
             match key.as_slice() {
                 b"pass" => return Err(OptsError(WITHHELD)),
-                b"user" => user = Some(lossy(value)),
-                b"host" => host = Some(lossy(value).trim_matches(['[', ']']).to_owned()),
+                b"user" => {
+                    let u = lossy(value);
+                    if u.contains('\0') {
+                        return Err(bad(BAD_VALUE));
+                    }
+                    user = Some(u);
+                }
+                b"host" => {
+                    let raw = std::str::from_utf8(value).map_err(|_| bad(BAD_VALUE))?;
+                    host = Some(opaque_host(raw).map_err(|_| bad(BAD_VALUE))?);
+                }
                 b"port" => port = read(value).ok_or_else(|| bad(BAD_VALUE))?,
                 // An empty path names no socket: refused, never a dial of `unix:` with TLS turned off.
                 b"socket" if value.is_empty() => return Err(bad(BAD_VALUE)),
-                b"socket" => socket = Some(lossy(value)),
-                b"db_name" => db_name = Some(lossy(value)),
+                b"socket" => {
+                    let path = std::str::from_utf8(value).map_err(|_| bad(BAD_VALUE))?;
+                    if path.chars().any(char::is_control) {
+                        return Err(bad(BAD_VALUE));
+                    }
+                    socket = Some(path.to_owned());
+                }
+                b"db_name" => {
+                    let db = lossy(value);
+                    if db.contains('\0') {
+                        return Err(bad(BAD_VALUE));
+                    }
+                    db_name = Some(db);
+                }
                 b"enable_cleartext_plugin" => {
                     enable_cleartext_plugin = read(value).ok_or_else(|| bad(BAD_VALUE))?;
                 }
@@ -740,5 +775,117 @@ mod tests {
             Opts::parse("mysql://u:p@h/d?socket=").unwrap_err(),
             OptsError(WITHHELD)
         );
+    }
+
+    #[test]
+    fn nul_bytes_and_invalid_host_or_socket_query_values_are_refused() {
+        for url in [
+            "mysql://alice%00x:pw@127.0.0.1/db",
+            "mysql://u:pw@127.0.0.1/app%00x",
+            "mysql://u:pw@127.0.0.1/db?host=bad%20host",
+            "mysql://u:pw@127.0.0.1/db?socket=/tmp/a%00b.sock",
+        ] {
+            assert_eq!(Opts::parse(url).unwrap_err(), OptsError(WITHHELD), "{url}");
+        }
+        for url in [
+            "mysql://alice%00x@127.0.0.1/db",
+            "mysql://u@127.0.0.1/app%00x",
+            "mysql://127.0.0.1/db?host=bad%20host",
+            "mysql://127.0.0.1/db?host=a%00b",
+            "mysql://127.0.0.1/db?host=%ff",
+            "mysql://127.0.0.1/db?socket=/tmp/a%00b.sock",
+            "mysql://127.0.0.1/db?socket=/tmp/a%0Ab.sock",
+            "mysql://127.0.0.1/db?socket=/tmp/%ff.sock",
+            "mysql://127.0.0.1/db?user=a%00b",
+            "mysql://127.0.0.1/db?db_name=a%00b",
+        ] {
+            assert_eq!(Opts::parse(url).unwrap_err(), OptsError(BAD_VALUE), "{url}");
+        }
+    }
+
+    #[test]
+    fn max_allowed_packet_and_auth_and_override_parameters_are_checked() {
+        let min = Opts::parse("mysql://u@127.0.0.1/db?max_allowed_packet=1024").unwrap();
+        assert_eq!(min.max_allowed_packet, Some(1024));
+        let max = Opts::parse("mysql://u@127.0.0.1/db?max_allowed_packet=1073741824").unwrap();
+        assert_eq!(max.max_allowed_packet, Some(1 << 30));
+
+        for bad_range in [
+            "mysql://u@127.0.0.1/db?max_allowed_packet=0",
+            "mysql://u@127.0.0.1/db?max_allowed_packet=1023",
+            "mysql://u@127.0.0.1/db?max_allowed_packet=1073741825",
+        ] {
+            assert_eq!(
+                Opts::parse(bad_range).unwrap_err(),
+                OptsError(PACKET_RANGE),
+                "{bad_range}"
+            );
+        }
+        for bad_num in [
+            "mysql://u@127.0.0.1/db?max_allowed_packet=abc",
+            "mysql://u@127.0.0.1/db?max_allowed_packet=-1",
+        ] {
+            assert_eq!(
+                Opts::parse(bad_num).unwrap_err(),
+                OptsError(BAD_VALUE),
+                "{bad_num}"
+            );
+        }
+
+        let clear = Opts::parse("mysql://u@127.0.0.1/db?enable_cleartext_plugin=true").unwrap();
+        assert!(clear.enable_cleartext_plugin);
+        let no_clear = Opts::parse("mysql://u@127.0.0.1/db?enable_cleartext_plugin=false").unwrap();
+        assert!(!no_clear.enable_cleartext_plugin);
+        assert_eq!(
+            Opts::parse("mysql://u@127.0.0.1/db?enable_cleartext_plugin=maybe").unwrap_err(),
+            OptsError(BAD_VALUE)
+        );
+
+        assert!(Opts::parse("mysql://u@127.0.0.1/db?secure_auth=true").is_ok());
+        assert_eq!(
+            Opts::parse("mysql://u@127.0.0.1/db?secure_auth=false").unwrap_err(),
+            OptsError(OLD_PASSWORD)
+        );
+        assert_eq!(
+            Opts::parse("mysql://u@127.0.0.1/db?secure_auth=maybe").unwrap_err(),
+            OptsError(BAD_VALUE)
+        );
+
+        let over = Opts::parse(
+            "mysql://u0:pw@h0:3306/d0?user=u1&host=[2001:db8::1]&port=3307&db_name=d1&port=3308",
+        )
+        .unwrap();
+        assert_eq!(over.user.as_deref(), Some("u1"));
+        assert_eq!(over.sni, "2001:db8::1");
+        assert_eq!(over.dial, "[2001:db8::1]:3308");
+        assert_eq!(over.db_name.as_deref(), Some("d1"));
+    }
+
+    #[test]
+    fn ipv6_compression_and_c0_control_trimming() {
+        let all_zero = Opts::parse("mysql://[::]/db").unwrap();
+        assert_eq!(
+            (all_zero.sni.as_str(), all_zero.dial.as_str()),
+            ("::", "[::]:3306")
+        );
+
+        let trailing = Opts::parse("mysql://[2001:db8::]/db").unwrap();
+        assert_eq!(
+            (trailing.sni.as_str(), trailing.dial.as_str()),
+            ("2001:db8::", "[2001:db8::]:3306")
+        );
+
+        let longest = Opts::parse("mysql://[2001:0:0:1:0:0:0:1]/db").unwrap();
+        assert_eq!(longest.sni, "2001:0:0:1::1");
+
+        let tie = Opts::parse("mysql://[2001:0:0:1:1:0:0:1]/db").unwrap();
+        assert_eq!(tie.sni, "2001::1:1:0:0:1");
+
+        let trimmed = Opts::parse("\x00\x01 mysql://u:p\t@h/db \x1f\r\n").unwrap();
+        let plain = Opts::parse("mysql://u:p@h/db").unwrap();
+        assert_eq!(trimmed.user, plain.user);
+        assert_eq!(trimmed.password.as_slice(), plain.password.as_slice());
+        assert_eq!(trimmed.dial, plain.dial);
+        assert_eq!(trimmed.db_name, plain.db_name);
     }
 }

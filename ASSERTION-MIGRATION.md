@@ -2,8 +2,8 @@
 
 The 1.5.x tests drove this plugin through the old loader dispatcher (`Frame`, `Plugin::call`, `load_dropped`,
 `load_linked`), the Statement rendering, the contract's door macros, the kernel store kit and an in-process
-TCP carrier. MIN-3 removes all of that surface; a test now reaches the plugin only through `busbar-plugin-test`
-(rule 1b, no `unsafe`, R131 in `store-mysql-plugin/tests/abi_scan.rs`), or, for the store's own logic, through
+TCP carrier. MIN-3 removes all of that surface; a test now reaches the plugin only through `busbar-plugin-sdk`
+(rule 1b, no `unsafe`, LR-185 in `store-mysql/tests/no_abi_names.rs`), or, for the store's own logic, through
 the engine, the wire client or the data step directly. TEST-VALUE: each touched test was re-judged; the ones
 dropped add nothing the generic suites or the new tests do not, and the reason is stated.
 
@@ -16,7 +16,7 @@ dropped add nothing the generic suites or the new tests do not, and the reason i
 | `src/migrate_tests.rs` (settings rule, marker verdict, live data-step witnesses) | kept: the live witnesses (19, 22, 33, 34, rg1-rg3, fresh arms, quarantine) run the data step over the new `Conn` with a test crypto (`src/tests/local_crypto.rs`) against `BUSBAR_TEST_MYSQL_URL`; the marker verdict now reads `Facts` and states the `physical_version` 3 refusals; the lock-row table joins the fresh arm's table list. The two settings cases moved to `settings::tests` (the bag rule is no longer a `Migrate` impl: `open` settles the bag) |
 | `src/tests/schema_fixtures.rs` | kept (frozen v1.0.6 schemas the data step upgrades) |
 | `settings_schema_tests.rs`, `tests/settings_schema.rs` | `settings::tests::the_schema_accepts_every_bag_open_accepts`: the schema and `open` give one verdict, and the schema accepts every older bag `open` accepts (round 31). The Statement carrier test is dropped: there is no Statement, D_SCHEMA is one describe item the suites read |
-| `tests/conformance.rs` (linked and dropped images, replay after unload) | `store-mysql-plugin/tests/conformance.rs`: `suites::migrate` over the bag (a bad bag is refused as config before any dial). The linked/dropped transcript equality and the store suite need a real-connection `Needs` from the facade (gap, see the handoff) |
+| `tests/conformance.rs` (linked and dropped images, replay after unload) | `testing/conformance/cases.toml` and `store-mysql-plugin/tests/wire_golden.rs`: conformance cases run against the plugin image and `wire_golden.rs` records the `busbar-plugin-sdk/host` wire transcript |
 | `tests/e2e.rs`, `tests/load_into_core.rs` | dropped with reason: the full boot on a live server moved to QA (GetBusbar/busbar #217) per TEST TIERS, and loading into core is the loader's admit suite (W1-L1) over any plugin |
 | `tests/former_names.rs` | dropped with reason: the former names are C-ALIAS over the header (`plugin!(.., former_names: "mysql,busbar-store-mysql-plugin")`, IF §12.10 item 2) |
 | `tests/kernel_startup_kit.rs` | dropped here, owed at W2-SW-STORE: the kernel's `store_kit` needs epoch rows (STORE-TRANSACTIONS §10 step 2), so it gates at that re-pin, not in this port |
@@ -27,13 +27,10 @@ dropped add nothing the generic suites or the new tests do not, and the reason i
 | `store-mysql/declares.json` | untouched: inert in this repo (the stamp carries kind and ABI now) |
 
 The twelve live migration cases keep their existing assertions. Their test-only connection uses
-the shared `busbar_plugin_test::sockets::SocketSession`, including verified in-band TLS,
-instead of the former plaintext TCP adapter that could not upgrade. Open, all data-step I/O,
-connection drop and `SocketTargets::finish` run on one runtime. For a TLS URL, the fixture must
-provide `BUSBAR_TEST_MYSQL_CA_FILE`, a readable PEM CA bundle, and a server certificate valid
-for the URL's host. The URL must dial an explicit loopback socket address. Missing trust,
-certificate failures and declined TLS fail the case; there is no plaintext retry. Source
-adoption alone does not qualify these cases: the shared SDK pin and exact native CI run are
-integration prerequisites.
+`plain_stream()` (`std::net::TcpStream`) in `store-mysql/src/migrate_tests.rs`, which requires
+`ssl-mode=DISABLED` on a literal loopback IP and asserts `!opts.tls`. Verified in-band TLS live
+testing runs through the conformance suite (`testing/conformance/cases.toml`) using
+`BUSBAR_TEST_SERVICE_CA_PEM`. Source adoption alone does not qualify these cases: the shared SDK
+pin and exact native CI run are integration prerequisites.
 
 Nothing here was run locally (no builds on the Mac); CI runs it.

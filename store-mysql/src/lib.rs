@@ -4,7 +4,7 @@
 //! THE MYSQL/MARIADB STORE for busbar's `kind: store` plugin family, on the MIN-3 SDK (`busbar-plugin-abi`). The
 //! store is a driver: it speaks the MySQL client protocol over the host's connection Needs and runs the neutral
 //! primitives (`read`, `scan`, `commit`, `clock`, `info`); domain records, arithmetic, claims, credentials and
-//! retention belong to core. This crate is the LOGIC and its header ([`PLUGIN`], from `plugin!`); the dropped-in
+//! retention belong to core. This crate is the LOGIC and its header ([`PLUGIN`], from `typed_plugin!`); the dropped-in
 //! `cdylib` is the sibling `busbar-store-mysql-plugin` crate, which exports the same header as `busbar_plugin`
 //! (`export!`).
 
@@ -17,7 +17,7 @@ mod door;
 /// `read`, `scan`, `commit` and `clock` over InnoDB.
 mod engine;
 /// This store's own upgrade from 1.5.5 (MIGRATE-ON-BOOT §5): the data step.
-pub(crate) mod migrate;
+mod migrate;
 /// The `mysql://` URL.
 mod opts;
 /// The native tables, their marker and its admission.
@@ -30,7 +30,7 @@ mod sql;
 mod wire;
 
 /// The package name the data-step report names.
-pub(crate) const NAME: &str = "busbar-store-mysql";
+const NAME: &str = "busbar-store-mysql";
 
 pub use door::{MysqlStore, PLUGIN};
 

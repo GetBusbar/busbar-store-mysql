@@ -52,7 +52,7 @@ pub(crate) struct Facts {
 }
 
 /// The fixed size of the encoded facts (the `facts BINARY(64)` column).
-pub(crate) const FACTS_SIZE: usize = 64;
+const FACTS_SIZE: usize = 64;
 const PREFIX: [u8; 8] = [b'B', b'S', b'P', b'4', 1, 0, 0, 0];
 /// The durability byte: acknowledged on authoritative local storage (`DUR_LOCAL`).
 const DURABLE_LOCAL: u8 = 1;
@@ -222,7 +222,7 @@ pub(crate) async fn inspect_current(conn: &mut Conn) -> Result<Facts> {
 }
 
 /// One native table is the table this store created, column for column and index for index.
-pub(crate) async fn verify(conn: &mut Conn, table: &str) -> Result<()> {
+async fn verify(conn: &mut Conn, table: &str) -> Result<()> {
     let engine: Option<String> = conn
         .exec_first(
             "SELECT ENGINE FROM information_schema.tables WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND TABLE_TYPE='BASE TABLE'",
@@ -238,10 +238,12 @@ pub(crate) async fn verify(conn: &mut Conn, table: &str) -> Result<()> {
             (table,),
         )
         .await?;
-    if constraints != vec![("PRIMARY".to_owned(), "PRIMARY KEY".to_owned())] {
-        return Err(refuse(
-            "a native table carries a constraint this store did not create",
-        ));
+    let bad_constraint = || refuse("a native table carries a constraint this store did not create");
+    let [(name, kind)] = constraints.as_slice() else {
+        return Err(bad_constraint());
+    };
+    if name != "PRIMARY" || kind != "PRIMARY KEY" {
+        return Err(bad_constraint());
     }
     let columns: Vec<(String, String, String, String, Option<String>, String)> = conn
         .exec(
@@ -444,5 +446,345 @@ mod tests {
             ),
             ([1; 16], [2; 16], [3; 16], 3)
         );
+    }
+
+    struct NoopCrypto;
+    impl crate::wire::Crypto for NoopCrypto {
+        fn digest(
+            &self,
+            _: busbar_plugin_sdk::host::Hash,
+            _: &[u8],
+        ) -> Result<busbar_plugin_sdk::secure::SecureVec> {
+            Ok(busbar_plugin_sdk::secure::SecureVec::new())
+        }
+        fn rsa_oaep_sha1(&self, _: &[u8], _: &[u8]) -> Result<Vec<u8>> {
+            Ok(Vec::new())
+        }
+        fn random(&self, _: &mut [u8]) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    fn pkt(seq: u8, payload: &[u8]) -> Vec<u8> {
+        let len = u32::try_from(payload.len())
+            .expect("small packet")
+            .to_le_bytes();
+        let mut out = Vec::with_capacity(4 + payload.len());
+        out.extend_from_slice(&[len[0], len[1], len[2], seq]);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn col_def(ty: u8) -> [u8; 22] {
+        [
+            3, b'd', b'e', b'f', 0, 0, 0, 0, 0, 0x0c, 45, 0, 0, 0, 0, 0, ty, 0, 0, 0, 0, 0,
+        ]
+    }
+
+    fn result_set(col_types: &[u8], rows: &[&[Option<&[u8]>]]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut seq = 1u8;
+        out.extend_from_slice(&pkt(seq, &[u8::try_from(col_types.len()).unwrap()]));
+        seq = seq.wrapping_add(1);
+        for &ty in col_types {
+            out.extend_from_slice(&pkt(seq, &col_def(ty)));
+            seq = seq.wrapping_add(1);
+        }
+        out.extend_from_slice(&pkt(seq, &[0xfe, 0, 0, 2, 0]));
+        seq = seq.wrapping_add(1);
+        for row in rows {
+            let mut body = Vec::new();
+            for cell in *row {
+                match cell {
+                    None => body.push(0xfb),
+                    Some(bytes) => {
+                        body.push(u8::try_from(bytes.len()).expect("small cell"));
+                        body.extend_from_slice(bytes);
+                    }
+                }
+            }
+            out.extend_from_slice(&pkt(seq, &body));
+            seq = seq.wrapping_add(1);
+        }
+        out.extend_from_slice(&pkt(seq, &[0xfe, 0, 0, 2, 0]));
+        out
+    }
+
+    fn valid_table_responses(table: &str) -> [Vec<u8>; 4] {
+        let cols: &[(&str, &str, &str)] = match table {
+            META => &[
+                ("k", "binary(1)", "PRI"),
+                ("facts", "binary(64)", ""),
+                ("ready", "binary(1)", ""),
+            ],
+            RECORDS => &[
+                ("namespace", "binary(16)", "PRI"),
+                ("address_hash", "binary(32)", "PRI"),
+                ("raw_key", "longblob", ""),
+                ("value", "longblob", ""),
+            ],
+            SLOTS => &[
+                ("writer", "binary(16)", "PRI"),
+                ("slot", "int unsigned", "PRI"),
+                ("seq", "bigint unsigned", ""),
+                ("fp", "binary(32)", ""),
+                ("verdict", "tinyint unsigned", ""),
+                ("observed", "bigint", ""),
+            ],
+            _ => &[("ns", "binary(16)", "PRI")],
+        };
+        let pk: &[&str] = match table {
+            META => &["k"],
+            RECORDS => &["namespace", "address_hash"],
+            LOCKS => &["ns"],
+            _ => &["writer", "slot"],
+        };
+        let engine = result_set(&[253], &[&[Some(b"InnoDB")]]);
+        let constraints = result_set(&[253, 253], &[&[Some(b"PRIMARY"), Some(b"PRIMARY KEY")]]);
+        let col_rows: Vec<[Option<&[u8]>; 6]> = cols
+            .iter()
+            .map(|(n, t, k)| {
+                [
+                    Some(n.as_bytes()),
+                    Some(t.as_bytes()),
+                    Some(b"NO"),
+                    Some(k.as_bytes()),
+                    None,
+                    Some(b""),
+                ]
+            })
+            .collect();
+        let col_refs: Vec<&[Option<&[u8]>]> = col_rows.iter().map(|r| r.as_slice()).collect();
+        let columns = result_set(&[253, 253, 253, 253, 253, 253], &col_refs);
+        let idx_seqs: Vec<String> = (1..=pk.len()).map(|i| i.to_string()).collect();
+        let idx_rows: Vec<[Option<&[u8]>; 6]> = pk
+            .iter()
+            .zip(&idx_seqs)
+            .map(|(col, seq)| {
+                [
+                    Some(b"PRIMARY".as_slice()),
+                    Some(b"0".as_slice()),
+                    Some(seq.as_bytes()),
+                    Some(col.as_bytes()),
+                    None,
+                    Some(b"BTREE".as_slice()),
+                ]
+            })
+            .collect();
+        let idx_refs: Vec<&[Option<&[u8]>]> = idx_rows.iter().map(|r| r.as_slice()).collect();
+        let indexes = result_set(&[253, 8, 8, 253, 8, 253], &idx_refs);
+        [engine, constraints, columns, indexes]
+    }
+
+    fn run_scripted<F, Fut, T>(responses: impl IntoIterator<Item = Vec<u8>>, f: F) -> T
+    where
+        F: FnOnce(Conn) -> Fut,
+        Fut: std::future::Future<Output = T>,
+    {
+        let responses: Vec<Vec<u8>> = responses.into_iter().collect();
+        use mysql_common::constants::CapabilityFlags;
+        use std::io::{Read, Write};
+        let caps = CapabilityFlags::CLIENT_PROTOCOL_41
+            | CapabilityFlags::CLIENT_SECURE_CONNECTION
+            | CapabilityFlags::CLIENT_PLUGIN_AUTH;
+        let bits = caps.bits();
+        let mut hs = vec![10];
+        hs.extend_from_slice(b"8.0.36\0");
+        hs.extend_from_slice(&1u32.to_le_bytes());
+        hs.extend_from_slice(&[1u8; 8]);
+        hs.push(0);
+        hs.extend_from_slice(&(bits as u16).to_le_bytes());
+        hs.push(45);
+        hs.extend_from_slice(&2u16.to_le_bytes());
+        hs.extend_from_slice(&((bits >> 16) as u16).to_le_bytes());
+        hs.push(21);
+        hs.extend_from_slice(&[0u8; 10]);
+        hs.extend_from_slice(&[2u8; 12]);
+        hs.push(0);
+        hs.extend_from_slice(b"mysql_native_password\0");
+
+        let read_pkt = |s: &mut std::net::TcpStream| -> bool {
+            let mut hdr = [0u8; 4];
+            if s.read_exact(&mut hdr).is_err() {
+                return false;
+            }
+            let len = usize::from(hdr[0]) | usize::from(hdr[1]) << 8 | usize::from(hdr[2]) << 16;
+            let mut body = vec![0u8; len];
+            s.read_exact(&mut body).is_ok()
+        };
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.write_all(&pkt(0, &hs)).unwrap();
+            assert!(read_pkt(&mut socket));
+            socket
+                .write_all(&pkt(2, &[0x00, 0, 0, 0x02, 0x00, 0, 0]))
+                .unwrap();
+            assert!(read_pkt(&mut socket));
+            socket
+                .write_all(&pkt(1, &[0x00, 0, 0, 0x02, 0x00, 0, 0]))
+                .unwrap();
+            for resp in responses {
+                if !read_pkt(&mut socket) {
+                    break;
+                }
+                let _ = socket.write_all(&resp);
+            }
+        });
+        let opts = crate::opts::Opts::parse(&format!(
+            "mysql://u@127.0.0.1:{}/d?ssl-mode=DISABLED",
+            addr.port()
+        ))
+        .unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let out = runtime.block_on(async {
+            let stream = std::net::TcpStream::connect(addr).unwrap();
+            let conn = Conn::open_socket(&NoopCrypto, &opts, stream).await.unwrap();
+            f(conn).await
+        });
+        server.join().unwrap();
+        out
+    }
+
+    fn config_err<T>(res: Result<T>) -> String {
+        match res {
+            Err(Error::Verdict(fail)) => {
+                assert_eq!(fail.code(), refused::R_CONFIG);
+                fail.text().to_owned()
+            }
+            Err(other) => panic!("expected CONFIG verdict, got {other:?}"),
+            Ok(_) => panic!("expected refusal"),
+        }
+    }
+
+    #[test]
+    fn verify_refuses_tampered_engine_constraints_columns_and_indexes() {
+        let non_innodb = [result_set(&[253], &[&[Some(b"MyISAM")]])];
+        let text = config_err(run_scripted(non_innodb, |mut c| async move {
+            verify(&mut c, LOCKS).await
+        }));
+        assert!(text.contains("not InnoDB"), "{text}");
+
+        let mut extra_constraint = valid_table_responses(LOCKS);
+        extra_constraint[1] = result_set(
+            &[253, 253],
+            &[
+                &[Some(b"PRIMARY"), Some(b"PRIMARY KEY")],
+                &[Some(b"uq"), Some(b"UNIQUE")],
+            ],
+        );
+        let text = config_err(run_scripted(extra_constraint, |mut c| async move {
+            verify(&mut c, LOCKS).await
+        }));
+        assert!(text.contains("constraint"), "{text}");
+
+        let mut nullable_col = valid_table_responses(LOCKS);
+        nullable_col[2] = result_set(
+            &[253, 253, 253, 253, 253, 253],
+            &[&[
+                Some(b"ns"),
+                Some(b"binary(16)"),
+                Some(b"YES"),
+                Some(b"PRI"),
+                None,
+                Some(b""),
+            ]],
+        );
+        let text = config_err(run_scripted(nullable_col, |mut c| async move {
+            verify(&mut c, LOCKS).await
+        }));
+        assert!(text.contains("columns"), "{text}");
+
+        let mut bad_idx = valid_table_responses(LOCKS);
+        bad_idx[3] = result_set(
+            &[253, 8, 8, 253, 8, 253],
+            &[&[
+                Some(b"PRIMARY"),
+                Some(b"0"),
+                Some(b"1"),
+                Some(b"ns"),
+                Some(b"4"),
+                Some(b"HASH"),
+            ]],
+        );
+        let text = config_err(run_scripted(bad_idx, |mut c| async move {
+            verify(&mut c, LOCKS).await
+        }));
+        assert!(text.contains("indexes"), "{text}");
+    }
+
+    #[test]
+    fn inspect_current_admits_valid_marker_and_refuses_tampered_markers() {
+        let valid_tables: Vec<Vec<u8>> = NATIVE_TABLES
+            .iter()
+            .flat_map(|t| valid_table_responses(t))
+            .collect();
+        let facts = Facts {
+            dataset: [1; 16],
+            atomic_domain: [2; 16],
+            clock_authority: [3; 16],
+            physical_version: PHYSICAL_VERSION,
+        };
+        let encoded = facts.encode().unwrap();
+
+        let mut ok_resps = valid_tables.clone();
+        ok_resps.push(result_set(
+            &[253, 253, 253],
+            &[&[Some(&[1]), Some(&encoded), Some(&[1])]],
+        ));
+        let got = run_scripted(
+            ok_resps,
+            |mut c| async move { inspect_current(&mut c).await },
+        )
+        .unwrap();
+        assert_eq!(got, facts);
+
+        let mut empty_meta = valid_tables.clone();
+        empty_meta.push(result_set(&[253, 253, 253], &[]));
+        let text = config_err(run_scripted(empty_meta, |mut c| async move {
+            inspect_current(&mut c).await
+        }));
+        assert!(text.contains("exactly one row"), "{text}");
+
+        let mut incomplete = valid_tables.clone();
+        incomplete.push(result_set(
+            &[253, 253, 253],
+            &[&[Some(&[1]), Some(&encoded), Some(&[0])]],
+        ));
+        let text = config_err(run_scripted(incomplete, |mut c| async move {
+            inspect_current(&mut c).await
+        }));
+        assert!(text.contains("not complete"), "{text}");
+
+        let mut corrupt_facts = valid_tables.clone();
+        corrupt_facts.push(result_set(
+            &[253, 253, 253],
+            &[&[Some(&[1]), Some(&[0xff; 64]), Some(&[1])]],
+        ));
+        let text = config_err(run_scripted(corrupt_facts, |mut c| async move {
+            inspect_current(&mut c).await
+        }));
+        assert!(text.contains("cannot be read"), "{text}");
+
+        let wrong_ver = Facts {
+            physical_version: PHYSICAL_VERSION + 1,
+            ..facts
+        }
+        .encode()
+        .unwrap();
+        let mut bad_ver = valid_tables;
+        bad_ver.push(result_set(
+            &[253, 253, 253],
+            &[&[Some(&[1]), Some(&wrong_ver), Some(&[1])]],
+        ));
+        let text = config_err(run_scripted(bad_ver, |mut c| async move {
+            inspect_current(&mut c).await
+        }));
+        assert!(text.contains("physical version"), "{text}");
     }
 }
