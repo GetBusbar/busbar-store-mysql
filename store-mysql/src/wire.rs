@@ -537,6 +537,27 @@ pub(crate) fn wipe_value(value: &mut Value) {
     }
 }
 
+/// A MySQL byte column adopted into SDK wiping custody as each row converts, so a conversion
+/// error on a later row wipes every previously converted row on drop.
+#[repr(transparent)]
+pub(crate) struct SecureBytes(pub(crate) SecureVec);
+
+impl From<Vec<u8>> for SecureBytes {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self(SecureVec::from(bytes))
+    }
+}
+
+impl From<SecureBytes> for SecureVec {
+    fn from(bytes: SecureBytes) -> Self {
+        bytes.0
+    }
+}
+
+impl mysql_common::value::convert::FromValue for SecureBytes {
+    type Intermediate = Vec<u8>;
+}
+
 /// Raw byte fields retain their original allocations and enter SDK wiping custody on drop.
 struct RawValues(Vec<Option<Value>>);
 impl Drop for RawValues {

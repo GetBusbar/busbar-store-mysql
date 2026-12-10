@@ -14,7 +14,9 @@
 
 use crate::cells::{self, table, Cell};
 use crate::schema::{self, Facts};
-use crate::wire::{wipe_value, Conn, Crypto, Error as Wire, Params, RawRows, Row, Value};
+use crate::wire::{
+    wipe_value, Conn, Crypto, Error as Wire, Params, RawRows, Row, SecureBytes, Value,
+};
 use busbar_plugin_sdk::fail::{failed, refused, Fail};
 use busbar_plugin_sdk::host::Hash;
 use busbar_plugin_sdk::secure::SecureVec;
@@ -1051,6 +1053,16 @@ impl Pass<'_> {
         if self.write && SKIP.with(|s| s.replace(false)) {
             return Ok(());
         }
+        if !crate::engine::scan_row_fits(key.len(), value.len()) {
+            let suffix = if self.write {
+                "nothing further was written"
+            } else {
+                "nothing was written"
+            };
+            return Err(format!(
+                "UNKNOWN: a 1.5.5 row exceeds the scan reply limit; {suffix}"
+            ));
+        }
         // A head is no record of its own: SUMMARY counts tags 1..=LAST, never heads.
         match self.emitted.get_mut(usize::from(key[0])) {
             Some(n) => *n += 1,
@@ -1342,7 +1354,7 @@ async fn verify(
                 Params::Positional(vec![ns, Value::Bytes(last.clone())]),
             ),
         };
-        let page: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = c
+        let page: Vec<(Vec<u8>, SecureBytes, SecureBytes)> = c
             .exec(
                 format!(
                     "SELECT address_hash, raw_key, value FROM busbar_v4_records \

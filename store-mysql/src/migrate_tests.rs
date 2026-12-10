@@ -1281,3 +1281,101 @@ fn a_listed_session_escapes_the_servers_text() {
         "{line:?}"
     );
 }
+
+#[test]
+fn pass_emit_refuses_oversized_row_exceeding_scan_reply_with_continuation() {
+    use busbar_plugin_sdk::secure::SecureVec;
+    use busbar_plugin_sdk::typed::store::{self as wire, room};
+    use std::io::{Read, Write};
+
+    fn packet(seq: u8, payload: &[u8]) -> Vec<u8> {
+        let len = u32::try_from(payload.len()).unwrap().to_le_bytes();
+        let mut out = Vec::with_capacity(4 + payload.len());
+        out.extend_from_slice(&[len[0], len[1], len[2], seq]);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn read_packet(stream: &mut std::net::TcpStream) -> Option<(u8, Vec<u8>)> {
+        let mut hdr = [0u8; 4];
+        stream.read_exact(&mut hdr).ok()?;
+        let len = usize::from(hdr[0]) | usize::from(hdr[1]) << 8 | usize::from(hdr[2]) << 16;
+        let mut body = vec![0u8; len];
+        stream.read_exact(&mut body).ok()?;
+        Some((hdr[3], body))
+    }
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        let caps: u32 = 0x0000_0200 | 0x0000_8000 | 0x0008_0000;
+        let mut greet = Vec::new();
+        greet.push(10);
+        greet.extend_from_slice(b"8.0.36\0");
+        greet.extend_from_slice(&1u32.to_le_bytes());
+        greet.extend_from_slice(&[1u8; 8]);
+        greet.push(0);
+        greet.extend_from_slice(&(caps as u16).to_le_bytes());
+        greet.push(45);
+        greet.extend_from_slice(&2u16.to_le_bytes());
+        greet.extend_from_slice(&((caps >> 16) as u16).to_le_bytes());
+        greet.push(21);
+        greet.extend_from_slice(&[0u8; 10]);
+        greet.extend_from_slice(&[2u8; 12]);
+        greet.push(0);
+        greet.extend_from_slice(b"mysql_native_password\0");
+        sock.write_all(&packet(0, &greet)).unwrap();
+        let _ = read_packet(&mut sock).unwrap();
+        sock.write_all(&packet(2, &[0x00, 0, 0, 0x02, 0x00, 0, 0]))
+            .unwrap();
+        // INIT_BATCH
+        let _ = read_packet(&mut sock).unwrap();
+        sock.write_all(&packet(1, &[0x00, 0, 0, 0x02, 0x00, 0, 0]))
+            .unwrap();
+        // No INSERT should arrive after write-pass refusal.
+        assert!(
+            read_packet(&mut sock).is_none(),
+            "refused oversized row must not issue an INSERT"
+        );
+    });
+
+    let opts = Opts::parse(&format!(
+        "mysql://u@127.0.0.1:{}/d?ssl-mode=DISABLED",
+        addr.port()
+    ))
+    .unwrap();
+    let key_bytes = vec![super::table::ROW; 48];
+    let done = room(std::mem::size_of::<wire::ScanDone>());
+    let next = room(key_bytes.len());
+    // Fits one row without NEXT, but overflows once NEXT continuation space is included.
+    let val_len = crate::engine::REPLY_BYTES
+        - done
+        - 8
+        - std::mem::size_of::<wire::RowRec>()
+        - key_bytes.len();
+    let row = room(std::mem::size_of::<wire::RowRec>() + key_bytes.len() + val_len);
+    assert!(done + row <= crate::engine::REPLY_BYTES);
+    assert!(done + row + next > crate::engine::REPLY_BYTES);
+
+    run(async {
+        let stream = std::net::TcpStream::connect(addr).unwrap();
+        let mut conn = Conn::open_socket(&LocalCrypto, &opts, stream)
+            .await
+            .unwrap();
+        for write in [false, true] {
+            let mut pass = super::Pass::new(&LocalCrypto, write, 0);
+            let err = pass
+                .emit(
+                    &mut conn,
+                    SecureVec::from(key_bytes.as_slice()),
+                    SecureVec::from(vec![b'x'; val_len]),
+                )
+                .await
+                .expect_err("oversized row must be refused in both passes");
+            assert!(err.starts_with("UNKNOWN:"), "write={write}: {err}");
+        }
+        drop(conn);
+    });
+    server.join().unwrap();
+}
