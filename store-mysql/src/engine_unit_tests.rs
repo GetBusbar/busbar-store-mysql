@@ -480,3 +480,219 @@ pub(crate) fn decode_dataset(req: &[u8], budget: usize) -> Result<[u8; 16]> {
     admit(req.len(), budget)?;
     req.try_into().map_err(|_| Bad::Dataset.fail())
 }
+
+#[test]
+fn scan_reuses_verified_address_hashes_when_fetching_values() {
+    use busbar_plugin_sdk::host::Hash;
+    use sha2::Digest as _;
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingCrypto {
+        sha256: AtomicUsize,
+    }
+    impl Crypto for CountingCrypto {
+        fn digest(&self, hash: Hash, data: &[u8]) -> crate::wire::Result<SecureVec> {
+            match hash {
+                Hash::Sha256 => {
+                    self.sha256.fetch_add(1, Ordering::Relaxed);
+                    Ok(SecureVec::from(sha2::Sha256::digest(data).to_vec()))
+                }
+                _ => panic!("unexpected hash {hash:?}"),
+            }
+        }
+        fn rsa_oaep_sha1(&self, _: &[u8], _: &[u8]) -> crate::wire::Result<Vec<u8>> {
+            panic!("unexpected rsa")
+        }
+        fn random(&self, buf: &mut [u8]) -> crate::wire::Result<()> {
+            buf.fill(1);
+            Ok(())
+        }
+    }
+
+    fn pkt(seq: u8, payload: &[u8]) -> Vec<u8> {
+        let len = u32::try_from(payload.len()).unwrap().to_le_bytes();
+        let mut out = Vec::with_capacity(4 + payload.len());
+        out.extend_from_slice(&[len[0], len[1], len[2], seq]);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn read_pkt(stream: &mut std::net::TcpStream) -> Option<(u8, Vec<u8>)> {
+        let mut hdr = [0u8; 4];
+        stream.read_exact(&mut hdr).ok()?;
+        let len = usize::from(hdr[0]) | usize::from(hdr[1]) << 8 | usize::from(hdr[2]) << 16;
+        let mut body = vec![0u8; len];
+        stream.read_exact(&mut body).ok()?;
+        Some((hdr[3], body))
+    }
+
+    fn col_def(col_type: u8) -> Vec<u8> {
+        vec![
+            3, b'd', b'e', b'f', 0, 0, 0, 0, 0, 0x0c, 63, 0, 0, 0, 0, 0, col_type, 0, 0, 0, 0, 0,
+        ]
+    }
+
+    fn text_row(fields: &[Option<&[u8]>]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for f in fields {
+            match f {
+                None => out.push(0xfb),
+                Some(b) => {
+                    assert!(b.len() < 251);
+                    out.push(b.len() as u8);
+                    out.extend_from_slice(b);
+                }
+            }
+        }
+        out
+    }
+
+    fn send_result(sock: &mut std::net::TcpStream, cols: &[u8], rows: &[Vec<u8>]) {
+        let mut seq = 1u8;
+        sock.write_all(&pkt(seq, &[cols.len() as u8])).unwrap();
+        seq += 1;
+        for &c in cols {
+            sock.write_all(&pkt(seq, &col_def(c))).unwrap();
+            seq += 1;
+        }
+        sock.write_all(&pkt(seq, &[0xfe, 0, 0, 0x02, 0])).unwrap();
+        seq += 1;
+        for r in rows {
+            sock.write_all(&pkt(seq, r)).unwrap();
+            seq += 1;
+        }
+        sock.write_all(&pkt(seq, &[0xfe, 0, 0, 0x02, 0])).unwrap();
+    }
+
+    const BLOB: u8 = 0xfc;
+    const LONGLONG: u8 = 0x08;
+
+    let ns = [2u8; 16];
+    let mut entries = vec![
+        (b"k1".to_vec(), b"val-1".to_vec()),
+        (b"k2".to_vec(), b"val-2".to_vec()),
+    ];
+    let mut hashed: Vec<([u8; 32], Vec<u8>, Vec<u8>)> = entries
+        .drain(..)
+        .map(|(k, v)| {
+            let mut cat = ns.to_vec();
+            cat.extend_from_slice(&k);
+            let h: [u8; 32] = sha2::Sha256::digest(&cat).into();
+            (h, k, v)
+        })
+        .collect();
+    hashed.sort_by_key(|(h, _, _)| *h);
+    let server_rows = hashed.clone();
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        let caps: u32 = 0x0000_0200 | 0x0000_8000 | 0x0008_0000;
+        let mut greet = Vec::new();
+        greet.push(10);
+        greet.extend_from_slice(b"8.0.36\0");
+        greet.extend_from_slice(&1u32.to_le_bytes());
+        greet.extend_from_slice(&[1u8; 8]);
+        greet.push(0);
+        greet.extend_from_slice(&(caps as u16).to_le_bytes());
+        greet.push(45);
+        greet.extend_from_slice(&2u16.to_le_bytes());
+        greet.extend_from_slice(&((caps >> 16) as u16).to_le_bytes());
+        greet.push(21);
+        greet.extend_from_slice(&[0u8; 10]);
+        greet.extend_from_slice(&[2u8; 12]);
+        greet.push(0);
+        greet.extend_from_slice(b"mysql_native_password\0");
+        sock.write_all(&pkt(0, &greet)).unwrap();
+        let _ = read_pkt(&mut sock).unwrap();
+        sock.write_all(&pkt(2, &[0x00, 0, 0, 0x02, 0x00, 0, 0]))
+            .unwrap();
+        // INIT_BATCH, SET ISOLATION, START TRANSACTION
+        for _ in 0..3 {
+            let _ = read_pkt(&mut sock).unwrap();
+            sock.write_all(&pkt(1, &[0x00, 0, 0, 0x02, 0x00, 0, 0]))
+                .unwrap();
+        }
+        // generation lookup -> 0 rows
+        let _ = read_pkt(&mut sock).unwrap();
+        send_result(&mut sock, &[BLOB, BLOB], &[]);
+        // scan_key_batch 1 lengths
+        let _ = read_pkt(&mut sock).unwrap();
+        let len_rows: Vec<Vec<u8>> = server_rows
+            .iter()
+            .map(|(h, k, v)| {
+                let kl = k.len().to_string();
+                let vl = v.len().to_string();
+                text_row(&[Some(h.as_slice()), Some(kl.as_bytes()), Some(vl.as_bytes())])
+            })
+            .collect();
+        send_result(&mut sock, &[BLOB, LONGLONG, LONGLONG], &len_rows);
+        // scan_key_batch 1 keys
+        let _ = read_pkt(&mut sock).unwrap();
+        let key_rows: Vec<Vec<u8>> = server_rows
+            .iter()
+            .map(|(h, k, _)| text_row(&[Some(h.as_slice()), Some(k.as_slice())]))
+            .collect();
+        send_result(&mut sock, &[BLOB, BLOB], &key_rows);
+        // scan_key_batch 2 lengths -> 0 rows
+        let _ = read_pkt(&mut sock).unwrap();
+        send_result(&mut sock, &[BLOB, LONGLONG, LONGLONG], &[]);
+        // value fetch
+        let _ = read_pkt(&mut sock).unwrap();
+        let val_rows: Vec<Vec<u8>> = server_rows
+            .iter()
+            .map(|(_, k, v)| text_row(&[Some(k.as_slice()), Some(v.as_slice())]))
+            .collect();
+        send_result(&mut sock, &[BLOB, BLOB], &val_rows);
+        // COMMIT
+        let _ = read_pkt(&mut sock).unwrap();
+        sock.write_all(&pkt(1, &[0x00, 0, 0, 0x02, 0x00, 0, 0]))
+            .unwrap();
+    });
+
+    let opts = crate::opts::Opts::parse(&format!(
+        "mysql://u@127.0.0.1:{}/d?ssl-mode=DISABLED",
+        addr.port()
+    ))
+    .unwrap();
+    let crypto = CountingCrypto {
+        sha256: AtomicUsize::new(0),
+    };
+    let facts = Facts {
+        dataset: [1; 16],
+        atomic_domain: [2; 16],
+        clock_authority: [3; 16],
+        physical_version: crate::schema::PHYSICAL_VERSION,
+    };
+    let req = ScanReq {
+        dataset: [1; 16],
+        namespace: ns,
+        prefix: SecureVec::new(),
+        after: None,
+        pinned: false,
+        allow_change: true,
+        generation: 0,
+        max_rows: 10,
+        max_bytes: 1024,
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let stream = std::net::TcpStream::connect(addr).unwrap();
+        let mut conn = Conn::open_socket(&crypto, &opts, stream).await.unwrap();
+        let mut out = Rows::new();
+        scan(&mut conn, &crypto, &facts, &req, &mut out)
+            .await
+            .expect("scan succeeds");
+        assert_eq!(
+            crypto.sha256.load(Ordering::Relaxed),
+            1 + 2,
+            "generation (1) + check_key per row (2), with no redundant re-hash during value fetch"
+        );
+    });
+    server.join().unwrap();
+}
