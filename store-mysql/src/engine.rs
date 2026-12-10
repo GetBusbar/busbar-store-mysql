@@ -38,6 +38,9 @@ pub(crate) const REPLY_BYTES: usize = 16 * 1024 * 1024;
 /// The byte target of one key batch (only changes batching: a larger first key is still fetched).
 const BATCH_BYTES: u64 = 8 * 1024 * 1024;
 
+/// Per-row metadata allowance when sizing key/value SQL fetch batches against [`BATCH_BYTES`].
+const BATCH_ROW_OVERHEAD: u64 = 256;
+
 const READ_COMMITTED: &str = "SET TRANSACTION ISOLATION LEVEL READ COMMITTED";
 const LOCK_X: &str = "INSERT INTO busbar_v4_locks VALUES(?) ON DUPLICATE KEY UPDATE ns=ns";
 const LOCK_S: &str = "SELECT ns FROM busbar_v4_locks WHERE ns=? LOCK IN SHARE MODE";
@@ -57,6 +60,10 @@ const CLOCK: &str = "SELECT TIMESTAMPDIFF(SECOND,'1970-01-01 00:00:00',UTC_TIMES
 const LENGTHS: [&str; 2] = [
     "SELECT address_hash,OCTET_LENGTH(raw_key) FROM busbar_v4_records WHERE namespace=? ORDER BY address_hash LIMIT ",
     "SELECT address_hash,OCTET_LENGTH(raw_key) FROM busbar_v4_records WHERE namespace=? AND address_hash>? ORDER BY address_hash LIMIT ",
+];
+const SCAN_LENGTHS: [&str; 2] = [
+    "SELECT address_hash,OCTET_LENGTH(raw_key),OCTET_LENGTH(value) FROM busbar_v4_records WHERE namespace=? ORDER BY address_hash LIMIT ",
+    "SELECT address_hash,OCTET_LENGTH(raw_key),OCTET_LENGTH(value) FROM busbar_v4_records WHERE namespace=? AND address_hash>? ORDER BY address_hash LIMIT ",
 ];
 const KEYS: [&str; 2] = [
     "SELECT address_hash,raw_key FROM busbar_v4_records WHERE namespace=? ORDER BY address_hash LIMIT ",
@@ -185,7 +192,7 @@ impl ScanReq {
 }
 
 /// One decoded FENCE or PREDICATE.
-pub(crate) struct Cond {
+struct Cond {
     ns: [u8; 16],
     tag: u32,
     key: SecureVec,
@@ -193,7 +200,7 @@ pub(crate) struct Cond {
 }
 
 /// One decoded MUTATION.
-pub(crate) struct Mutn {
+struct Mutn {
     ns: [u8; 16],
     tag: u32,
     key: SecureVec,
@@ -441,6 +448,74 @@ async fn condition_holds(conn: &mut Conn, crypto: &dyn Crypto, c: &Cond) -> Resu
     Ok(slot::holds(c.tag, &c.expected, current.as_deref()))
 }
 
+trait ExpectedLength {
+    fn digest(&self) -> &[u8];
+    fn key_len(&self) -> u64;
+}
+
+impl ExpectedLength for (Vec<u8>, u64) {
+    fn digest(&self) -> &[u8] {
+        &self.0
+    }
+    fn key_len(&self) -> u64 {
+        self.1
+    }
+}
+
+impl ExpectedLength for (Vec<u8>, u64, u64) {
+    fn digest(&self) -> &[u8] {
+        &self.0
+    }
+    fn key_len(&self) -> u64 {
+        self.1
+    }
+}
+
+fn batch_params(namespace: &[u8; 16], after: Option<&[u8]>) -> Params {
+    let mut values = Vec::with_capacity(1 + usize::from(after.is_some()));
+    values.push(Value::Bytes(namespace.to_vec()));
+    if let Some(cursor) = after {
+        values.push(Value::Bytes(cursor.to_vec()));
+    }
+    Params::Positional(values)
+}
+
+fn batch_fetch_count<L: ExpectedLength>(lengths: &[L]) -> usize {
+    let (mut fetch, mut size) = (0usize, 0u64);
+    for entry in lengths {
+        let next = size
+            .saturating_add(entry.key_len())
+            .saturating_add(BATCH_ROW_OVERHEAD);
+        if fetch != 0 && next > BATCH_BYTES {
+            break;
+        }
+        fetch += 1;
+        size = next;
+    }
+    fetch
+}
+
+async fn fetch_batch_keys(
+    conn: &mut Conn,
+    namespace: &[u8; 16],
+    after: Option<&[u8]>,
+    fetch: usize,
+) -> Result<Vec<(Vec<u8>, SecureVec)>> {
+    let at = usize::from(after.is_some());
+    let rows: Vec<(Vec<u8>, Vec<u8>)> = conn
+        .exec(
+            key_statement(KEYS[at], fetch),
+            batch_params(namespace, after),
+        )
+        .await
+        .map_err(db)?;
+    // Stored keys enter wiping custody before anything is checked.
+    Ok(rows
+        .into_iter()
+        .map(|(digest, key)| (digest, SecureVec::from(key)))
+        .collect())
+}
+
 /// The next batch of a namespace's keys after the hash `after`, in hash order.
 async fn key_batch(
     conn: &mut Conn,
@@ -448,56 +523,39 @@ async fn key_batch(
     after: Option<&[u8]>,
 ) -> Result<Vec<(Vec<u8>, SecureVec)>> {
     let at = usize::from(after.is_some());
-    let params = || -> Params {
-        let mut values = vec![Value::Bytes(namespace.to_vec())];
-        if let Some(cursor) = after {
-            values.push(Value::Bytes(cursor.to_vec()));
-        }
-        Params::Positional(values)
-    };
     // Inspect only fixed-size hashes and key lengths first, so a batch of individually legal large keys never
     // overflows the response budget. The byte target only changes batching: even a larger first key is fetched.
     let lengths: Vec<(Vec<u8>, u64)> = conn
-        .exec(key_statement(LENGTHS[at], FETCH_ROWS), params())
+        .exec(
+            key_statement(LENGTHS[at], FETCH_ROWS),
+            batch_params(namespace, after),
+        )
         .await
         .map_err(db)?;
-    if lengths.is_empty() {
+    for (_, key_len) in &lengths {
+        check_blob_length(*key_len)?;
+    }
+    let fetch = batch_fetch_count(&lengths);
+    if fetch == 0 {
         return Ok(Vec::new());
     }
-    let (mut fetch, mut size) = (0usize, 0u64);
-    for (_, length) in &lengths {
-        let next = size.saturating_add(*length).saturating_add(256);
-        if fetch != 0 && next > BATCH_BYTES {
-            break;
-        }
-        fetch += 1;
-        size = next;
-    }
-    let rows: Vec<(Vec<u8>, Vec<u8>)> = conn
-        .exec(key_statement(KEYS[at], fetch), params())
-        .await
-        .map_err(db)?;
-    // Stored keys enter wiping custody before anything is checked.
-    let rows: Vec<(Vec<u8>, SecureVec)> = rows
-        .into_iter()
-        .map(|(digest, key)| (digest, SecureVec::from(key)))
-        .collect();
+    let rows = fetch_batch_keys(conn, namespace, after, fetch).await?;
     keys_answer_lengths(&rows, &lengths, fetch)?;
     Ok(rows)
 }
 
 /// The keys answer the `fetch` lengths just listed, row for row: a short or different answer is inconsistent,
 /// never read as the namespace's end.
-fn keys_answer_lengths(
+fn keys_answer_lengths<L: ExpectedLength>(
     rows: &[(Vec<u8>, SecureVec)],
-    lengths: &[(Vec<u8>, u64)],
+    lengths: &[L],
     fetch: usize,
 ) -> Result<()> {
     if rows.len() != fetch
-        || rows
-            .iter()
-            .zip(lengths)
-            .any(|((digest, key), (expected, len))| digest != expected || key.len() as u64 != *len)
+        || lengths.len() < fetch
+        || rows.iter().zip(lengths).any(|((digest, key), entry)| {
+            digest.as_slice() != entry.digest() || key.len() as u64 != entry.key_len()
+        })
     {
         return Err(corrupt());
     }
@@ -730,59 +788,28 @@ async fn scan_key_batch(
     after: Option<&[u8]>,
 ) -> Result<Vec<(Vec<u8>, SecureVec, u64)>> {
     let at = usize::from(after.is_some());
-    let params = || {
-        let mut values = vec![Value::Bytes(namespace.to_vec())];
-        if let Some(cursor) = after {
-            values.push(Value::Bytes(cursor.to_vec()));
-        }
-        Params::Positional(values)
-    };
-    let sql = LENGTHS[at].replace(
-        "OCTET_LENGTH(raw_key)",
-        "OCTET_LENGTH(raw_key),OCTET_LENGTH(value)",
-    );
     let lengths: Vec<(Vec<u8>, u64, u64)> = conn
-        .exec(key_statement(&sql, FETCH_ROWS), params())
+        .exec(
+            key_statement(SCAN_LENGTHS[at], FETCH_ROWS),
+            batch_params(namespace, after),
+        )
         .await
         .map_err(db)?;
     for (_, key_len, value_len) in &lengths {
         check_blob_length(*key_len)?;
         check_blob_length(*value_len)?;
     }
-    let mut fetch = 0;
-    let mut size = 0u64;
-    for (_, length, _) in &lengths {
-        let next = size.saturating_add(*length).saturating_add(256);
-        if fetch != 0 && next > BATCH_BYTES {
-            break;
-        }
-        fetch += 1;
-        size = next;
-    }
+    let fetch = batch_fetch_count(&lengths);
     if fetch == 0 {
         return Ok(Vec::new());
     }
-    let rows: Vec<(Vec<u8>, Vec<u8>)> = conn
-        .exec(key_statement(KEYS[at], fetch), params())
-        .await
-        .map_err(db)?;
-    // Stored keys enter wiping custody before anything is checked.
-    let rows: Vec<(Vec<u8>, SecureVec)> = rows
+    let rows = fetch_batch_keys(conn, namespace, after, fetch).await?;
+    keys_answer_lengths(&rows, &lengths, fetch)?;
+    Ok(rows
         .into_iter()
-        .map(|(digest, key)| (digest, SecureVec::from(key)))
-        .collect();
-    if rows.len() != fetch {
-        return Err(corrupt());
-    }
-    rows.into_iter()
         .zip(lengths)
-        .map(|((digest, key), (expected, len, value_len))| {
-            if digest != expected || key.len() as u64 != len {
-                return Err(corrupt());
-            }
-            Ok((digest, key, value_len))
-        })
-        .collect()
+        .map(|((digest, key), (_, _, value_len))| (digest, key, value_len))
+        .collect())
 }
 
 fn value_batch_end<K: AsRef<[u8]>>(keys: &[(K, u64)], start: usize) -> usize {
@@ -792,7 +819,7 @@ fn value_batch_end<K: AsRef<[u8]>>(keys: &[(K, u64)], start: usize) -> usize {
         let next = bytes
             .saturating_add(key.as_ref().len() as u64)
             .saturating_add(*value_len)
-            .saturating_add(256);
+            .saturating_add(BATCH_ROW_OVERHEAD);
         if end != start && next > BATCH_BYTES {
             break;
         }

@@ -52,7 +52,7 @@ pub(crate) struct Facts {
 }
 
 /// The fixed size of the encoded facts (the `facts BINARY(64)` column).
-pub(crate) const FACTS_SIZE: usize = 64;
+const FACTS_SIZE: usize = 64;
 const PREFIX: [u8; 8] = [b'B', b'S', b'P', b'4', 1, 0, 0, 0];
 /// The durability byte: acknowledged on authoritative local storage (`DUR_LOCAL`).
 const DURABLE_LOCAL: u8 = 1;
@@ -222,7 +222,7 @@ pub(crate) async fn inspect_current(conn: &mut Conn) -> Result<Facts> {
 }
 
 /// One native table is the table this store created, column for column and index for index.
-pub(crate) async fn verify(conn: &mut Conn, table: &str) -> Result<()> {
+async fn verify(conn: &mut Conn, table: &str) -> Result<()> {
     let engine: Option<String> = conn
         .exec_first(
             "SELECT ENGINE FROM information_schema.tables WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND TABLE_TYPE='BASE TABLE'",
@@ -238,10 +238,12 @@ pub(crate) async fn verify(conn: &mut Conn, table: &str) -> Result<()> {
             (table,),
         )
         .await?;
-    if constraints != vec![("PRIMARY".to_owned(), "PRIMARY KEY".to_owned())] {
-        return Err(refuse(
-            "a native table carries a constraint this store did not create",
-        ));
+    let bad_constraint = || refuse("a native table carries a constraint this store did not create");
+    let [(name, kind)] = constraints.as_slice() else {
+        return Err(bad_constraint());
+    };
+    if name != "PRIMARY" || kind != "PRIMARY KEY" {
+        return Err(bad_constraint());
     }
     let columns: Vec<(String, String, String, String, Option<String>, String)> = conn
         .exec(

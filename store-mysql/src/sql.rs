@@ -53,6 +53,84 @@ pub(crate) fn hex_literal_width(len: usize) -> Result<usize, Mismatch> {
         .ok_or(Mismatch::Allocation)
 }
 
+fn value_capacity(value: &Value) -> Result<usize, Mismatch> {
+    match value {
+        Value::NULL => Ok(4),
+        Value::Int(_) | Value::UInt(_) => Ok(20),
+        Value::Bytes(bytes) => hex_literal_len(bytes),
+        _ => Ok(0),
+    }
+}
+
+fn count_unquoted_questions(sql: &str) -> usize {
+    let mut quote: Option<char> = None;
+    let mut count = 0usize;
+    for c in sql.chars() {
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+        } else if matches!(c, '\'' | '"' | '`') {
+            quote = Some(c);
+        } else if c == '?' {
+            count += 1;
+        }
+    }
+    count
+}
+
+fn render_capacity(sql: &str, params: &Params) -> Result<usize, Mismatch> {
+    let mut capacity = sql.len();
+    if matches!(params, Params::Empty) {
+        return Ok(capacity);
+    }
+    let mut quote: Option<char> = None;
+    let mut next = 0usize;
+    let mut chars = sql.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '\'' | '"' | '`' => quote = Some(c),
+            '?' => {
+                if let Params::Positional(values) = params {
+                    if let Some(v) = values.get(next) {
+                        capacity = capacity
+                            .checked_add(value_capacity(v)?.saturating_sub(1))
+                            .ok_or(Mismatch::Allocation)?;
+                    }
+                }
+                next += 1;
+            }
+            ':' if chars.peek().is_some_and(|(_, n)| is_name(*n)) => {
+                let name_start = at + 1;
+                let mut end = name_start;
+                while let Some((i, n)) = chars.peek().copied() {
+                    if !is_name(n) {
+                        break;
+                    }
+                    end = i + n.len_utf8();
+                    chars.next();
+                }
+                if let Params::Named(map) = params {
+                    if let Some(v) = map.get(&sql.as_bytes()[name_start..end]) {
+                        let placeholder_len = end - at;
+                        capacity = capacity
+                            .checked_add(value_capacity(v)?.saturating_sub(placeholder_len))
+                            .ok_or(Mismatch::Allocation)?;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(capacity)
+}
+
 fn hex_literal_len(bytes: &[u8]) -> Result<usize, Mismatch> {
     hex_literal_width(bytes.len())
 }
@@ -92,15 +170,10 @@ struct BoundParams(Params);
 
 impl Drop for BoundParams {
     fn drop(&mut self) {
-        let wipe = |value: &mut Value| {
-            if let Value::Bytes(bytes) = value {
-                drop(SecureVec::from(std::mem::take(bytes)));
-            }
-        };
         match &mut self.0 {
             Params::Empty => {}
-            Params::Positional(values) => values.iter_mut().for_each(wipe),
-            Params::Named(values) => values.values_mut().for_each(wipe),
+            Params::Positional(values) => values.iter_mut().for_each(crate::wire::wipe_value),
+            Params::Named(values) => values.values_mut().for_each(crate::wire::wipe_value),
         }
     }
 }
@@ -113,18 +186,8 @@ pub(crate) fn render_owned(sql: &str, params: Params) -> Result<SecureVec, Misma
 /// Replace every `?` and `:name` outside a quoted run with its literal. A quoted run (`'..'`, `".."` or
 /// `` `..` ``) is copied whole; a doubled quote closes and reopens it, which this scan reads the same way.
 pub(crate) fn render(sql: &str, params: &Params) -> Result<SecureVec, Mismatch> {
-    // A positional byte literal replaces one mark with 2 * len + 3 bytes. Leave
-    // room for the rest of the template before writing a large key or value.
-    let mut capacity = sql.len();
-    if let Params::Positional(values) = params {
-        for value in values {
-            if let Value::Bytes(bytes) = value {
-                capacity = capacity
-                    .checked_add(hex_literal_len(bytes)? - 1)
-                    .ok_or(Mismatch::Allocation)?;
-            }
-        }
-    }
+    // Leave room for every literal expansion before writing a large key or value.
+    let capacity = render_capacity(sql, params)?;
     let mut out = SecureVec::with_capacity(capacity).map_err(|_| Mismatch::Allocation)?;
     let mut quote: Option<char> = None;
     let mut next = 0usize;
@@ -150,14 +213,14 @@ pub(crate) fn render(sql: &str, params: &Params) -> Result<SecureVec, Mismatch> 
                         Some(v) => literal(&mut out, v)?,
                         None => {
                             return Err(Mismatch::Positional {
-                                wanted: sql.matches('?').count(),
+                                wanted: count_unquoted_questions(sql),
                                 given: values.len(),
                             })
                         }
                     },
                     Params::Empty => {
                         return Err(Mismatch::Positional {
-                            wanted: sql.matches('?').count(),
+                            wanted: count_unquoted_questions(sql),
                             given: 0,
                         })
                     }
@@ -184,7 +247,8 @@ pub(crate) fn render(sql: &str, params: &Params) -> Result<SecureVec, Mismatch> 
                         Some(v) => literal(&mut out, v)?,
                         None => return Err(Mismatch::MissingName(name.to_owned())),
                     },
-                    _ => return Err(Mismatch::Mixed),
+                    Params::Empty => return Err(Mismatch::MissingName(name.to_owned())),
+                    Params::Positional(_) => return Err(Mismatch::Mixed),
                 }
             }
             _ => {}

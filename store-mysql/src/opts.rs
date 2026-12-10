@@ -49,8 +49,7 @@ const COMPRESSION: &str = "mysql store: compress is not supported by busbar 1.6'
 const PACKET_RANGE: &str =
     "mysql store: max_allowed_packet must be between 1024 and 1073741824 bytes";
 /// `ssl-mode=PREFERRED` (TRANSPORT-SECURITY-POLICY §5, BUSBAR-3142 in this store's range).
-pub(crate) const PREFERRED_REFUSED: &str =
-    "BUSBAR-3142: ssl-mode=PREFERRED is opportunistic: it falls back \
+const PREFERRED_REFUSED: &str = "BUSBAR-3142: ssl-mode=PREFERRED is opportunistic: it falls back \
      to plaintext without telling anyone, which busbar never does. Set ssl-mode=REQUIRED (busbar \
      verifies the server against advanced.tls), or set ssl-mode=DISABLED and add this line to \
      this instance's block: insecure_transport: { accept: plaintext, reason: \"<why this is \
@@ -111,6 +110,14 @@ fn decoded(s: &str) -> String {
     percent_encoding::percent_decode_str(s)
         .decode_utf8_lossy()
         .into_owned()
+}
+
+fn decoded_checked(s: &str, bad: impl Fn(&'static str) -> OptsError) -> Result<String, OptsError> {
+    let out = decoded(s);
+    if out.contains('\0') {
+        return Err(bad(BAD_VALUE));
+    }
+    Ok(out)
 }
 
 fn hex32(value: &str) -> Option<[u8; 32]> {
@@ -396,8 +403,12 @@ impl Opts {
         let held = held(text);
         let text = std::str::from_utf8(&held).map_err(|_| OptsError(WITHHELD))?;
         let parts = split(text)?;
-        let mut user = Some(parts.user).filter(|u| !u.is_empty()).map(decoded);
         let has_password = !parts.password.is_empty();
+        let bad = |text: &'static str| OptsError(if has_password { WITHHELD } else { text });
+        let mut user = Some(parts.user)
+            .filter(|u| !u.is_empty())
+            .map(|u| decoded_checked(u, bad))
+            .transpose()?;
         let password = if has_password {
             decoded_password(parts.password)
         } else {
@@ -405,7 +416,11 @@ impl Opts {
         };
         let mut host = parts.host;
         let mut port = parts.port.unwrap_or(3306);
-        let mut db_name = parts.db.filter(|d| !d.is_empty()).map(decoded);
+        let mut db_name = parts
+            .db
+            .filter(|d| !d.is_empty())
+            .map(|d| decoded_checked(d, bad))
+            .transpose()?;
         let mut socket: Option<String> = None;
         let mut enable_cleartext_plugin = false;
         let mut rsa_pin = None;
@@ -422,16 +437,36 @@ impl Opts {
             }) {
                 continue;
             }
-            let bad = |text: &'static str| OptsError(if has_password { WITHHELD } else { text });
             match key.as_slice() {
                 b"pass" => return Err(OptsError(WITHHELD)),
-                b"user" => user = Some(lossy(value)),
-                b"host" => host = Some(lossy(value).trim_matches(['[', ']']).to_owned()),
+                b"user" => {
+                    let u = lossy(value);
+                    if u.contains('\0') {
+                        return Err(bad(BAD_VALUE));
+                    }
+                    user = Some(u);
+                }
+                b"host" => {
+                    let raw = std::str::from_utf8(value).map_err(|_| bad(BAD_VALUE))?;
+                    host = Some(opaque_host(raw).map_err(|_| bad(BAD_VALUE))?);
+                }
                 b"port" => port = read(value).ok_or_else(|| bad(BAD_VALUE))?,
                 // An empty path names no socket: refused, never a dial of `unix:` with TLS turned off.
                 b"socket" if value.is_empty() => return Err(bad(BAD_VALUE)),
-                b"socket" => socket = Some(lossy(value)),
-                b"db_name" => db_name = Some(lossy(value)),
+                b"socket" => {
+                    let path = std::str::from_utf8(value).map_err(|_| bad(BAD_VALUE))?;
+                    if path.chars().any(char::is_control) {
+                        return Err(bad(BAD_VALUE));
+                    }
+                    socket = Some(path.to_owned());
+                }
+                b"db_name" => {
+                    let db = lossy(value);
+                    if db.contains('\0') {
+                        return Err(bad(BAD_VALUE));
+                    }
+                    db_name = Some(db);
+                }
                 b"enable_cleartext_plugin" => {
                     enable_cleartext_plugin = read(value).ok_or_else(|| bad(BAD_VALUE))?;
                 }

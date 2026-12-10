@@ -37,19 +37,20 @@ pub(crate) use mysql_common::value::Value;
 use crate::opts::Opts;
 
 /// MySQL duplicate-key error.
-pub(crate) const ER_DUP_ENTRY: u16 = 1062;
+const ER_DUP_ENTRY: u16 = 1062;
 /// ER_LOCK_WAIT_TIMEOUT and ER_LOCK_DEADLOCK: the server asks for a retry; nothing was applied.
 const ER_LOCK_WAIT_TIMEOUT: u16 = 1205;
 const ER_LOCK_DEADLOCK: u16 = 1213;
 
 /// Admission posture, also restored after every connection reset.
-pub(crate) const INIT: [&str; 3] = [
+const INIT: [&str; 4] = [
+    "SET SESSION autocommit = 1",
     "SET SESSION sql_mode = CONCAT(@@sql_mode, ',STRICT_ALL_TABLES')",
     "SET SESSION time_zone = '+00:00'",
     "SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ",
 ];
-/// The same three in one statement; older dialects and managed SQL filters can reject the combined spelling.
-const INIT_BATCH: &str = "SET SESSION sql_mode = CONCAT(@@sql_mode, ',STRICT_ALL_TABLES'), time_zone = '+00:00', transaction_isolation = 'REPEATABLE-READ'";
+/// The same four in one statement; older dialects and managed SQL filters can reject the combined spelling.
+const INIT_BATCH: &str = "SET SESSION autocommit = 1, sql_mode = CONCAT(@@sql_mode, ',STRICT_ALL_TABLES'), time_zone = '+00:00', transaction_isolation = 'REPEATABLE-READ'";
 
 const MAX_COLUMNS: usize = 4096;
 const MAX_RESULT_ROWS: usize = 1_000_000;
@@ -69,8 +70,8 @@ const DEFAULT_MAX_PACKET: u32 = 64 * 1024 * 1024;
 /// Session states kept for pooled connections the host may hand back (§6.1: at least the pooled count; 64 is the
 /// template default).
 const KEPT_MAX: usize = 64;
-/// How many times an open dials again for a pooled connection whose session this store does not hold.
-const REDIAL: usize = 4;
+/// How many stale or untracked pooled connections an open may drain before giving up.
+const POOL_DRAIN: usize = 64;
 
 const COM_QUERY: u8 = 0x03;
 const COM_PING: u8 = 0x0e;
@@ -118,6 +119,8 @@ pub(crate) enum Error {
     MySql(MySqlError),
     /// The server spoke something this client cannot parse.
     Protocol(&'static str),
+    /// A client-side packet, row, or storage limit was exceeded.
+    Limit(&'static str),
     /// A refusal of the operator's configuration, in fixed words.
     Config(&'static str),
     /// A verdict already worded as the plugin answer it is (a refused open, a marker verdict).
@@ -143,6 +146,7 @@ impl Error {
             Error::MySql(e) => Fail::failed_because(failed::F_UPSTREAM, e.to_string())
                 .with_fact(fact::FACT_BACKEND_STATUS, u64::from(e.code)),
             Error::Protocol(text) => Fail::failed_because(failed::F_PROTOCOL, text),
+            Error::Limit(text) => Fail::failed_because(failed::F_LIMIT, text),
             Error::Config(text) => Fail::refused_because(refused::R_CONFIG, text),
             Error::Verdict(fail) => fail,
             Error::Row(ty) => Fail::failed_because(
@@ -162,6 +166,7 @@ impl fmt::Display for Error {
             Error::Io(text) => write!(f, "IoError {{ {text} }}"),
             Error::MySql(e) => write!(f, "MySqlError {{ {e} }}"),
             Error::Protocol(text) => write!(f, "ProtocolError {{ {text} }}"),
+            Error::Limit(text) => write!(f, "LimitError {{ {text} }}"),
             Error::Config(text) => f.write_str(text),
             Error::Verdict(fail) => f.write_str(fail.text()),
             Error::Row(ty) => write!(f, "a row value does not convert to type `{ty}`"),
@@ -226,32 +231,42 @@ fn xor(a: &[u8], b: &[u8]) -> Result<SecureVec> {
     Ok(out)
 }
 
-/// `mysql_native_password`: SHA1(password) XOR SHA1(nonce ++ SHA1(SHA1(password))).
-fn scramble_native(c: &dyn Crypto, password: &[u8], nonce: &[u8]) -> Result<SecureVec> {
+fn scramble(
+    c: &dyn Crypto,
+    hash: Hash,
+    password: &[u8],
+    nonce: &[u8],
+    nonce_first: bool,
+) -> Result<SecureVec> {
     if password.is_empty() {
         return Ok(SecureVec::new());
     }
-    let s1 = c.digest(Hash::Sha1, password)?;
-    let s2 = c.digest(Hash::Sha1, &s1)?;
-    let mut cat = SecureVec::new();
-    cat.extend(nonce).map_err(allocation)?;
-    cat.extend(&s2).map_err(allocation)?;
-    let s3 = c.digest(Hash::Sha1, &cat)?;
+    let s1 = c.digest(hash, password)?;
+    let s2 = c.digest(hash, &s1)?;
+    let total = s2
+        .len()
+        .checked_add(nonce.len())
+        .ok_or_else(|| allocation(busbar_plugin_sdk::secure::Overflow))?;
+    let mut cat = SecureVec::with_capacity(total).map_err(allocation)?;
+    let (first, second) = if nonce_first {
+        (nonce, s2.as_slice())
+    } else {
+        (s2.as_slice(), nonce)
+    };
+    cat.extend(first).map_err(allocation)?;
+    cat.extend(second).map_err(allocation)?;
+    let s3 = c.digest(hash, &cat)?;
     xor(&s1, &s3)
+}
+
+/// `mysql_native_password`: SHA1(password) XOR SHA1(nonce ++ SHA1(SHA1(password))).
+fn scramble_native(c: &dyn Crypto, password: &[u8], nonce: &[u8]) -> Result<SecureVec> {
+    scramble(c, Hash::Sha1, password, nonce, true)
 }
 
 /// `caching_sha2_password`: SHA256(password) XOR SHA256(SHA256(SHA256(password)) ++ nonce).
 fn scramble_sha2(c: &dyn Crypto, password: &[u8], nonce: &[u8]) -> Result<SecureVec> {
-    if password.is_empty() {
-        return Ok(SecureVec::new());
-    }
-    let s1 = c.digest(Hash::Sha256, password)?;
-    let s2 = c.digest(Hash::Sha256, &s1)?;
-    let mut cat = SecureVec::new();
-    cat.extend(&s2).map_err(allocation)?;
-    cat.extend(nonce).map_err(allocation)?;
-    let s3 = c.digest(Hash::Sha256, &cat)?;
-    xor(&s1, &s3)
+    scramble(c, Hash::Sha256, password, nonce, false)
 }
 
 /// The DER SubjectPublicKeyInfo inside a PEM `PUBLIC KEY` block.
@@ -361,6 +376,18 @@ fn lenenc(b: &[u8]) -> Option<(u64, usize)> {
         0xfd => le(3).map(|v| (v, 4)),
         0xfe => le(8).map(|v| (v, 9)),
         _ => None,
+    }
+}
+
+const fn lenenc_size(n: usize) -> usize {
+    if n < 251 {
+        1
+    } else if n < 1 << 16 {
+        3
+    } else if n < 1 << 24 {
+        4
+    } else {
+        9
     }
 }
 
@@ -491,7 +518,7 @@ fn account_result_bytes(current: usize, extra: usize) -> Result<usize> {
     current
         .checked_add(extra)
         .filter(|&total| total <= MAX_RESULT_STORAGE)
-        .ok_or(Error::Protocol(
+        .ok_or(Error::Limit(
             "result metadata or retained row structures over the client's limit",
         ))
 }
@@ -500,7 +527,14 @@ fn retained_row_cost(columns: usize) -> Result<usize> {
     columns
         .checked_mul(std::mem::size_of::<Option<Value>>())
         .and_then(|bytes| bytes.checked_add(std::mem::size_of::<Row>()))
-        .ok_or(Error::Protocol("a result set over the client's limit"))
+        .ok_or(Error::Limit("a result set over the client's limit"))
+}
+
+/// Move a byte value's heap buffer into SDK wiping custody before dropping it.
+pub(crate) fn wipe_value(value: &mut Value) {
+    if let Value::Bytes(bytes) = value {
+        drop(SecureVec::from(std::mem::take(bytes)));
+    }
 }
 
 /// Raw byte fields retain their original allocations and enter SDK wiping custody on drop.
@@ -508,9 +542,7 @@ struct RawValues(Vec<Option<Value>>);
 impl Drop for RawValues {
     fn drop(&mut self) {
         for value in self.0.iter_mut().flatten() {
-            if let Value::Bytes(bytes) = value {
-                drop(SecureVec::from(std::mem::take(bytes)));
-            }
+            wipe_value(value);
         }
     }
 }
@@ -520,7 +552,7 @@ pub(crate) fn wipe_row(row: Row) {
     drop(RawValues(row.unwrap_raw()));
 }
 
-struct RawRows(Vec<Row>);
+pub(crate) struct RawRows(pub(crate) Vec<Row>);
 impl Drop for RawRows {
     fn drop(&mut self) {
         for row in self.0.drain(..) {
@@ -623,7 +655,7 @@ impl Conn {
     /// THE OP'S CONNECTION: a pooled one this store holds the session of (checked with a ping), else a fresh dial
     /// and its handshake, authentication and the `INIT` statements.
     pub(crate) async fn open(cx: Ctx<'static>, opts: &Opts, kept: &Kept) -> Result<Conn> {
-        for _ in 0..REDIAL {
+        for _ in 0..=POOL_DRAIN {
             let tls = if opts.tls {
                 Tls::Inband {
                     sni: &opts.sni,
@@ -851,7 +883,7 @@ impl Conn {
                 let seq = self.inbuf[3];
                 if payload.len().saturating_add(len) > MAX_PAYLOAD {
                     self.broken = true;
-                    return Err(Error::Protocol("a packet over the client's limit"));
+                    return Err(Error::Limit("a packet over the client's limit"));
                 }
                 let end = FRAME_HEADER + len;
                 while self.inbuf.len() < end {
@@ -862,6 +894,12 @@ impl Conn {
                     return Err(Error::Protocol("a packet out of sequence"));
                 }
                 self.seq = self.seq.wrapping_add(1);
+                if payload.is_empty() && len > payload.capacity() {
+                    *payload = SecureVec::with_capacity(len).map_err(|e| {
+                        self.broken = true;
+                        allocation(e)
+                    })?;
+                }
                 payload
                     .extend(&self.inbuf[FRAME_HEADER..end])
                     .map_err(|e| {
@@ -869,6 +907,7 @@ impl Conn {
                         allocation(e)
                     })?;
                 self.inbuf.consume(end);
+                self.inbuf.shrink_when_empty(READ_CHUNK as usize);
                 if len < MAX_FRAME_BODY {
                     break;
                 }
@@ -948,6 +987,12 @@ impl Conn {
             if !server_caps.contains(CapabilityFlags::CLIENT_PROTOCOL_41) {
                 self.broken = true;
                 return Err(Error::Protocol("the server must set CLIENT_PROTOCOL_41"));
+            }
+            if !server_caps.contains(CapabilityFlags::CLIENT_SECURE_CONNECTION) {
+                self.broken = true;
+                return Err(Error::Protocol(
+                    "the server must set CLIENT_SECURE_CONNECTION",
+                ));
             }
             self.sess.caps = server_caps & self.client_flags(opts, server_caps);
             self.sess.status = hs.status_flags();
@@ -1065,43 +1110,87 @@ impl Conn {
 
     async fn write_handshake_response(&mut self, crypto: &dyn Crypto, opts: &Opts) -> Result<()> {
         let response = self.auth_response(crypto, opts, self.sess.plugin, &self.sess.nonce)?;
-        let mut p = SecureVec::new();
+        let auth_len = u8::try_from(response.len())
+            .map_err(|_| allocation(busbar_plugin_sdk::secure::Overflow))?;
+        let user = opts.user.as_deref().unwrap_or_default().as_bytes();
+        let with_db = self
+            .sess
+            .caps
+            .contains(CapabilityFlags::CLIENT_CONNECT_WITH_DB);
+        let db = opts.db_name.as_deref().unwrap_or_default().as_bytes();
+        let with_plugin = self.sess.caps.contains(CapabilityFlags::CLIENT_PLUGIN_AUTH);
+        let plugin = Self::plugin_name(self.sess.plugin);
+        let attrs = if self
+            .sess
+            .caps
+            .contains(CapabilityFlags::CLIENT_CONNECT_ATTRS)
+        {
+            let pairs = [
+                ("_client_name", "busbar-store-mysql"),
+                ("_client_version", env!("CARGO_PKG_VERSION")),
+                ("program_name", "busbar"),
+            ];
+            let attrs_cap: usize = pairs
+                .iter()
+                .map(|(k, v)| lenenc_size(k.len()) + k.len() + lenenc_size(v.len()) + v.len())
+                .sum();
+            let mut buf = SecureVec::with_capacity(attrs_cap).map_err(allocation)?;
+            for (key, value) in pairs {
+                put_lenenc_str(&mut buf, key.as_bytes())?;
+                put_lenenc_str(&mut buf, value.as_bytes())?;
+            }
+            Some(buf)
+        } else {
+            None
+        };
+        let overflow = || allocation(busbar_plugin_sdk::secure::Overflow);
+        let mut total = 32usize
+            .checked_add(user.len())
+            .and_then(|n| n.checked_add(2))
+            .and_then(|n| n.checked_add(response.len()))
+            .ok_or_else(overflow)?;
+        if with_db {
+            total = total
+                .checked_add(db.len())
+                .and_then(|n| n.checked_add(1))
+                .ok_or_else(overflow)?;
+        }
+        if with_plugin {
+            total = total
+                .checked_add(plugin.len())
+                .and_then(|n| n.checked_add(1))
+                .ok_or_else(overflow)?;
+        }
+        if let Some(ref attrs) = attrs {
+            total = total
+                .checked_add(lenenc_size(attrs.len()))
+                .and_then(|n| n.checked_add(attrs.len()))
+                .ok_or_else(overflow)?;
+        }
+        let mut p = SecureVec::with_capacity(total).map_err(allocation)?;
         p.extend(&self.sess.caps.bits().to_le_bytes())
             .map_err(allocation)?;
         p.extend(&Self::max_packet(opts).to_le_bytes())
             .map_err(allocation)?;
         p.push(self.collation()).map_err(allocation)?;
         p.extend(&[0u8; 23]).map_err(allocation)?;
-        p.extend(opts.user.as_deref().unwrap_or_default().as_bytes())
-            .map_err(allocation)?;
+        p.extend(user).map_err(allocation)?;
         p.push(0).map_err(allocation)?;
         // CLIENT_SECURE_CONNECTION: a one-byte length (a scramble is 20 or 32 bytes).
-        p.push(u8::try_from(response.len()).unwrap_or(u8::MAX))
-            .map_err(allocation)?;
+        p.push(auth_len).map_err(allocation)?;
         p.extend(&response).map_err(allocation)?;
-        if self
-            .sess
-            .caps
-            .contains(CapabilityFlags::CLIENT_CONNECT_WITH_DB)
-        {
-            p.extend(opts.db_name.as_deref().unwrap_or_default().as_bytes())
-                .map_err(allocation)?;
+        if with_db {
+            p.extend(db).map_err(allocation)?;
             p.push(0).map_err(allocation)?;
         }
-        p.extend(Self::plugin_name(self.sess.plugin))
-            .map_err(allocation)?;
-        p.push(0).map_err(allocation)?;
-        let mut attrs = SecureVec::new();
-        for (key, value) in [
-            ("_client_name", "busbar-store-mysql"),
-            ("_client_version", env!("CARGO_PKG_VERSION")),
-            ("program_name", "busbar"),
-        ] {
-            put_lenenc_str(&mut attrs, key.as_bytes())?;
-            put_lenenc_str(&mut attrs, value.as_bytes())?;
+        if with_plugin {
+            p.extend(plugin).map_err(allocation)?;
+            p.push(0).map_err(allocation)?;
         }
-        put_lenenc(&mut p, attrs.len())?;
-        p.extend(&attrs).map_err(allocation)?;
+        if let Some(ref attrs) = attrs {
+            put_lenenc(&mut p, attrs.len())?;
+            p.extend(attrs).map_err(allocation)?;
+        }
         self.send(None, &p).await
     }
 
@@ -1235,15 +1324,15 @@ impl Conn {
         result
     }
 
+    /// Caller (`read_result`) owns `self.broken` for the whole result read.
     async fn read_result_inner(&mut self, keep: usize) -> Result<Vec<Row>> {
         let mut packet = self.read_packet().await?;
         match packet[0] {
             0x00 => {
-                self.sess.status = ok_status(&packet).inspect_err(|_| self.broken = true)?;
+                self.sess.status = ok_status(&packet)?;
                 return Ok(Vec::new());
             }
             0xfb => {
-                self.broken = true;
                 return Err(Error::Protocol("LOCAL INFILE is not supported"));
             }
             _ => {}
@@ -1253,7 +1342,6 @@ impl Conn {
                 usize::try_from(n).unwrap_or(0)
             }
             _ => {
-                self.broken = true;
                 return Err(Error::Protocol("a malformed result set header"));
             }
         };
@@ -1263,10 +1351,9 @@ impl Conn {
             self.read_packet_into(&mut packet).await?;
             storage = account_result_bytes(storage, packet.len())?;
             let mut input = ParseBuf(&packet[..]);
-            let column: Column = input.parse(()).map_err(|_| {
-                self.broken = true;
-                Error::Protocol("a malformed column definition")
-            })?;
+            let column: Column = input
+                .parse(())
+                .map_err(|_| Error::Protocol("a malformed column definition"))?;
             if !input.0.is_empty() {
                 return Err(Error::Protocol("trailing fields in a column definition"));
             }
@@ -1274,7 +1361,6 @@ impl Conn {
         }
         self.read_packet_into(&mut packet).await?;
         if !is_eof(&packet) {
-            self.broken = true;
             return Err(Error::Protocol("a column list not closed by EOF"));
         }
         self.sess.status = eof_status(&packet)?;
@@ -1291,8 +1377,7 @@ impl Conn {
             bytes = bytes.saturating_add(packet.len());
             count += 1;
             if count > MAX_RESULT_ROWS || bytes > MAX_RESULT_BYTES {
-                self.broken = true;
-                return Err(Error::Protocol("a result set over the client's limit"));
+                return Err(Error::Limit("a result set over the client's limit"));
             }
             let retain = rows.0.len() < keep;
             if retain {

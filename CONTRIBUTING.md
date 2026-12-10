@@ -22,9 +22,9 @@ at the pin); change them there, not here.
 ## This repo tests itself against busbar
 
 Internal CI tests against the commit in `.busbar-ref`. It runs formatting,
-strict Clippy, dependency checks and this repository's ordinary Rust tests. The tests drive the plugin through the safe test host (`busbar-plugin-test`, the only busbar dev-dependency): the linked
-static and the freshly built library through admit. CI exports the
-absolute library path as `BUSBAR_PLUGIN_CDYLIB`; a missing library fails the tests.
+strict Clippy, dependency checks and this repository's ordinary Rust tests (`busbar-plugin-sdk` is
+the only busbar dependency: `store-mysql-plugin/tests/wire_golden.rs` enables `busbar-plugin-sdk/host`
+via the test-only `golden` feature, and `testing/conformance/cases.toml` defines the conformance suite).
 
 Keep product assertions in this repository. Exercise both loading paths and retain negative
 cases that distinguish a refused input or failed operation from success. There is no shared kind

@@ -60,6 +60,10 @@ impl std::fmt::Debug for Cell<'_> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Malformed;
 
+const fn pad8(len: usize) -> usize {
+    (8 - len % 8) % 8
+}
+
 /// The bytes `encode` appends for `cells`.
 fn encoded_len(cells: &[Cell<'_>]) -> usize {
     cells
@@ -72,7 +76,7 @@ fn encoded_len(cells: &[Cell<'_>]) -> usize {
                 Cell::Blob(bytes) => bytes.len(),
             };
             let len = 8 + tail;
-            8 + len + (8 - len % 8) % 8
+            8 + len + pad8(len)
         })
         .fold(0usize, usize::saturating_add)
 }
@@ -97,13 +101,14 @@ pub(crate) fn encode(cells: &[Cell<'_>], out: &mut Vec<u8>) {
             Cell::Blob(bytes) => (wire::CELL_BLOB, bytes),
         };
         let len = 8 + tail.len();
+        let wire_len = u32::try_from(len).expect("cell payload fits in 32-bit record length");
         out.extend_from_slice(&wire::CELL_RECORD.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&u32::try_from(len).unwrap_or(u32::MAX).to_le_bytes());
+        out.extend_from_slice(&wire_len.to_le_bytes());
         out.extend_from_slice(&kind.to_le_bytes());
         out.extend_from_slice(&0u32.to_le_bytes());
         out.extend_from_slice(tail);
-        out.resize(out.len() + (8 - len % 8) % 8, 0);
+        out.resize(out.len() + pad8(len), 0);
     }
 }
 
@@ -140,7 +145,7 @@ pub(crate) fn decode(mut bytes: &[u8]) -> Result<Vec<Cell<'_>>, Malformed> {
         if tag != wire::CELL_RECORD || reserved != 0 || len < 8 {
             return Err(Malformed);
         }
-        let padded = len.checked_add(8 + (8 - len % 8) % 8).ok_or(Malformed)?;
+        let padded = len.checked_add(8 + pad8(len)).ok_or(Malformed)?;
         let record = bytes.get(..padded).ok_or(Malformed)?;
         let body = &record[8..8 + len];
         if record[8 + len..].iter().any(|b| *b != 0) {
