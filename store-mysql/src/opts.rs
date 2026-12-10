@@ -741,4 +741,30 @@ mod tests {
             OptsError(WITHHELD)
         );
     }
+
+    #[test]
+    fn nul_bytes_and_invalid_host_or_socket_query_values_are_refused() {
+        for url in [
+            "mysql://alice%00x:pw@127.0.0.1/db",
+            "mysql://u:pw@127.0.0.1/app%00x",
+            "mysql://u:pw@127.0.0.1/db?host=bad%20host",
+            "mysql://u:pw@127.0.0.1/db?socket=/tmp/a%00b.sock",
+        ] {
+            assert_eq!(Opts::parse(url).unwrap_err(), OptsError(WITHHELD), "{url}");
+        }
+        for url in [
+            "mysql://alice%00x@127.0.0.1/db",
+            "mysql://u@127.0.0.1/app%00x",
+            "mysql://127.0.0.1/db?host=bad%20host",
+            "mysql://127.0.0.1/db?host=a%00b",
+            "mysql://127.0.0.1/db?host=%ff",
+            "mysql://127.0.0.1/db?socket=/tmp/a%00b.sock",
+            "mysql://127.0.0.1/db?socket=/tmp/a%0Ab.sock",
+            "mysql://127.0.0.1/db?socket=/tmp/%ff.sock",
+            "mysql://127.0.0.1/db?user=a%00b",
+            "mysql://127.0.0.1/db?db_name=a%00b",
+        ] {
+            assert_eq!(Opts::parse(url).unwrap_err(), OptsError(BAD_VALUE), "{url}");
+        }
+    }
 }

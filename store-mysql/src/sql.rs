@@ -277,4 +277,30 @@ mod tests {
             "SELECT X'0102', TIMESTAMPDIFF(SECOND,'1970-01-01 00:00:00',x)"
         );
     }
+
+    #[test]
+    fn positional_underflow_counts_only_unquoted_placeholders() {
+        assert_eq!(
+            render("SELECT '?', ?", &Params::Empty).unwrap_err(),
+            Mismatch::Positional {
+                wanted: 1,
+                given: 0,
+            }
+        );
+        assert_eq!(
+            render("SELECT '?', ?, ?", &pos(vec![Value::Int(1)])).unwrap_err(),
+            Mismatch::Positional {
+                wanted: 2,
+                given: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn empty_params_on_named_placeholder_reports_missing_name() {
+        assert_eq!(
+            render("SELECT :a", &Params::Empty).unwrap_err(),
+            Mismatch::MissingName("a".to_owned())
+        );
+    }
 }

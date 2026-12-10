@@ -1758,6 +1758,24 @@ mod tests {
         });
         server.join().unwrap();
     }
+
+    #[test]
+    fn client_result_limits_map_to_failed_limit() {
+        assert_eq!(
+            account_result_bytes(MAX_RESULT_STORAGE, 1)
+                .unwrap_err()
+                .into_fail()
+                .code(),
+            failed::F_LIMIT
+        );
+        assert_eq!(
+            retained_row_cost(usize::MAX)
+                .unwrap_err()
+                .into_fail()
+                .code(),
+            failed::F_LIMIT
+        );
+    }
 }
 
 // The rc1 promise suite: caching_sha2_password full authentication (PROM-4de5ddc6fa5270a3, PROM-0d66b0a3e1d4e68a).
