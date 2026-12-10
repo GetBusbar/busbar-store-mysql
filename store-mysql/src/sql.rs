@@ -367,4 +367,65 @@ mod tests {
             Mismatch::MissingName("a".to_owned())
         );
     }
+
+    #[test]
+    fn quoted_runs_and_doubled_quotes_are_not_substituted() {
+        let params = pos(vec![Value::Int(7), Value::Int(9)]);
+        let got = render(
+            "SELECT 'it''s ? :a', \"col? \"\"x?\"\"\", `tbl? ``y?``` , ?, ?",
+            &params,
+        )
+        .unwrap();
+        assert_eq!(
+            std::str::from_utf8(got.as_slice()).unwrap(),
+            "SELECT 'it''s ? :a', \"col? \"\"x?\"\"\", `tbl? ``y?``` , 7, 9"
+        );
+    }
+
+    #[test]
+    fn missing_named_parameter_and_mixed_positional_with_named_are_refused() {
+        let named = Params::from(vec![("other".to_owned(), Value::Int(1))]);
+        assert_eq!(
+            render("SELECT :wanted", &named).unwrap_err(),
+            Mismatch::MissingName("wanted".to_owned())
+        );
+        assert_eq!(render("SELECT ?", &named).unwrap_err(), Mismatch::Mixed);
+    }
+
+    #[test]
+    fn unsupported_value_and_render_owned_are_handled() {
+        assert_eq!(
+            render("SELECT ?", &pos(vec![Value::Float(1.0)])).unwrap_err(),
+            Mismatch::Unsupported
+        );
+        let owned = render_owned(
+            "SELECT ?, ?",
+            pos(vec![Value::Bytes(vec![0x0a, 0xff]), Value::Int(-9)]),
+        )
+        .unwrap();
+        assert_eq!(
+            std::str::from_utf8(owned.as_slice()).unwrap(),
+            "SELECT X'0aff', -9"
+        );
+        let repeated = render_owned(
+            "SELECT :a, :a",
+            Params::from(vec![("a".to_owned(), Value::Bytes(vec![1, 2]))]),
+        )
+        .unwrap();
+        assert_eq!(
+            std::str::from_utf8(repeated.as_slice()).unwrap(),
+            "SELECT X'0102', X'0102'"
+        );
+        assert_eq!(
+            render_owned(
+                "SELECT ?",
+                pos(vec![Value::Bytes(vec![1]), Value::Bytes(vec![2])]),
+            )
+            .unwrap_err(),
+            Mismatch::Positional {
+                wanted: 1,
+                given: 2,
+            }
+        );
+    }
 }

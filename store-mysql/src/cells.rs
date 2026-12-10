@@ -225,4 +225,132 @@ mod tests {
         let k = key(table::CREDENTIAL, &cells);
         assert_eq!(k.len(), 1 + encoded_len(&cells));
     }
+
+    fn raw_record(
+        tag: u16,
+        reserved: u16,
+        len: u32,
+        kind: u32,
+        cell_r: u32,
+        tail: &[u8],
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&tag.to_le_bytes());
+        out.extend_from_slice(&reserved.to_le_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&kind.to_le_bytes());
+        out.extend_from_slice(&cell_r.to_le_bytes());
+        out.extend_from_slice(tail);
+        let total_len = 8 + usize::try_from(len).unwrap();
+        out.resize(total_len + pad8(usize::try_from(len).unwrap()), 0);
+        out
+    }
+
+    #[test]
+    fn decode_rejects_every_malformed_cell_encoding() {
+        // Short record header (< 8 bytes).
+        assert_eq!(decode(&[0; 7]), Err(Malformed));
+        // Wrong record tag.
+        assert_eq!(
+            decode(&raw_record(
+                wire::CELL_RECORD ^ 1,
+                0,
+                8,
+                wire::CELL_NULL,
+                0,
+                &[]
+            )),
+            Err(Malformed)
+        );
+        // Non-zero record reserved field.
+        assert_eq!(
+            decode(&raw_record(
+                wire::CELL_RECORD,
+                1,
+                8,
+                wire::CELL_NULL,
+                0,
+                &[]
+            )),
+            Err(Malformed)
+        );
+        // Header length smaller than the 8-byte cell header.
+        let mut short_len = raw_record(wire::CELL_RECORD, 0, 8, wire::CELL_NULL, 0, &[]);
+        short_len[4..8].copy_from_slice(&7u32.to_le_bytes());
+        assert_eq!(decode(&short_len), Err(Malformed));
+        // Truncated record body/padding.
+        let truncated = raw_record(
+            wire::CELL_RECORD,
+            0,
+            16,
+            wire::CELL_INT,
+            0,
+            &1i64.to_le_bytes(),
+        );
+        assert_eq!(decode(&truncated[..truncated.len() - 1]), Err(Malformed));
+        // Non-zero cell reserved field.
+        assert_eq!(
+            decode(&raw_record(
+                wire::CELL_RECORD,
+                0,
+                8,
+                wire::CELL_NULL,
+                1,
+                &[]
+            )),
+            Err(Malformed)
+        );
+        // Non-empty NULL tail.
+        assert_eq!(
+            decode(&raw_record(
+                wire::CELL_RECORD,
+                0,
+                9,
+                wire::CELL_NULL,
+                0,
+                &[0]
+            )),
+            Err(Malformed)
+        );
+        // Non-8-byte INT and REAL tails.
+        assert_eq!(
+            decode(&raw_record(
+                wire::CELL_RECORD,
+                0,
+                12,
+                wire::CELL_INT,
+                0,
+                &[0; 4]
+            )),
+            Err(Malformed)
+        );
+        assert_eq!(
+            decode(&raw_record(
+                wire::CELL_RECORD,
+                0,
+                12,
+                wire::CELL_REAL,
+                0,
+                &[0; 4]
+            )),
+            Err(Malformed)
+        );
+        // Invalid UTF-8 in TEXT cell.
+        assert_eq!(
+            decode(&raw_record(
+                wire::CELL_RECORD,
+                0,
+                9,
+                wire::CELL_TEXT,
+                0,
+                &[0xff]
+            )),
+            Err(Malformed)
+        );
+        // Unknown cell kind.
+        assert_eq!(
+            decode(&raw_record(wire::CELL_RECORD, 0, 8, 999, 0, &[])),
+            Err(Malformed)
+        );
+    }
 }

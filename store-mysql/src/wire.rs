@@ -1861,6 +1861,336 @@ mod tests {
             failed::F_LIMIT
         );
     }
+
+    fn server_packet(seq: u8, payload: &[u8]) -> Vec<u8> {
+        let len = u32::try_from(payload.len())
+            .expect("small packet")
+            .to_le_bytes();
+        let mut out = Vec::with_capacity(4 + payload.len());
+        out.extend_from_slice(&[len[0], len[1], len[2], seq]);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn greeting_payload(protocol: u8, caps: CapabilityFlags, plugin: &[u8]) -> Vec<u8> {
+        let bits = caps.bits();
+        let lower = (bits as u16).to_le_bytes();
+        let upper = ((bits >> 16) as u16).to_le_bytes();
+        let mut out = Vec::new();
+        out.push(protocol);
+        out.extend_from_slice(b"8.0.36\0");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&[1u8; 8]);
+        out.push(0);
+        out.extend_from_slice(&lower);
+        out.push(45);
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&upper);
+        out.push(if caps.contains(CapabilityFlags::CLIENT_PLUGIN_AUTH) {
+            21
+        } else {
+            0
+        });
+        out.extend_from_slice(&[0u8; 10]);
+        if caps.contains(CapabilityFlags::CLIENT_SECURE_CONNECTION) {
+            out.extend_from_slice(&[2u8; 12]);
+            out.push(0);
+        }
+        if caps.contains(CapabilityFlags::CLIENT_PLUGIN_AUTH) {
+            out.extend_from_slice(plugin);
+            out.push(0);
+        }
+        out
+    }
+
+    fn read_client_packet(stream: &mut std::net::TcpStream) -> Option<(u8, Vec<u8>)> {
+        use std::io::Read;
+        let mut hdr = [0u8; 4];
+        if stream.read_exact(&mut hdr).is_err() {
+            return None;
+        }
+        let len = usize::from(hdr[0]) | usize::from(hdr[1]) << 8 | usize::from(hdr[2]) << 16;
+        let mut body = vec![0u8; len];
+        if stream.read_exact(&mut body).is_err() {
+            return None;
+        }
+        Some((hdr[3], body))
+    }
+
+    #[test]
+    fn handshake_refuses_bad_protocol_and_missing_required_caps() {
+        use std::io::Write;
+        let base_caps = CapabilityFlags::CLIENT_PROTOCOL_41
+            | CapabilityFlags::CLIENT_SECURE_CONNECTION
+            | CapabilityFlags::CLIENT_PLUGIN_AUTH;
+        for (protocol, caps, expected) in [
+            (9u8, base_caps, "an unsupported protocol version"),
+            (
+                10,
+                CapabilityFlags::CLIENT_SECURE_CONNECTION | CapabilityFlags::CLIENT_PLUGIN_AUTH,
+                "the server must set CLIENT_PROTOCOL_41",
+            ),
+            (
+                10,
+                CapabilityFlags::CLIENT_PROTOCOL_41 | CapabilityFlags::CLIENT_PLUGIN_AUTH,
+                "the server must set CLIENT_SECURE_CONNECTION",
+            ),
+        ] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let greeting = server_packet(
+                0,
+                &greeting_payload(protocol, caps, b"mysql_native_password"),
+            );
+            let server = std::thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                let _ = socket.write_all(&greeting);
+            });
+            let opts = Opts::parse(&format!(
+                "mysql://u@127.0.0.1:{}/d?ssl-mode=DISABLED",
+                addr.port()
+            ))
+            .unwrap();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let stream = std::net::TcpStream::connect(addr).unwrap();
+                match Conn::open_socket(&Echo, &opts, stream).await {
+                    Err(Error::Protocol(text)) => assert_eq!(text, expected),
+                    Ok(_) => panic!("expected Protocol({expected}), got Ok(Conn)"),
+                    Err(other) => panic!("expected Protocol({expected}), got Err({other:?})"),
+                }
+            });
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn handshake_response_gates_plugin_attrs_and_db_on_negotiated_caps() {
+        use mysql_common::packets::HandshakeResponse;
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let caps = CapabilityFlags::CLIENT_PROTOCOL_41 | CapabilityFlags::CLIENT_SECURE_CONNECTION;
+        let greeting = server_packet(0, &greeting_payload(10, caps, b""));
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.write_all(&greeting).unwrap();
+            let (seq, body) = read_client_packet(&mut socket).unwrap();
+            assert_eq!(seq, 1);
+            socket
+                .write_all(&server_packet(2, &[0x00, 0, 0, 0x02, 0x00, 0, 0]))
+                .unwrap();
+            let (qseq, _) = read_client_packet(&mut socket).unwrap();
+            assert_eq!(qseq, 0);
+            socket
+                .write_all(&server_packet(1, &[0x00, 0, 0, 0x02, 0x00, 0, 0]))
+                .unwrap();
+            body
+        });
+        let opts = Opts::parse(&format!(
+            "mysql://u@127.0.0.1:{}/db?ssl-mode=DISABLED",
+            addr.port()
+        ))
+        .unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let stream = std::net::TcpStream::connect(addr).unwrap();
+            let conn = Conn::open_socket(&Echo, &opts, stream).await.unwrap();
+            drop(conn);
+        });
+        let raw_resp = server.join().unwrap();
+        let mut buf = ParseBuf(&raw_resp);
+        let resp: HandshakeResponse<'_> = buf.parse(()).unwrap();
+        assert!(
+            buf.0.is_empty(),
+            "exact wire framing with no trailing bytes"
+        );
+        assert_eq!(resp.user(), b"u");
+        assert_eq!(resp.db_name(), None);
+        assert!(resp.auth_plugin().is_none());
+        assert!(resp.connect_attributes().is_none());
+    }
+
+    #[test]
+    fn auth_switch_and_cleartext_plugin_gating() {
+        use std::io::Write;
+        let run_auth =
+            |url: &str, switch_payload: Vec<u8>, reply_ok: bool| -> (Result<()>, Vec<u8>) {
+                let opts = Opts::parse(url).unwrap();
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = listener.local_addr().unwrap();
+                let server = std::thread::spawn(move || {
+                    let (mut socket, _) = listener.accept().unwrap();
+                    socket
+                        .write_all(&server_packet(0, &switch_payload))
+                        .unwrap();
+                    let mut got = Vec::new();
+                    if reply_ok {
+                        if let Some((_, body)) = read_client_packet(&mut socket) {
+                            got = body;
+                            let _ = socket
+                                .write_all(&server_packet(2, &[0x00, 0, 0, 0x02, 0x00, 0, 0]));
+                        }
+                    }
+                    got
+                });
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let ans = runtime.block_on(async {
+                    let stream = std::net::TcpStream::connect(addr).unwrap();
+                    let mut conn = Conn::new(Io::Socket(stream), Session::new(&opts), 0);
+                    conn.sess.plugin = Plug::Sha2;
+                    conn.sess.nonce = vec![9u8; 20];
+                    conn.continue_auth(&Echo, &opts).await
+                });
+                (ans, server.join().unwrap())
+            };
+
+        let mut to_native = vec![0xfe];
+        to_native.extend_from_slice(b"mysql_native_password\0");
+        to_native.extend_from_slice(&[3u8; 20]);
+        to_native.push(0);
+        let (ans, body) = run_auth(
+            "mysql://u:pw@127.0.0.1/d?ssl-mode=DISABLED",
+            to_native,
+            true,
+        );
+        assert!(ans.is_ok());
+        assert_eq!(body.len(), 20);
+
+        let (ans, _) = run_auth(
+            "mysql://u:pw@127.0.0.1/d?ssl-mode=DISABLED",
+            b"\xfedialog\0nonce\0".to_vec(),
+            false,
+        );
+        assert!(matches!(ans, Err(Error::Config(_))));
+
+        let (ans, _) = run_auth(
+            "mysql://u:pw@127.0.0.1/d?ssl-mode=DISABLED",
+            b"\xfemysql_clear_password\0\0".to_vec(),
+            false,
+        );
+        assert!(matches!(ans, Err(Error::Config(_))));
+
+        let (ans, _) = run_auth(
+            "mysql://u:pw@127.0.0.1/d?ssl-mode=DISABLED&enable_cleartext_plugin=true",
+            b"\xfemysql_clear_password\0\0".to_vec(),
+            false,
+        );
+        assert!(matches!(ans, Err(Error::Config(_))));
+
+        let (ans, body) = run_auth(
+            "mysql://u:pw@127.0.0.1/d?socket=/tmp/test.sock&enable_cleartext_plugin=true",
+            b"\xfemysql_clear_password\0\0".to_vec(),
+            true,
+        );
+        assert!(ans.is_ok());
+        assert_eq!(body, b"pw\0");
+    }
+
+    #[test]
+    fn init_batch_sets_autocommit_and_falls_back_to_init_statements() {
+        use std::io::Write;
+        assert!(INIT_BATCH.starts_with("SET SESSION autocommit = 1"));
+        assert_eq!(INIT[0], "SET SESSION autocommit = 1");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let caps = CapabilityFlags::CLIENT_PROTOCOL_41
+            | CapabilityFlags::CLIENT_SECURE_CONNECTION
+            | CapabilityFlags::CLIENT_PLUGIN_AUTH;
+        let greeting = server_packet(0, &greeting_payload(10, caps, b"mysql_native_password"));
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.write_all(&greeting).unwrap();
+            let _ = read_client_packet(&mut socket).unwrap();
+            socket
+                .write_all(&server_packet(2, &[0x00, 0, 0, 0x02, 0x00, 0, 0]))
+                .unwrap();
+            // Reject INIT_BATCH with ER_PARSE_ERROR (1064 = 0x0428).
+            let (_, batch) = read_client_packet(&mut socket).unwrap();
+            assert_eq!(batch[0], COM_QUERY);
+            assert_eq!(&batch[1..], INIT_BATCH.as_bytes());
+            socket
+                .write_all(&server_packet(1, b"\xff\x28\x04#42000unsupported batch"))
+                .unwrap();
+            let mut seen = Vec::new();
+            for _ in 0..INIT.len() {
+                let (_, stmt) = read_client_packet(&mut socket).unwrap();
+                assert_eq!(stmt[0], COM_QUERY);
+                seen.push(String::from_utf8(stmt[1..].to_vec()).unwrap());
+                socket
+                    .write_all(&server_packet(1, &[0x00, 0, 0, 0x02, 0x00, 0, 0]))
+                    .unwrap();
+            }
+            seen
+        });
+        let opts = Opts::parse(&format!(
+            "mysql://u@127.0.0.1:{}/d?ssl-mode=DISABLED",
+            addr.port()
+        ))
+        .unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let stream = std::net::TcpStream::connect(addr).unwrap();
+            let conn = Conn::open_socket(&Echo, &opts, stream).await.unwrap();
+            drop(conn);
+        });
+        let seen = server.join().unwrap();
+        assert_eq!(seen, INIT);
+    }
+
+    #[test]
+    fn typed_and_local_infile_wire_edges() {
+        use std::io::Write;
+        let signed = Column::new(ColumnType::MYSQL_TYPE_LONGLONG);
+        assert_eq!(
+            typed(&signed, RawBytes::new(b"-42".as_slice())),
+            Value::Int(-42)
+        );
+        assert_eq!(
+            typed(&signed, RawBytes::new(b"not-int".as_slice())),
+            Value::Bytes(b"not-int".to_vec())
+        );
+        let text = Column::new(ColumnType::MYSQL_TYPE_VAR_STRING);
+        assert_eq!(
+            typed(&text, RawBytes::new(b"42".as_slice())),
+            Value::Bytes(b"42".to_vec())
+        );
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let _ = read_client_packet(&mut socket).unwrap();
+            socket.write_all(&server_packet(1, &[0xfb, b'x'])).unwrap();
+        });
+        let opts = Opts::parse("mysql://u@127.0.0.1/d?ssl-mode=DISABLED").unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let stream = std::net::TcpStream::connect(addr).unwrap();
+            let mut conn = Conn::new(Io::Socket(stream), Session::new(&opts), 0);
+            match conn.query_drop("SELECT 1").await {
+                Err(Error::Protocol(msg)) => assert_eq!(msg, "LOCAL INFILE is not supported"),
+                other => panic!("expected LOCAL INFILE refusal, got {other:?}"),
+            }
+            assert!(conn.broken);
+        });
+        server.join().unwrap();
+    }
 }
 
 // The rc1 promise suite: caching_sha2_password full authentication (PROM-4de5ddc6fa5270a3, PROM-0d66b0a3e1d4e68a).

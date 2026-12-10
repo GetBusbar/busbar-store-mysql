@@ -802,4 +802,90 @@ mod tests {
             assert_eq!(Opts::parse(url).unwrap_err(), OptsError(BAD_VALUE), "{url}");
         }
     }
+
+    #[test]
+    fn max_allowed_packet_and_auth_and_override_parameters_are_checked() {
+        let min = Opts::parse("mysql://u@127.0.0.1/db?max_allowed_packet=1024").unwrap();
+        assert_eq!(min.max_allowed_packet, Some(1024));
+        let max = Opts::parse("mysql://u@127.0.0.1/db?max_allowed_packet=1073741824").unwrap();
+        assert_eq!(max.max_allowed_packet, Some(1 << 30));
+
+        for bad_range in [
+            "mysql://u@127.0.0.1/db?max_allowed_packet=0",
+            "mysql://u@127.0.0.1/db?max_allowed_packet=1023",
+            "mysql://u@127.0.0.1/db?max_allowed_packet=1073741825",
+        ] {
+            assert_eq!(
+                Opts::parse(bad_range).unwrap_err(),
+                OptsError(PACKET_RANGE),
+                "{bad_range}"
+            );
+        }
+        for bad_num in [
+            "mysql://u@127.0.0.1/db?max_allowed_packet=abc",
+            "mysql://u@127.0.0.1/db?max_allowed_packet=-1",
+        ] {
+            assert_eq!(
+                Opts::parse(bad_num).unwrap_err(),
+                OptsError(BAD_VALUE),
+                "{bad_num}"
+            );
+        }
+
+        let clear = Opts::parse("mysql://u@127.0.0.1/db?enable_cleartext_plugin=true").unwrap();
+        assert!(clear.enable_cleartext_plugin);
+        let no_clear = Opts::parse("mysql://u@127.0.0.1/db?enable_cleartext_plugin=false").unwrap();
+        assert!(!no_clear.enable_cleartext_plugin);
+        assert_eq!(
+            Opts::parse("mysql://u@127.0.0.1/db?enable_cleartext_plugin=maybe").unwrap_err(),
+            OptsError(BAD_VALUE)
+        );
+
+        assert!(Opts::parse("mysql://u@127.0.0.1/db?secure_auth=true").is_ok());
+        assert_eq!(
+            Opts::parse("mysql://u@127.0.0.1/db?secure_auth=false").unwrap_err(),
+            OptsError(OLD_PASSWORD)
+        );
+        assert_eq!(
+            Opts::parse("mysql://u@127.0.0.1/db?secure_auth=maybe").unwrap_err(),
+            OptsError(BAD_VALUE)
+        );
+
+        let over = Opts::parse(
+            "mysql://u0:pw@h0:3306/d0?user=u1&host=[2001:db8::1]&port=3307&db_name=d1&port=3308",
+        )
+        .unwrap();
+        assert_eq!(over.user.as_deref(), Some("u1"));
+        assert_eq!(over.sni, "2001:db8::1");
+        assert_eq!(over.dial, "[2001:db8::1]:3308");
+        assert_eq!(over.db_name.as_deref(), Some("d1"));
+    }
+
+    #[test]
+    fn ipv6_compression_and_c0_control_trimming() {
+        let all_zero = Opts::parse("mysql://[::]/db").unwrap();
+        assert_eq!(
+            (all_zero.sni.as_str(), all_zero.dial.as_str()),
+            ("::", "[::]:3306")
+        );
+
+        let trailing = Opts::parse("mysql://[2001:db8::]/db").unwrap();
+        assert_eq!(
+            (trailing.sni.as_str(), trailing.dial.as_str()),
+            ("2001:db8::", "[2001:db8::]:3306")
+        );
+
+        let longest = Opts::parse("mysql://[2001:0:0:1:0:0:0:1]/db").unwrap();
+        assert_eq!(longest.sni, "2001:0:0:1::1");
+
+        let tie = Opts::parse("mysql://[2001:0:0:1:1:0:0:1]/db").unwrap();
+        assert_eq!(tie.sni, "2001::1:1:0:0:1");
+
+        let trimmed = Opts::parse("\x00\x01 mysql://u:p\t@h/db \x1f\r\n").unwrap();
+        let plain = Opts::parse("mysql://u:p@h/db").unwrap();
+        assert_eq!(trimmed.user, plain.user);
+        assert_eq!(trimmed.password.as_slice(), plain.password.as_slice());
+        assert_eq!(trimmed.dial, plain.dial);
+        assert_eq!(trimmed.db_name, plain.db_name);
+    }
 }
