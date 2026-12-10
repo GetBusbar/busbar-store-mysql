@@ -25,7 +25,7 @@ use busbar_plugin_sdk::typed::store::plumbing::{
 use busbar_plugin_sdk::typed::store::{self as wire, room, Bad, Read, Rows, Scan, Values};
 
 use crate::schema::Facts;
-use crate::wire::{Conn, Crypto, Error, Params, Value};
+use crate::wire::{Conn, Crypto, Error, Params, SecureBytes, Value};
 
 type Result<T, E = Fail> = std::result::Result<T, E>;
 
@@ -287,13 +287,18 @@ fn held(bytes: &[u8]) -> Result<SecureVec> {
 }
 
 /// One fetched row's stored key and value, adopted into wiping owners without a copy.
-fn adopt_row(stored: Vec<u8>, value: Vec<u8>) -> (SecureVec, SecureVec) {
-    (SecureVec::from(stored), SecureVec::from(value))
+fn adopt_row<K: Into<SecureVec>, V: Into<SecureVec>>(
+    stored: K,
+    value: V,
+) -> (SecureVec, SecureVec) {
+    (stored.into(), value.into())
 }
 
 /// A fetched batch, every row adopted (no copy) into wiping owners. When the list cannot be
 /// allocated, each row is still adopted and dropped, so its value is wiped before the refusal.
-fn adopt_rows(rows: Vec<(Vec<u8>, Vec<u8>)>) -> Result<Vec<(SecureVec, SecureVec)>> {
+fn adopt_rows<K: Into<SecureVec>, V: Into<SecureVec>>(
+    rows: Vec<(K, V)>,
+) -> Result<Vec<(SecureVec, SecureVec)>> {
     let mut adopted = Vec::new();
     if adopted.try_reserve_exact(rows.len()).is_err() {
         for (stored, value) in rows {
@@ -331,11 +336,17 @@ fn hash_parts(crypto: &dyn Crypto, namespace: &[u8; 16], key: &[u8]) -> Result<[
         .map_err(|_| Fail::failed_because(failed::F_INTERNAL, "the host's SHA-256 is not 32 bytes"))
 }
 
-fn check_key(crypto: &dyn Crypto, namespace: &[u8; 16], digest: &[u8], key: &[u8]) -> Result<()> {
-    if hash_parts(crypto, namespace, key)?.as_slice() != digest {
+fn check_key(
+    crypto: &dyn Crypto,
+    namespace: &[u8; 16],
+    digest: &[u8],
+    key: &[u8],
+) -> Result<[u8; 32]> {
+    let hash = hash_parts(crypto, namespace, key)?;
+    if hash.as_slice() != digest {
         return Err(corrupt());
     }
-    Ok(())
+    Ok(hash)
 }
 
 /// Move a keyset cursor to `digest`, which must sort strictly after it (`address_hash>?` in hash order): a
@@ -387,7 +398,7 @@ async fn get_hashed(
     namespace: &[u8; 16],
     key: &[u8],
 ) -> Result<Option<SecureVec>> {
-    let row: Option<(Vec<u8>, Vec<u8>)> = conn
+    let row: Option<(SecureBytes, SecureBytes)> = conn
         .exec_first(GET, (namespace.as_slice(), hash.as_slice()))
         .await
         .map_err(db)?;
@@ -502,17 +513,17 @@ async fn fetch_batch_keys(
     fetch: usize,
 ) -> Result<Vec<(Vec<u8>, SecureVec)>> {
     let at = usize::from(after.is_some());
-    let rows: Vec<(Vec<u8>, Vec<u8>)> = conn
+    let rows: Vec<(Vec<u8>, SecureBytes)> = conn
         .exec(
             key_statement(KEYS[at], fetch),
             batch_params(namespace, after),
         )
         .await
         .map_err(db)?;
-    // Stored keys enter wiping custody before anything is checked.
+    // Stored keys entered wiping custody as each row converted.
     Ok(rows
         .into_iter()
-        .map(|(digest, key)| (digest, SecureVec::from(key)))
+        .map(|(digest, key)| (digest, key.into()))
         .collect())
 }
 
@@ -691,7 +702,7 @@ impl PartialEq<Vec<u8>> for Key {
 }
 
 struct Selection {
-    keys: BTreeMap<Key, u64>,
+    keys: BTreeMap<Key, ([u8; 32], u64)>,
     bytes: u64,
     encoded: u64,
     more: bool,
@@ -708,7 +719,17 @@ impl Selection {
             cutoff: None,
         }
     }
+    #[cfg(test)]
     fn insert(&mut self, key: impl Into<SecureVec>, value_len: u64, req: &ScanReq) -> Result<()> {
+        self.insert_verified(key, [0; 32], value_len, req)
+    }
+    fn insert_verified(
+        &mut self,
+        key: impl Into<SecureVec>,
+        hash: [u8; 32],
+        value_len: u64,
+        req: &ScanReq,
+    ) -> Result<()> {
         let key = Key(key.into());
         check_blob_length(key.len() as u64)?;
         check_blob_length(value_len)?;
@@ -730,7 +751,7 @@ impl Selection {
         }
         self.bytes = self.bytes.checked_add(payload).ok_or_else(limit)?;
         self.encoded = self.encoded.checked_add(encoded).ok_or_else(limit)?;
-        self.keys.insert(key, value_len);
+        self.keys.insert(key, (hash, value_len));
         let overhead = room(std::mem::size_of::<wire::ScanDone>()) as u64;
         // Keep a lone unfit first key so its page refusal preserves lexicographic order.
         while self.keys.len() > 1
@@ -738,7 +759,7 @@ impl Selection {
                 || self.bytes > req.max_bytes as u64
                 || self.encoded > REPLY_BYTES as u64 - overhead)
         {
-            let (key, value_len) = self.keys.pop_last().ok_or_else(corrupt)?;
+            let (key, (_, value_len)) = self.keys.pop_last().ok_or_else(corrupt)?;
             let payload = (key.len() as u64)
                 .checked_add(value_len)
                 .ok_or_else(limit)?;
@@ -781,6 +802,22 @@ fn scan_reply_fits(done: u64, rows: u64, next: u64, bound: u64) -> bool {
         .is_some_and(|size| size <= bound)
 }
 
+/// Whether a single `(key, value)` row fits in a one-row scan page with continuation space.
+pub(crate) fn scan_row_fits(key_len: usize, value_len: usize) -> bool {
+    if check_blob_length(key_len as u64).is_err() || check_blob_length(value_len as u64).is_err() {
+        return false;
+    }
+    let Some(payload) = (key_len as u64).checked_add(value_len as u64) else {
+        return false;
+    };
+    let done = room(std::mem::size_of::<wire::ScanDone>()) as u64;
+    let next = room(key_len);
+    if next == usize::MAX {
+        return false;
+    }
+    scan_reply_fits(done, row_size(payload), next as u64, REPLY_BYTES as u64)
+}
+
 /// Fetch key lengths and value lengths before asking the driver to retain any large cells.
 async fn scan_key_batch(
     conn: &mut Conn,
@@ -812,13 +849,13 @@ async fn scan_key_batch(
         .collect())
 }
 
-fn value_batch_end<K: AsRef<[u8]>>(keys: &[(K, u64)], start: usize) -> usize {
+fn value_batch_end_iter(entries: impl Iterator<Item = (usize, u64)>, start: usize) -> usize {
     let mut end = start;
     let mut bytes = 0u64;
-    for (key, value_len) in keys.iter().skip(start).take(VALUE_BATCH) {
+    for (key_len, value_len) in entries.take(VALUE_BATCH) {
         let next = bytes
-            .saturating_add(key.as_ref().len() as u64)
-            .saturating_add(*value_len)
+            .saturating_add(key_len as u64)
+            .saturating_add(value_len)
             .saturating_add(BATCH_ROW_OVERHEAD);
         if end != start && next > BATCH_BYTES {
             break;
@@ -827,6 +864,14 @@ fn value_batch_end<K: AsRef<[u8]>>(keys: &[(K, u64)], start: usize) -> usize {
         end += 1;
     }
     end
+}
+
+#[cfg(test)]
+fn value_batch_end<K: AsRef<[u8]>>(keys: &[(K, u64)], start: usize) -> usize {
+    value_batch_end_iter(
+        keys.iter().skip(start).map(|(k, v)| (k.as_ref().len(), *v)),
+        start,
+    )
 }
 
 /// `scan`: SCAN_DONE, ROW* (at most `max_rows`, at most `max_bytes` of key plus value), NEXT when more remain.
@@ -860,14 +905,14 @@ pub(crate) async fn scan(
             break;
         }
         for (digest, key, value_len) in batch {
-            check_key(crypto, &req.namespace, &digest, &key)?;
-            selected.insert(key, value_len, req)?;
+            let hash = check_key(crypto, &req.namespace, &digest, &key)?;
+            selected.insert_verified(key, hash, value_len, req)?;
             advance(&mut cursor, digest)?;
         }
     }
     let mut more = selected.more;
-    let mut keys: Vec<(Key, u64)> = selected.keys.into_iter().collect();
-    if keys.first().is_some_and(|(key, value_len)| {
+    let mut keys: Vec<(Key, ([u8; 32], u64))> = selected.keys.into_iter().collect();
+    if keys.first().is_some_and(|(key, (_, value_len))| {
         (key.len() as u64)
             .checked_add(*value_len)
             .is_none_or(|size| size > req.max_bytes as u64)
@@ -878,7 +923,7 @@ pub(crate) async fn scan(
     }
     let done_size = room(std::mem::size_of::<wire::ScanDone>()) as u64;
     let mut encoded = selected.encoded;
-    while let Some((key, value_len)) = keys.last() {
+    while let Some((key, (_, value_len))) = keys.last() {
         let next = if more { room(key.len()) as u64 } else { 0 };
         if scan_reply_fits(done_size, encoded, next, REPLY_BYTES as u64) {
             break;
@@ -899,24 +944,23 @@ pub(crate) async fn scan(
     let mut used = 0usize;
     let mut at = 0;
     'page: while at < keys.len() {
-        let end = value_batch_end(&keys, at);
+        let end = value_batch_end_iter(keys.iter().skip(at).map(|(k, (_, v))| (k.len(), *v)), at);
         let chunk = &keys[at..end];
         at = end;
         let mut marks = String::with_capacity(2 * chunk.len());
         let mut params = Vec::with_capacity(1 + chunk.len());
         params.push(Value::Bytes(req.namespace.to_vec()));
-        for (key, _) in chunk {
-            let hash = hash_parts(crypto, &req.namespace, key)?;
+        for (_, (hash, _)) in chunk {
             params.push(Value::Bytes(hash.to_vec()));
             marks.push_str(if marks.is_empty() { "?" } else { ",?" });
         }
         let sql = format!(
             "SELECT raw_key,value FROM busbar_v4_records WHERE namespace=? AND address_hash IN ({marks})"
         );
-        let rows: Vec<(Vec<u8>, Vec<u8>)> =
+        let rows: Vec<(SecureBytes, SecureBytes)> =
             tx.exec(sql, Params::Positional(params)).await.map_err(db)?;
         let mut adopted = adopt_rows(rows)?;
-        for (key, expected_len) in chunk {
+        for (key, (_, expected_len)) in chunk {
             let (stored, value) = take_row(&mut adopted, key).ok_or_else(corrupt)?;
             if value.len() as u64 != *expected_len {
                 return Err(corrupt());
@@ -1305,12 +1349,12 @@ pub(crate) async fn commit(
     for m in &req.mutations {
         let hash = if matches!(m.tag, wire::MUTATION_PUT | wire::MUTATION_DELETE) {
             let hash = hash_parts(crypto, &m.ns, &m.key)?;
-            let existing: Option<Vec<u8>> = tx
+            let existing: Option<SecureBytes> = tx
                 .exec_first(GET_KEY, (m.ns.as_slice(), hash.as_slice()))
                 .await
                 .map_err(db)?;
             if let Some(existing) = existing {
-                let existing = SecureVec::from(existing);
+                let existing: SecureVec = existing.into();
                 if existing.as_slice() != m.key.as_slice() {
                     return Err(corrupt());
                 }
@@ -1400,7 +1444,7 @@ async fn delete_range(conn: &mut Conn, crypto: &dyn Crypto, m: &Mutn) -> Result<
             return Ok(());
         }
         for (digest, key) in batch {
-            check_key(crypto, &m.ns, &digest, &key)?;
+            let _ = check_key(crypto, &m.ns, &digest, &key)?;
             if key.starts_with(&m.key) && key.len() as u64 == m.exact_length {
                 conn.exec_drop(DELETE, (m.ns.as_slice(), digest.as_slice()))
                     .await
