@@ -54,7 +54,7 @@ const INIT_BATCH: &str = "SET SESSION autocommit = 1, sql_mode = CONCAT(@@sql_mo
 
 const MAX_COLUMNS: usize = 4096;
 const MAX_RESULT_ROWS: usize = 1_000_000;
-const MAX_RESULT_BYTES: usize = 256 * 1024 * 1024;
+pub(crate) const MAX_RESULT_BYTES: usize = 256 * 1024 * 1024;
 /// In addition to the row-payload budget, column definitions plus retained Row/Option<Value>
 /// structures share a 256 MiB per-statement budget. Streamed/discarded rows add no retained cost.
 const MAX_RESULT_STORAGE: usize = 256 * 1024 * 1024;

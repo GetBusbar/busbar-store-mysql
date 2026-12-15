@@ -59,7 +59,7 @@ enum Top {
 struct Members {
     /// `url`: `None` absent; `Some(None)` not a string; else the string, decoded into a wiping buffer.
     url: Option<Option<SecureVec>>,
-    /// `input_budget`: `None` absent; `Some(None)` not a number that reads as a u64.
+    /// `input_budget`: `None` absent; `Some(None)` not a whole non-negative number ([`whole_number`]).
     budget: Option<Option<u64>>,
     /// Every other member's name (sorted, once each).
     others: BTreeSet<String>,
@@ -279,9 +279,7 @@ impl<'a> Reader<'a> {
                     members.url = Some(None);
                 }
                 BUDGET_KEY if matches!(self.peek(), Some(b'-' | b'0'..=b'9')) => {
-                    let raw = self.number()?;
-                    let n = std::str::from_utf8(raw).ok().and_then(|n| n.parse().ok());
-                    members.budget = Some(n);
+                    members.budget = Some(whole_number(self.number()?));
                 }
                 BUDGET_KEY => {
                     self.skip(depth)?;
@@ -297,6 +295,81 @@ impl<'a> Reader<'a> {
             }
         }
     }
+}
+
+/// The largest budget a bag can mean: no buffer holds more than `isize::MAX` bytes, so a larger whole number
+/// bounds nothing smaller and saturates here (as store-valkey's and store-memory's byte counts do).
+const BUDGET_CAP: u64 = isize::MAX as u64;
+
+/// A checked JSON number token as the whole number it denotes, read exactly from its digits and exponent (no
+/// floating-point rounding): the schema's `integer` admits every whole number however it is written, so
+/// `16777216`, `16777216.0`, `16777216e0` and `1.6777216E+7` are all 16777216. A whole number past
+/// [`BUDGET_CAP`], however large its exponent, saturates there. `None` for a fraction or a negative number (`-0`
+/// is 0).
+fn whole_number(raw: &[u8]) -> Option<u64> {
+    let (negative, unsigned) = match raw.split_first() {
+        Some((&b'-', rest)) => (true, rest),
+        _ => (false, raw),
+    };
+    let (mantissa, exponent) = match unsigned.iter().position(|b| matches!(b, b'e' | b'E')) {
+        Some(at) => (unsigned.get(..at)?, unsigned.get(at + 1..)?),
+        None => (unsigned, &[][..]),
+    };
+    let (whole, fraction) = match mantissa.iter().position(|b| *b == b'.') {
+        Some(at) => (mantissa.get(..at)?, mantissa.get(at + 1..)?),
+        None => (mantissa, &[][..]),
+    };
+    let (exponent_negative, exponent) = match exponent.split_first() {
+        Some((&b'-', rest)) => (true, rest),
+        Some((&b'+', rest)) => (false, rest),
+        _ => (false, exponent),
+    };
+    // The exponent's magnitude saturates: past u64 it saturates the value or leaves a fraction all the same.
+    let magnitude = exponent.iter().try_fold(0u64, |n, b| {
+        let digit = char::from(*b).to_digit(10)?;
+        Some(n.saturating_mul(10).saturating_add(u64::from(digit)))
+    })?;
+    let magnitude = i128::from(magnitude);
+    // The value is the mantissa's digits (its point dropped) times 10^shift.
+    let digits = || whole.iter().chain(fraction);
+    let count = whole.len() + fraction.len();
+    let trailing = fraction
+        .iter()
+        .rev()
+        .chain(whole.iter().rev())
+        .take_while(|b| **b == b'0')
+        .count();
+    if trailing == count {
+        return Some(0);
+    }
+    if negative {
+        return None;
+    }
+    let leading = digits().take_while(|b| **b == b'0').count();
+    let significant = count - leading - trailing;
+    let exponent = if exponent_negative {
+        -magnitude
+    } else {
+        magnitude
+    };
+    let shift = exponent - i128::try_from(fraction.len()).ok()? + i128::try_from(trailing).ok()?;
+    if shift < 0 {
+        // The last significant digit is not zero, so a negative shift leaves a fraction.
+        return None;
+    }
+    // At least 10^19, past BUDGET_CAP (and so too long to compute).
+    if i128::try_from(significant).ok()? - 1 + shift >= 19 {
+        return Some(BUDGET_CAP);
+    }
+    let mut n = 0u64;
+    for b in digits().skip(leading).take(significant) {
+        let digit = char::from(*b).to_digit(10)?;
+        n = n.checked_mul(10)?.checked_add(u64::from(digit))?;
+    }
+    for _ in 0..shift {
+        n = n.checked_mul(10)?;
+    }
+    Some(n.min(BUDGET_CAP))
 }
 
 /// Decode a checked string's raw text into `out`, which is at least as long (no escape decodes
