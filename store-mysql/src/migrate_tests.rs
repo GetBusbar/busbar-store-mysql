@@ -1379,3 +1379,481 @@ fn pass_emit_refuses_oversized_row_exceeding_scan_reply_with_continuation() {
     });
     server.join().unwrap();
 }
+
+// ---- #27: pages bounded by bytes, not only by rows ----
+
+/// The rows the byte-budget cases serve: together over the client's 256 MiB per-statement reply limit, each far
+/// under it (and under the 16 MiB scan reply an ordinary native write fits).
+const BIG_ROWS: usize = 65;
+const BIG_VALUE: usize = 4 * 1024 * 1024;
+const _: () = assert!(BIG_ROWS * BIG_VALUE > 256 * 1024 * 1024);
+/// A reply column the scripted server names: its type and its flags (u16, little-endian on the wire).
+type ReplyColumn = (u8, u16);
+/// `UNSIGNED_FLAG`: real MySQL and MariaDB set it on every `UNSIGNED` integer column, and `wire` reads such a
+/// column as `Value::UInt`.
+const UNSIGNED: u16 = 0x0020;
+/// The reply columns the scripted server names.
+const TINY: ReplyColumn = (0x01, 0);
+const LONGLONG: ReplyColumn = (0x08, 0);
+/// A `BIGINT UNSIGNED` column.
+const ULONGLONG: ReplyColumn = (0x08, UNSIGNED);
+const JSON: ReplyColumn = (0xf5, 0);
+const BLOB: ReplyColumn = (0xfc, 0);
+const VAR_STRING: ReplyColumn = (0xfd, 0);
+/// How long the scripted server waits on a stalled socket before it hangs up (the client then fails at once).
+const SOCKET_DEADLINE: Duration = Duration::from_secs(30);
+
+type Bytes = std::sync::Arc<[u8]>;
+/// One text-protocol field: `None` is SQL NULL.
+type Field = Option<Bytes>;
+/// One scripted answer: the columns, then each row's fields.
+type Answer = (Vec<ReplyColumn>, Vec<Vec<Field>>);
+
+/// A scripted server: after the handshake and INIT_BATCH it answers every COM_QUERY with `answer(sql)` until the
+/// client goes away (a client that refuses a reply mid-stream just closes the socket) or stalls past
+/// [`SOCKET_DEADLINE`].
+fn page_server(
+    answer: impl Fn(&str) -> Answer + Send + 'static,
+) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
+    use std::io::{Read, Write};
+
+    fn packet(seq: u8, payload: &[u8]) -> Vec<u8> {
+        let len = u32::try_from(payload.len()).unwrap().to_le_bytes();
+        let mut out = Vec::with_capacity(4 + payload.len());
+        out.extend_from_slice(&[len[0], len[1], len[2], seq]);
+        out.extend_from_slice(payload);
+        out
+    }
+    fn read_packet(stream: &mut std::net::TcpStream) -> Option<Vec<u8>> {
+        let mut hdr = [0u8; 4];
+        stream.read_exact(&mut hdr).ok()?;
+        let len = usize::from(hdr[0]) | usize::from(hdr[1]) << 8 | usize::from(hdr[2]) << 16;
+        let mut body = vec![0u8; len];
+        stream.read_exact(&mut body).ok()?;
+        Some(body)
+    }
+    fn field(out: &mut Vec<u8>, value: &Field) {
+        let Some(bytes) = value else {
+            out.push(0xfb);
+            return;
+        };
+        let n = bytes.len();
+        if n < 251 {
+            out.push(u8::try_from(n).unwrap());
+        } else if n < 1 << 16 {
+            out.push(0xfc);
+            out.extend_from_slice(&u16::try_from(n).unwrap().to_le_bytes());
+        } else {
+            out.push(0xfd);
+            out.extend_from_slice(&u32::try_from(n).unwrap().to_le_bytes()[..3]);
+        }
+        out.extend_from_slice(bytes);
+    }
+    fn column((ty, flags): ReplyColumn) -> Vec<u8> {
+        let [lo, hi] = flags.to_le_bytes();
+        vec![
+            3, b'd', b'e', b'f', 0, 0, 0, 0, 0, 0x0c, 63, 0, 0, 0, 0, 0, ty, lo, hi, 0, 0, 0,
+        ]
+    }
+    fn reply(sock: &mut std::net::TcpStream, (types, rows): Answer) -> std::io::Result<()> {
+        let mut seq = 1u8;
+        let mut send = |sock: &mut std::net::TcpStream, payload: &[u8]| {
+            let out = packet(seq, payload);
+            seq = seq.wrapping_add(1);
+            sock.write_all(&out)
+        };
+        send(sock, &[u8::try_from(types.len()).unwrap()])?;
+        for &ty in &types {
+            send(sock, &column(ty))?;
+        }
+        send(sock, &[0xfe, 0, 0, 0x02, 0])?;
+        for row in rows {
+            let mut out = Vec::new();
+            for value in &row {
+                field(&mut out, value);
+            }
+            send(sock, &out)?;
+        }
+        send(sock, &[0xfe, 0, 0, 0x02, 0])
+    }
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        sock.set_read_timeout(Some(SOCKET_DEADLINE)).unwrap();
+        sock.set_write_timeout(Some(SOCKET_DEADLINE)).unwrap();
+        let caps: u32 = 0x0000_0200 | 0x0000_8000 | 0x0008_0000;
+        let mut greet = Vec::new();
+        greet.push(10);
+        greet.extend_from_slice(b"8.0.36\0");
+        greet.extend_from_slice(&1u32.to_le_bytes());
+        greet.extend_from_slice(&[1u8; 8]);
+        greet.push(0);
+        greet.extend_from_slice(&(caps as u16).to_le_bytes());
+        greet.push(45);
+        greet.extend_from_slice(&2u16.to_le_bytes());
+        greet.extend_from_slice(&((caps >> 16) as u16).to_le_bytes());
+        greet.push(21);
+        greet.extend_from_slice(&[0u8; 10]);
+        greet.extend_from_slice(&[2u8; 12]);
+        greet.push(0);
+        greet.extend_from_slice(b"mysql_native_password\0");
+        sock.write_all(&packet(0, &greet)).unwrap();
+        let _ = read_packet(&mut sock).unwrap();
+        sock.write_all(&packet(2, &[0x00, 0, 0, 0x02, 0x00, 0, 0]))
+            .unwrap();
+        // INIT_BATCH
+        let _ = read_packet(&mut sock).unwrap();
+        sock.write_all(&packet(1, &[0x00, 0, 0, 0x02, 0x00, 0, 0]))
+            .unwrap();
+        while let Some(command) = read_packet(&mut sock) {
+            if command.first() != Some(&0x03) {
+                return;
+            }
+            let sql = std::str::from_utf8(&command[1..]).unwrap();
+            if reply(&mut sock, answer(sql)).is_err() {
+                return;
+            }
+        }
+    });
+    (addr, server)
+}
+
+/// The bytes of the hex literal a rendered statement holds right after `marker` (`X'..'`), if any.
+fn hex_after(sql: &str, marker: &str) -> Option<Vec<u8>> {
+    let at = sql.find(marker)? + marker.len();
+    let hex = &sql[at..at + sql[at..].find('\'').unwrap()];
+    Some(
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect(),
+    )
+}
+
+/// The keyset cursor a rendered statement pages after (`> X'..'` or `> (X'..')`), if any.
+fn page_cursor(sql: &str) -> Option<Vec<u8>> {
+    hex_after(sql, "> (X'").or_else(|| hex_after(sql, "> X'"))
+}
+
+/// The row count a statement asks for (its trailing `LIMIT n`).
+fn page_limit(sql: &str) -> usize {
+    let tail = sql.rsplit("LIMIT ").next().unwrap();
+    tail.trim().parse().unwrap()
+}
+
+/// A row-size probe statement (`OCTET_LENGTH` sums) rather than a fetch.
+fn is_probe(sql: &str) -> bool {
+    sql.contains("OCTET_LENGTH(")
+}
+
+/// A probe's one-column answer for a row: the sum of its fields' byte lengths.
+fn probe_row(fields: &[Field]) -> Vec<Field> {
+    let n: usize = fields.iter().flatten().map(|f| f.len()).sum();
+    vec![Some(n.to_string().into_bytes().into())]
+}
+
+fn page_connect(addr: std::net::SocketAddr) -> (Opts, std::net::TcpStream) {
+    let opts = Opts::parse(&format!(
+        "mysql://u@127.0.0.1:{}/d?ssl-mode=DISABLED",
+        addr.port()
+    ))
+    .unwrap();
+    (opts, std::net::TcpStream::connect(addr).unwrap())
+}
+
+/// `case` on its own current-thread runtime (this crate's `tokio` carries only `rt`: no `tokio::time`). It cannot
+/// hang CI: the scripted server's socket read and write timeouts ([`SOCKET_DEADLINE`]) hang up on a stalled
+/// exchange, and the client then fails at once.
+fn run_bounded<F: std::future::Future>(case: F) -> F::Output {
+    run(case)
+}
+
+/// Real SHA-256 for small inputs (keyset cursors), a constant for the multi-MiB rows (the source digest is not
+/// what these cases witness).
+struct CheapCrypto;
+impl crate::wire::Crypto for CheapCrypto {
+    fn digest(
+        &self,
+        hash: busbar_plugin_sdk::host::Hash,
+        data: &[u8],
+    ) -> crate::wire::Result<busbar_plugin_sdk::secure::SecureVec> {
+        if data.len() > 64 * 1024 {
+            return Ok(busbar_plugin_sdk::secure::SecureVec::zeroed(32));
+        }
+        crate::wire::Crypto::digest(&LocalCrypto, hash, data)
+    }
+    fn rsa_oaep_sha1(&self, spki_der: &[u8], plain: &[u8]) -> crate::wire::Result<Vec<u8>> {
+        crate::wire::Crypto::rsa_oaep_sha1(&LocalCrypto, spki_der, plain)
+    }
+    fn random(&self, buf: &mut [u8]) -> crate::wire::Result<()> {
+        crate::wire::Crypto::random(&LocalCrypto, buf)
+    }
+}
+
+/// The 1.5.5 `api_keys` columns in table order (`tests/schema_fixtures.rs`) and the column each replies as: the
+/// four `BIGINT UNSIGNED` timestamps carry `UNSIGNED_FLAG`, as real MySQL and MariaDB send them.
+const API_KEYS: [(&str, ReplyColumn); 12] = [
+    ("id", VAR_STRING),
+    ("name", VAR_STRING),
+    ("key_group", VAR_STRING),
+    ("allowed_pools", JSON),
+    ("labels", JSON),
+    ("enabled", TINY),
+    ("generation_hash", VAR_STRING),
+    ("created_at", ULONGLONG),
+    ("updated_at", ULONGLONG),
+    ("expires_at", ULONGLONG),
+    ("deleted_at", ULONGLONG),
+    ("revision", LONGLONG),
+];
+
+/// The 1.5.5 `api_keys` table as the catalog describes it (primary key `id`, ascii_bin).
+fn api_keys_table() -> super::Legacy {
+    super::Legacy::new(
+        "api_keys",
+        super::role_of("api_keys").unwrap(),
+        API_KEYS
+            .iter()
+            .map(|(name, _)| (*name).to_owned())
+            .collect(),
+        &["id".to_owned()],
+    )
+}
+
+/// The reply types of an `api_keys` `select` row: the primary key, then every column.
+fn api_key_types() -> Vec<ReplyColumn> {
+    std::iter::once(VAR_STRING)
+        .chain(API_KEYS.iter().map(|(_, ty)| *ty))
+        .collect()
+}
+
+/// A `labels` JSON document of [`BIG_VALUE`] bytes.
+fn big_labels() -> Bytes {
+    let mut labels = b"{\"note\":\"".to_vec();
+    labels.resize(BIG_VALUE - 2, b'x');
+    labels.extend_from_slice(b"\"}");
+    labels.into()
+}
+
+/// The `id` of `api_keys` row `i` (ascending in `i`, byte for byte).
+fn api_key_id(i: usize) -> String {
+    format!("vk_{i:032x}")
+}
+
+/// `api_keys` row `i` as its `select` fields: the primary key, then every column; `labels` is its JSON.
+fn api_key_row(i: usize, labels: &Bytes) -> Vec<Field> {
+    let text = |s: &str| Some(Bytes::from(s.as_bytes()));
+    let id = text(&api_key_id(i));
+    vec![
+        id.clone(),
+        id,
+        text(&format!("key {i}")),
+        text("default"),
+        None,
+        Some(labels.clone()),
+        text("1"),
+        text(""),
+        text("1791956529"),
+        text("1791956529"),
+        None,
+        None,
+        text(&i.to_string()),
+    ]
+}
+
+/// `api_keys` row `i`'s legacy R0 key and value, as the write pass encodes them from its `select` values.
+fn api_key_import(table: &super::Legacy, i: usize, labels: &Bytes) -> (Vec<u8>, Vec<u8>) {
+    use crate::wire::Value;
+    let values: Vec<Value> = api_key_row(i, labels)
+        .iter()
+        .zip(api_key_types())
+        .map(|(field, ty)| match field {
+            None => Value::NULL,
+            Some(b) if ty == TINY || ty == LONGLONG => {
+                Value::Int(std::str::from_utf8(b).unwrap().parse().unwrap())
+            }
+            Some(b) if ty == ULONGLONG => {
+                Value::UInt(std::str::from_utf8(b).unwrap().parse().unwrap())
+            }
+            Some(b) => Value::Bytes(b.to_vec()),
+        })
+        .collect();
+    let (key, value) = table.encode(&values).unwrap();
+    (key.as_slice().to_vec(), value.as_slice().to_vec())
+}
+
+/// #27 (RED): a 1.5.5 `api_keys` table whose first 512 rows each fit an ordinary native write (their `labels` JSON
+/// is 4 MiB) but together cross the client's 256 MiB per-statement reply limit converts: its rows are fetched in
+/// pages bounded by bytes, never one page that the client refuses (that refusal ends the connection, so every
+/// boot would retry the same page and fail).
+#[test]
+fn a_page_of_rows_over_the_client_reply_limit_converts_in_byte_bounded_pages() {
+    let labels = big_labels();
+    let (addr, server) = page_server(move |sql| {
+        assert!(sql.contains("FROM api_keys "), "{sql}");
+        let after = page_cursor(sql);
+        let rows = (0..BIG_ROWS)
+            .filter(|&i| {
+                after
+                    .as_deref()
+                    .is_none_or(|a| api_key_id(i).as_bytes() > a)
+            })
+            .take(page_limit(sql))
+            .map(|i| api_key_row(i, &labels));
+        if is_probe(sql) {
+            (vec![LONGLONG], rows.map(|row| probe_row(&row)).collect())
+        } else {
+            (api_key_types(), rows.collect())
+        }
+    });
+    run_bounded(async {
+        let (opts, stream) = page_connect(addr);
+        let mut conn = Conn::open_socket(&LocalCrypto, &opts, stream)
+            .await
+            .unwrap();
+        let table = api_keys_table();
+        let mut pass = super::Pass::new(&CheapCrypto, false, 1);
+        let done = pass.legacy(&mut conn, "", 0, &table).await;
+        assert_eq!(done, Ok(()), "every row converts");
+        assert_eq!(pass.per_table[0], BIG_ROWS as u64);
+        assert_eq!(
+            pass.emitted[usize::from(super::table::ROW)],
+            BIG_ROWS as u64
+        );
+        assert_eq!(pass.heads, 1);
+        drop(conn);
+    });
+    server.join().unwrap();
+}
+
+/// #27 (RED): VERIFY re-reads IMPORT rows whose first 512 together cross the client's 256 MiB per-statement reply
+/// limit in pages bounded by bytes, and re-derives every one from its own source row: the `api_keys` head and one
+/// legacy row per distinct `api_keys` row, each under its real address hash.
+#[test]
+fn verify_reads_import_rows_over_the_client_reply_limit_in_byte_bounded_pages() {
+    use busbar_plugin_sdk::typed::store::IMPORT_NS;
+    let labels = big_labels();
+    let source = api_keys_table();
+    // Every IMPORT row the write pass leaves, in address-hash order: (hash, row; `None` is the head, key and
+    // value lengths).
+    let address = |key: &[u8]| -> [u8; 32] {
+        let mut address = IMPORT_NS.to_vec();
+        address.extend_from_slice(key);
+        let hash = crate::wire::Crypto::digest(
+            &LocalCrypto,
+            busbar_plugin_sdk::host::Hash::Sha256,
+            &address,
+        )
+        .unwrap();
+        hash.as_slice().try_into().unwrap()
+    };
+    let mut import: Vec<([u8; 32], Option<usize>, usize)> = std::iter::once(None)
+        .chain((0..BIG_ROWS).map(Some))
+        .map(|row| {
+            let (key, value) = match row {
+                None => source.head(),
+                Some(i) => api_key_import(&source, i, &labels),
+            };
+            (address(&key), row, key.len() + value.len())
+        })
+        .collect();
+    import.sort();
+    let (addr, server) = page_server(move |sql| {
+        if sql.contains("COUNT(*)") {
+            let n = if sql.contains("busbar155_api_keys") {
+                BIG_ROWS
+            } else {
+                0
+            };
+            return (
+                vec![LONGLONG],
+                vec![vec![Some(n.to_string().into_bytes().into())]],
+            );
+        }
+        if sql.contains("FROM busbar155_api_keys WHERE") {
+            // The point query re-deriving one legacy row by its primary key.
+            let id = hex_after(sql, "= X'").unwrap();
+            let i = (0..BIG_ROWS)
+                .find(|&i| api_key_id(i).as_bytes() == id.as_slice())
+                .unwrap();
+            return (api_key_types(), vec![api_key_row(i, &labels)]);
+        }
+        assert!(sql.contains("busbar_v4_records"), "{sql}");
+        let after = page_cursor(sql);
+        let rows = import
+            .iter()
+            .filter(|(hash, ..)| after.as_deref().is_none_or(|a| hash.as_slice() > a))
+            .take(page_limit(sql));
+        if is_probe(sql) {
+            let lengths = rows
+                .map(|(hash, _, len)| {
+                    vec![Some((hash.len() + len).to_string().into_bytes().into())]
+                })
+                .collect();
+            (vec![LONGLONG], lengths)
+        } else {
+            let full = rows
+                .map(|(hash, row, _)| {
+                    let (key, value) = match row {
+                        None => source.head(),
+                        Some(i) => api_key_import(&source, *i, &labels),
+                    };
+                    vec![
+                        Some(Bytes::from(hash.as_slice())),
+                        Some(key.into()),
+                        Some(value.into()),
+                    ]
+                })
+                .collect();
+            (vec![BLOB, BLOB, BLOB], full)
+        }
+    });
+    run_bounded(async {
+        let (opts, stream) = page_connect(addr);
+        let mut conn = Conn::open_socket(&LocalCrypto, &opts, stream)
+            .await
+            .unwrap();
+        let table = api_keys_table();
+        // What the write pass counted: the `api_keys` head and its 65 rows.
+        let mut pass = super::Pass::new(&LocalCrypto, true, 1);
+        pass.per_table[0] = BIG_ROWS as u64;
+        pass.emitted[usize::from(super::table::ROW)] = BIG_ROWS as u64;
+        pass.heads = 1;
+        let source = super::verify(&mut conn, &pass, std::slice::from_ref(&table))
+            .await
+            .expect("every IMPORT row is read and verified");
+        assert_eq!(source[usize::from(super::table::ROW)], BIG_ROWS as u64);
+        drop(conn);
+    });
+    server.join().unwrap();
+}
+
+/// #27: a probed page is fetched as the longest prefix whose worst-case reply fits the byte budget, never as
+/// nothing while rows remain (a lone row over the budget is fetched alone), and a first row the client could never
+/// read is refused before any fetch asks for it.
+#[test]
+fn a_page_fetch_is_the_longest_prefix_within_the_byte_budget() {
+    use super::{page_fetch, PAGE_BYTES};
+    use crate::wire::MAX_RESULT_BYTES;
+    let limit = MAX_RESULT_BYTES as u64;
+    assert_eq!(page_fetch(&[], 3), Ok(0));
+    assert_eq!(page_fetch(&[10; 512], 3), Ok(512));
+    // Each row's worst case is a quarter of the budget plus its three length prefixes: three fit, four do not.
+    assert_eq!(page_fetch(&[PAGE_BYTES / 16; 8], 3), Ok(3));
+    // Over the paging budget but readable: fetched alone.
+    assert_eq!(page_fetch(&[PAGE_BYTES; 2], 3), Ok(1));
+    // Its stored bytes and a nine-byte worst-case length prefix per column fit the client's limit exactly.
+    assert_eq!(page_fetch(&[limit - 27, 1], 3), Ok(1));
+    // Its stored bytes plus the worst-case prefixes could cross the client's limit: refused unfetched. At
+    // `limit - 3` over three columns (a 32-byte hash, a 1-byte key and a value of `limit - 36` bytes) one length
+    // byte per column would sum to exactly the limit, yet the value's prefix alone is nine bytes, so the reply is
+    // `limit + 8`.
+    for first in [limit - 26, limit - 3, limit - 2, limit, limit + 1, u64::MAX] {
+        let refused = page_fetch(&[first, 1], 3).expect_err("an unreadable row is refused");
+        assert!(refused.starts_with("UNKNOWN:"), "{refused}");
+    }
+    // Only the first row decides: a later one that large ends the page before it.
+    assert_eq!(page_fetch(&[10, u64::MAX], 3), Ok(1));
+}

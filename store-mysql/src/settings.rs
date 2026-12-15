@@ -59,7 +59,7 @@ enum Top {
 struct Members {
     /// `url`: `None` absent; `Some(None)` not a string; else the string, decoded into a wiping buffer.
     url: Option<Option<SecureVec>>,
-    /// `input_budget`: `None` absent; `Some(None)` not a number that reads as a u64.
+    /// `input_budget`: `None` absent; `Some(None)` not a whole non-negative number ([`whole_number`]).
     budget: Option<Option<u64>>,
     /// Every other member's name (sorted, once each).
     others: BTreeSet<String>,
@@ -279,9 +279,7 @@ impl<'a> Reader<'a> {
                     members.url = Some(None);
                 }
                 BUDGET_KEY if matches!(self.peek(), Some(b'-' | b'0'..=b'9')) => {
-                    let raw = self.number()?;
-                    let n = std::str::from_utf8(raw).ok().and_then(|n| n.parse().ok());
-                    members.budget = Some(n);
+                    members.budget = Some(whole_number(self.number()?));
                 }
                 BUDGET_KEY => {
                     self.skip(depth)?;
@@ -297,6 +295,81 @@ impl<'a> Reader<'a> {
             }
         }
     }
+}
+
+/// The largest budget a bag can mean: no buffer holds more than `isize::MAX` bytes, so a larger whole number
+/// bounds nothing smaller and saturates here (as store-valkey's and store-memory's byte counts do).
+const BUDGET_CAP: u64 = isize::MAX as u64;
+
+/// A checked JSON number token as the whole number it denotes, read exactly from its digits and exponent (no
+/// floating-point rounding): the schema's `integer` admits every whole number however it is written, so
+/// `16777216`, `16777216.0`, `16777216e0` and `1.6777216E+7` are all 16777216. A whole number past
+/// [`BUDGET_CAP`], however large its exponent, saturates there. `None` for a fraction or a negative number (`-0`
+/// is 0).
+fn whole_number(raw: &[u8]) -> Option<u64> {
+    let (negative, unsigned) = match raw.split_first() {
+        Some((&b'-', rest)) => (true, rest),
+        _ => (false, raw),
+    };
+    let (mantissa, exponent) = match unsigned.iter().position(|b| matches!(b, b'e' | b'E')) {
+        Some(at) => (unsigned.get(..at)?, unsigned.get(at + 1..)?),
+        None => (unsigned, &[][..]),
+    };
+    let (whole, fraction) = match mantissa.iter().position(|b| *b == b'.') {
+        Some(at) => (mantissa.get(..at)?, mantissa.get(at + 1..)?),
+        None => (mantissa, &[][..]),
+    };
+    let (exponent_negative, exponent) = match exponent.split_first() {
+        Some((&b'-', rest)) => (true, rest),
+        Some((&b'+', rest)) => (false, rest),
+        _ => (false, exponent),
+    };
+    // The exponent's magnitude saturates: past u64 it saturates the value or leaves a fraction all the same.
+    let magnitude = exponent.iter().try_fold(0u64, |n, b| {
+        let digit = char::from(*b).to_digit(10)?;
+        Some(n.saturating_mul(10).saturating_add(u64::from(digit)))
+    })?;
+    let magnitude = i128::from(magnitude);
+    // The value is the mantissa's digits (its point dropped) times 10^shift.
+    let digits = || whole.iter().chain(fraction);
+    let count = whole.len() + fraction.len();
+    let trailing = fraction
+        .iter()
+        .rev()
+        .chain(whole.iter().rev())
+        .take_while(|b| **b == b'0')
+        .count();
+    if trailing == count {
+        return Some(0);
+    }
+    if negative {
+        return None;
+    }
+    let leading = digits().take_while(|b| **b == b'0').count();
+    let significant = count - leading - trailing;
+    let exponent = if exponent_negative {
+        -magnitude
+    } else {
+        magnitude
+    };
+    let shift = exponent - i128::try_from(fraction.len()).ok()? + i128::try_from(trailing).ok()?;
+    if shift < 0 {
+        // The last significant digit is not zero, so a negative shift leaves a fraction.
+        return None;
+    }
+    // At least 10^19, past BUDGET_CAP (and so too long to compute).
+    if i128::try_from(significant).ok()? - 1 + shift >= 19 {
+        return Some(BUDGET_CAP);
+    }
+    let mut n = 0u64;
+    for b in digits().skip(leading).take(significant) {
+        let digit = char::from(*b).to_digit(10)?;
+        n = n.checked_mul(10)?.checked_add(u64::from(digit))?;
+    }
+    for _ in 0..shift {
+        n = n.checked_mul(10)?;
+    }
+    Some(n.min(BUDGET_CAP))
 }
 
 /// Decode a checked string's raw text into `out`, which is at least as long (no escape decodes
@@ -850,9 +923,38 @@ mod tests {
         );
     }
 
+    /// #28: a whole number settles however it is written (a fraction of zeros, an exponent, past u64: saturated);
+    /// a fraction, a negative number, zero in any spelling, or a value that is no number is refused at settle.
     #[test]
     fn non_u64_or_non_positive_input_budgets_are_refused() {
-        for raw_budget in ["-1", "16777216.0", "1e7", "18446744073709551616", "null"] {
+        for (raw_budget, budget) in [
+            ("16777216.0", 16_777_216),
+            ("1e7", 10_000_000),
+            ("18446744073709551616", isize::MAX as usize),
+        ] {
+            let doc = format!(r#"{{"url":"{URL}","input_budget":{raw_budget}}}"#);
+            match settle(doc.as_bytes()) {
+                Ok(s) => assert_eq!(s.budget, budget, "{raw_budget}"),
+                Err(err) => panic!("input_budget {raw_budget} settles: {}", err.text()),
+            }
+        }
+        for raw_budget in [
+            "-1",
+            "-16777216",
+            "-1.6777216e7",
+            "0",
+            "-0",
+            "0.0",
+            "0e999",
+            "0.5",
+            "16777216.5",
+            "16777216.00000000000000001",
+            "9007199254740992.5",
+            "1e-1",
+            "16777216000001e-6",
+            "null",
+            "\"16777216\"",
+        ] {
             let doc = format!(r#"{{"url":"{URL}","input_budget":{raw_budget}}}"#);
             let err = match settle(doc.as_bytes()) {
                 Err(err) => err,
@@ -860,6 +962,88 @@ mod tests {
             };
             assert_eq!(err.code(), refused::R_CONFIG, "{raw_budget}");
             assert!(!err.text().contains("u:p@"), "{raw_budget}: {}", err.text());
+        }
+    }
+
+    /// #28: every spelling of a whole number reads exactly as that number (no floating-point rounding), and one past
+    /// `isize::MAX`, however large, saturates there.
+    #[test]
+    fn a_whole_number_budget_reads_exactly_in_every_spelling_and_saturates() {
+        let cap = isize::MAX as u64;
+        for (raw, n) in [
+            ("16777216", 16_777_216),
+            ("16777216.0", 16_777_216),
+            ("16777216e0", 16_777_216),
+            ("16777216E+0", 16_777_216),
+            ("1.6777216e7", 16_777_216),
+            ("1.6777216E+7", 16_777_216),
+            ("167772160e-1", 16_777_216),
+            ("167772160.000e-1", 16_777_216),
+            ("0.016777216e9", 16_777_216),
+            // Past f64's exact integers; saturates at a 32-bit target's cap.
+            ("9007199254740993.0", 9_007_199_254_740_993u64.min(cap)),
+            ("9223372036854775807", cap),
+            ("9223372036854775808", cap),
+            ("18446744073709551615", cap),
+            ("18446744073709551616", cap),
+            ("1e30", cap),
+            ("1e400", cap),
+            ("1e99999999999999999999999", cap),
+        ] {
+            assert_eq!(whole_number(raw.as_bytes()), Some(n), "{raw}");
+        }
+        for raw in [
+            "1.5",
+            "1e-1",
+            "9007199254740992.5",
+            "9007199254740993.5",
+            "16777216.00000000000000001",
+            "1e-99999999999999999999999",
+        ] {
+            assert_eq!(whole_number(raw.as_bytes()), None, "{raw}");
+        }
+        assert_eq!(whole_number(b"-0.0e5"), Some(0));
+    }
+
+    /// #28 (ASSERTION-MIGRATION: the schema and `open` give one verdict): on a representative set of JSON spellings
+    /// of `input_budget`, each within the locked `jsonschema` crate's precision, the published schema admits a form
+    /// exactly when `open` accepts it: whole numbers written with a fraction or an exponent (the schema's `integer`
+    /// admits them) and integers past u64 (the schema names no maximum). This is not every number form.
+    ///
+    /// Why only these: the dev-only `jsonschema` crate reads numbers as `f64` (its `arbitrary-precision` feature
+    /// needs `num-bigint`, which the locked build does not carry), so on a form whose fraction or exponent needs
+    /// more than `f64`'s 53-bit mantissa it would judge a rounded number, not the one written. Those edge cases
+    /// (`9007199254740992.5`, `16777216.00000000000000001`, `1e400`, ...) are asserted directly against
+    /// `whole_number` and `settle` instead, in `a_whole_number_budget_reads_exactly_in_every_spelling_and_saturates`
+    /// and `non_u64_or_non_positive_input_budgets_are_refused`.
+    #[test]
+    fn the_schema_and_open_give_one_verdict_on_representative_input_budget_forms_within_f64() {
+        let schema: Value = serde_json::from_str(SETTINGS_SCHEMA).unwrap();
+        let validator = jsonschema::validator_for(&schema).unwrap();
+        for (raw, admitted) in [
+            ("16777216", true),
+            ("16777216.0", true),
+            ("16777216e0", true),
+            ("1.6777216e7", true),
+            ("1.6777216E+7", true),
+            ("167772160e-1", true),
+            ("67108864.000", true),
+            ("18446744073709551615", true),
+            ("18446744073709551616", true),
+            ("1e30", true),
+            ("16777215.0", false),
+            ("16777216.5", false),
+            ("1e7", false),
+            ("0.0", false),
+            ("-0", false),
+            ("-16777216", false),
+        ] {
+            let json = format!(r#"{{"url":"{URL}","input_budget":{raw}}}"#);
+            let v: Value = serde_json::from_str(&json).unwrap();
+            assert_eq!(validator.is_valid(&v), admitted, "the schema on {raw}");
+            // What `open` runs: settle, then the floor (B1); `check` runs the same (k1).
+            let opens = settle(json.as_bytes()).and_then(|s| budget_floor(s.budget));
+            assert_eq!(opens.is_ok(), admitted, "open on {raw}");
         }
     }
 }

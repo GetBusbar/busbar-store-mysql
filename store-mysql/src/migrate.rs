@@ -16,6 +16,7 @@ use crate::cells::{self, table, Cell};
 use crate::schema::{self, Facts};
 use crate::wire::{
     wipe_value, Conn, Crypto, Error as Wire, Params, RawRows, Row, SecureBytes, Value,
+    MAX_RESULT_BYTES,
 };
 use busbar_plugin_sdk::fail::{failed, refused, Fail};
 use busbar_plugin_sdk::host::Hash;
@@ -791,6 +792,8 @@ struct Legacy {
     key_columns: usize,
     order: String,
     select: String,
+    /// The SQL sum of one `select` row's byte lengths (the page probe's one column).
+    lengths: String,
     lookup: String,
 }
 
@@ -909,6 +912,12 @@ impl Legacy {
             .collect::<Vec<_>>()
             .join(", ");
         let select = format!("{key_select}, {columns}");
+        let selected: Vec<String> = primary
+            .iter()
+            .chain(&names)
+            .map(|n| quote_identifier(n))
+            .collect();
+        let lengths = lengths_expr(selected.iter().map(String::as_str));
         let filter = key_exprs
             .iter()
             .map(|p| format!("{p} = ?"))
@@ -922,6 +931,7 @@ impl Legacy {
             key_columns: primary.len(),
             order,
             select,
+            lengths,
             lookup,
         }
     }
@@ -1032,8 +1042,74 @@ struct Pass<'a> {
 struct PageSpec<'a> {
     table_name: &'a str,
     select: &'a str,
+    /// The SQL sum of one `select` row's byte lengths, and how many columns `select` names.
+    lengths: &'a str,
+    columns: usize,
     order: &'a str,
     key_count: usize,
+}
+
+/// The most reply bytes one migration page may carry, counted at its worst case from a length probe before any of
+/// its rows are fetched. The client refuses a reply over its per-statement limit (`wire`'s `MAX_RESULT_BYTES`) and
+/// that refusal ends the connection, so no page may be asked for that could cross it: [`PAGE`] rows that each fit
+/// an ordinary native write can together cross it.
+const PAGE_BYTES: u64 = 64 * 1024 * 1024;
+/// Worst-case reply bytes per stored byte: text converts to the connection's character set, at most four bytes
+/// per character of at least one byte.
+const PAGE_WIDEN: u64 = 4;
+/// Worst-case reply bytes per column beyond its data: a text-protocol length prefix.
+const PAGE_COLUMN: u64 = 9;
+
+/// The SQL sum of a row's column byte lengths (NULL counts 0): the page probe's one column. `OCTET_LENGTH` counts
+/// bytes on MySQL 8 and on MariaDB in every `sql_mode` (under MariaDB's `ORACLE` mode `LENGTH` counts characters).
+fn lengths_expr<'a>(columns: impl Iterator<Item = &'a str>) -> String {
+    let mut out = String::new();
+    for (i, column) in columns.enumerate() {
+        if i > 0 {
+            out.push_str(" + ");
+        }
+        let _ = write!(out, "COALESCE(OCTET_LENGTH({}), 0)", column.trim());
+    }
+    out
+}
+
+/// How many rows of a probed page one fetch takes: the longest prefix whose worst-case reply fits [`PAGE_BYTES`],
+/// never fewer than one (a lone row over the budget is fetched alone, when the client can read it). A first row
+/// whose stored bytes plus the worst-case length prefix of every column ([`PAGE_COLUMN`]: up to nine bytes each)
+/// could cross the client's per-statement limit (counted over row packet payloads) might never be read, and
+/// asking for it would end the connection: it is refused unfetched.
+fn page_fetch(lengths: &[u64], columns: usize) -> Result<usize, String> {
+    let per_row = (columns as u64).saturating_mul(PAGE_COLUMN);
+    if let Some(&first) = lengths.first() {
+        if first.saturating_add(per_row) > MAX_RESULT_BYTES as u64 {
+            return Err(unreadable());
+        }
+    }
+    let mut bytes = 0u64;
+    let mut fetch = 0usize;
+    for &len in lengths {
+        let row = len.saturating_mul(PAGE_WIDEN).saturating_add(per_row);
+        bytes = bytes.saturating_add(row);
+        if fetch > 0 && bytes > PAGE_BYTES {
+            break;
+        }
+        fetch += 1;
+    }
+    Ok(fetch)
+}
+
+/// A row larger than the client's per-statement reply limit: no statement can read it.
+fn unreadable() -> String {
+    "UNKNOWN: a 1.5.5 row exceeds the client's per-statement reply limit and cannot be read; fix that \
+     row. Nothing was written"
+        .to_owned()
+}
+
+/// A page's fetch answered another row count than its length probe (one snapshot answers both alike).
+fn shifted() -> String {
+    "the mysql store's upgrade stopped: a page's rows changed between its length probe and its \
+     fetch; every completed step is kept and the next start resumes from it"
+        .to_owned()
 }
 
 impl Pass<'_> {
@@ -1106,30 +1182,44 @@ impl Pass<'_> {
         let mut seen = BTreeSet::new();
         loop {
             let sent = after.take();
-            let (filter, params) = match &sent {
-                None => (String::new(), Params::Empty),
-                Some(last) => (
-                    format!(
-                        "WHERE ({}) > ({})",
-                        spec.order,
-                        placeholders(spec.key_count)
-                    ),
-                    Params::Positional(last.0.clone()),
+            let filter = match &sent {
+                None => String::new(),
+                Some(_) => format!(
+                    "WHERE ({}) > ({})",
+                    spec.order,
+                    placeholders(spec.key_count)
                 ),
             };
-            let sql = format!(
+            let params = || match &sent {
+                None => Params::Empty,
+                Some(last) => Params::Positional(last.0.clone()),
+            };
+            // The page's row sizes first: a reply over the client's limit would end the connection.
+            let probe = format!(
                 "SELECT {} FROM {prefix}{} {filter} ORDER BY {} LIMIT {PAGE}",
+                spec.lengths, spec.table_name, spec.order
+            );
+            let lengths: Vec<u64> = c.exec(probe, params()).await.map_err(lost)?;
+            let fetch = page_fetch(&lengths, spec.columns)?;
+            if fetch == 0 {
+                return Ok(());
+            }
+            let more = fetch < lengths.len() || lengths.len() == PAGE;
+            let sql = format!(
+                "SELECT {} FROM {prefix}{} {filter} ORDER BY {} LIMIT {fetch}",
                 spec.select, spec.table_name, spec.order
             );
-            let rows: Vec<Row> = c.exec(sql, params).await.map_err(lost)?;
-            let full = rows.len() == PAGE;
+            let rows: Vec<Row> = c.exec(sql, params()).await.map_err(lost)?;
             let mut rows = RawRows(rows);
+            if rows.0.len() != fetch {
+                return Err(shifted());
+            }
             rows.0.reverse();
             let mut index = 0;
             while let Some(row) = rows.0.pop() {
                 let values = row_values(row)?;
                 let (key, value) = on_row(self, &values.0)?;
-                if index + 1 == PAGE {
+                if more && index + 1 == fetch {
                     after = Some(next_page_checked(
                         self.crypto,
                         &mut seen,
@@ -1140,7 +1230,7 @@ impl Pass<'_> {
                 self.emit(c, key, value).await?;
                 index += 1;
             }
-            if !full {
+            if !more {
                 return Ok(());
             }
         }
@@ -1149,12 +1239,15 @@ impl Pass<'_> {
     /// Every row of one core-kind table, in keyset pages.
     async fn table(&mut self, c: &mut Conn, prefix: &str, spec: &Spec) -> Result<(), String> {
         let key_count = spec.order_len();
+        let lengths = lengths_expr(spec.select.split(','));
         self.paginate(
             c,
             prefix,
             PageSpec {
                 table_name: spec.table,
                 select: spec.select,
+                lengths: &lengths,
+                columns: spec.select.split(',').count(),
                 order: spec.order_expr,
                 key_count,
             },
@@ -1180,6 +1273,8 @@ impl Pass<'_> {
             PageSpec {
                 table_name: table.name,
                 select: &table.select,
+                lengths: &table.lengths,
+                columns: table.key_columns + table.names.len(),
                 order: &table.order,
                 key_count: table.key_columns,
             },
@@ -1346,25 +1441,49 @@ async fn verify(
     let mut after: Option<Vec<u8>> = None;
     let mut seen = 0u64;
     loop {
-        let ns = Value::Bytes(IMPORT_NS.to_vec());
-        let (filter, params) = match &after {
-            None => ("", Params::Positional(vec![ns])),
-            Some(last) => (
-                "AND address_hash > ?",
-                Params::Positional(vec![ns, Value::Bytes(last.clone())]),
-            ),
+        let filter = if after.is_some() {
+            "AND address_hash > ?"
+        } else {
+            ""
         };
+        let params = || {
+            let ns = Value::Bytes(IMPORT_NS.to_vec());
+            match &after {
+                None => Params::Positional(vec![ns]),
+                Some(last) => Params::Positional(vec![ns, Value::Bytes(last.clone())]),
+            }
+        };
+        // The page's row sizes first: a reply over the client's limit would end the connection.
+        let lengths: Vec<u64> = c
+            .exec(
+                format!(
+                    "SELECT COALESCE(OCTET_LENGTH(address_hash), 0) + \
+                     COALESCE(OCTET_LENGTH(raw_key), 0) + COALESCE(OCTET_LENGTH(value), 0) \
+                     FROM busbar_v4_records \
+                     WHERE namespace = ? {filter} ORDER BY address_hash LIMIT {PAGE}"
+                ),
+                params(),
+            )
+            .await
+            .map_err(lost)?;
+        let fetch = page_fetch(&lengths, 3)?;
+        if fetch == 0 {
+            break;
+        }
+        let more = fetch < lengths.len() || lengths.len() == PAGE;
         let page: Vec<(Vec<u8>, SecureBytes, SecureBytes)> = c
             .exec(
                 format!(
                     "SELECT address_hash, raw_key, value FROM busbar_v4_records \
-                     WHERE namespace = ? {filter} ORDER BY address_hash LIMIT {PAGE}"
+                     WHERE namespace = ? {filter} ORDER BY address_hash LIMIT {fetch}"
                 ),
-                params,
+                params(),
             )
             .await
             .map_err(lost)?;
-        let full = page.len() == PAGE;
+        if page.len() != fetch {
+            return Err(shifted());
+        }
         let page: Vec<_> = page
             .into_iter()
             .map(|(hash, key, value)| (hash, SecureVec::from(key), SecureVec::from(value)))
@@ -1385,7 +1504,7 @@ async fn verify(
             }
             after = Some(hash);
         }
-        if !full {
+        if !more {
             break;
         }
     }
