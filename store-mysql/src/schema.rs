@@ -582,7 +582,7 @@ mod tests {
         Fut: std::future::Future<Output = T>,
     {
         let responses: Vec<Vec<u8>> = responses.into_iter().collect();
-        use mysql_common::constants::CapabilityFlags;
+        use crate::proto::CapabilityFlags;
         use std::io::{Read, Write};
         let caps = CapabilityFlags::CLIENT_PROTOCOL_41
             | CapabilityFlags::CLIENT_SECURE_CONNECTION

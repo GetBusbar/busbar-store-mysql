@@ -10,8 +10,8 @@
 use std::io::Write as _;
 
 use busbar_plugin_sdk::secure::{SecureVec, Tail};
-use mysql_common::params::Params;
-use mysql_common::value::Value;
+
+use crate::proto::{Params, Value};
 
 /// A statement and its parameters do not fit together (the statement text, never a value).
 #[derive(Debug, PartialEq, Eq)]
@@ -25,6 +25,7 @@ pub(crate) enum Mismatch {
     /// Named parameters for a statement with `?`, or the reverse.
     Mixed,
     /// A value kind with no literal here (dates and times: the store binds none).
+    #[cfg(test)]
     Unsupported,
 }
 
@@ -40,6 +41,7 @@ impl std::fmt::Display for Mismatch {
             }
             Self::MissingName(name) => write!(f, "missing named parameter `{name}`"),
             Self::Mixed => f.write_str("named and positional parameters mixed in one statement"),
+            #[cfg(test)]
             Self::Unsupported => f.write_str("a parameter value of an unsupported kind"),
         }
     }
@@ -55,10 +57,11 @@ pub(crate) fn hex_literal_width(len: usize) -> Result<usize, Mismatch> {
 
 fn value_capacity(value: &Value) -> Result<usize, Mismatch> {
     match value {
-        Value::NULL => Ok(4),
+        Value::Null => Ok(4),
         Value::Int(_) | Value::UInt(_) => Ok(20),
         Value::Bytes(bytes) => hex_literal_len(bytes),
-        _ => Ok(0),
+        #[cfg(test)]
+        Value::Float(_) => Err(Mismatch::Unsupported),
     }
 }
 
@@ -137,7 +140,7 @@ fn hex_literal_len(bytes: &[u8]) -> Result<usize, Mismatch> {
 
 fn literal(out: &mut SecureVec, value: &Value) -> Result<(), Mismatch> {
     match value {
-        Value::NULL => out.extend(b"NULL").map_err(|_| Mismatch::Allocation)?,
+        Value::Null => out.extend(b"NULL").map_err(|_| Mismatch::Allocation)?,
         Value::Int(i) => write!(out, "{i}").map_err(|_| Mismatch::Allocation)?,
         Value::UInt(u) => write!(out, "{u}").map_err(|_| Mismatch::Allocation)?,
         Value::Bytes(bytes) => {
@@ -155,7 +158,8 @@ fn literal(out: &mut SecureVec, value: &Value) -> Result<(), Mismatch> {
             .map_err(|_| Mismatch::Allocation)?
             .map_err(|_| Mismatch::Allocation)?;
         }
-        _ => return Err(Mismatch::Unsupported),
+        #[cfg(test)]
+        Value::Float(_) => return Err(Mismatch::Unsupported),
     }
     Ok(())
 }
@@ -295,7 +299,7 @@ mod tests {
             "VALUES (?, ?, ?)",
             &pos(vec![
                 Value::Bytes(vec![]),
-                Value::NULL,
+                Value::Null,
                 Value::UInt(u64::MAX),
             ]),
         )

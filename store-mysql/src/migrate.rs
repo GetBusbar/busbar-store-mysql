@@ -53,8 +53,9 @@ const POISON_ROW: &str = "INSERT INTO busbar16_poison (k, v) VALUES ('schema_ver
 /// One lock per database, so stores that share a server never wait on each other. A peer
 /// waiting on it is not a live writer.
 const LOCK: &str =
-    "SELECT GET_LOCK(CONCAT('busbar.migrate:', LEFT(SHA2(DATABASE(), 256), 40)), 10)";
-const UNLOCK: &str = "DO RELEASE_LOCK(CONCAT('busbar.migrate:', LEFT(SHA2(DATABASE(), 256), 40)))";
+    "SELECT GET_LOCK(CONCAT('busbar.migrate:', LEFT(SHA2(LOWER(DATABASE()), 256), 40)), 10)";
+const UNLOCK: &str =
+    "DO RELEASE_LOCK(CONCAT('busbar.migrate:', LEFT(SHA2(LOWER(DATABASE()), 256), 40)))";
 const WRITERS: &str = "SELECT ID, USER, HOST, COMMAND FROM information_schema.PROCESSLIST \
      WHERE DB = DATABASE() AND ID <> CONNECTION_ID() AND COMMAND NOT IN ('Daemon', 'Binlog Dump', \
      'Binlog Dump GTID') AND COALESCE(INFO, '') NOT LIKE 'SELECT GET_LOCK(CONCAT(''busbar.migrate:%' \
@@ -62,7 +63,7 @@ const WRITERS: &str = "SELECT ID, USER, HOST, COMMAND FROM information_schema.PR
 const PUT: &str =
     "INSERT INTO busbar_v4_records (namespace, address_hash, raw_key, value) VALUES (?, ?, ?, ?)";
 const MARK: &str = "INSERT INTO busbar_v4_meta (k, facts, ready) VALUES (X'01', ?, X'01')";
-const PAGE: usize = 512;
+const PAGE: usize = 64;
 /// The R0 tables' names, by tag (the report's words; 1, 5 and 6 are retired tags this store never writes).
 const TAGS: [&str; TAG_COUNT] = [
     "SUMMARY",
@@ -187,7 +188,10 @@ pub(crate) async fn data(
     gate: Gate<'_>,
 ) -> Result<Done, String> {
     if marker(c).await? {
-        return Ok(Done::bare(Arm::Current));
+        let names = catalog(c).await?;
+        if !needs_quarantine(&names)? {
+            return Ok(Done::bare(Arm::Current));
+        }
     }
     let locked_now = c
         .query_first::<Option<i64>>(LOCK)
@@ -332,7 +336,7 @@ async fn detect(c: &mut Conn) -> Result<Arm, String> {
 async fn catalog(c: &mut Conn) -> Result<Vec<String>, String> {
     c.query(
         "SELECT TABLE_NAME FROM information_schema.tables WHERE TABLE_SCHEMA = DATABASE() \
-         ORDER BY TABLE_NAME",
+         AND TABLE_TYPE = 'BASE TABLE' ORDER BY TABLE_NAME",
     )
     .await
     .map_err(lost)
@@ -357,6 +361,10 @@ thread_local! {
 /// Every arm under the lock: re-detect (a peer may have finished), then the arm's steps.
 async fn locked(c: &mut Conn, crypto: &dyn Crypto, gate: Gate<'_>) -> Result<Done, String> {
     if marker(c).await? {
+        let names = catalog(c).await?;
+        if needs_quarantine(&names)? {
+            quarantine(c, has_saved_tables(&names)).await?;
+        }
         return Ok(Done::bare(Arm::Current));
     }
     let arm = detect(c).await?;
@@ -427,8 +435,57 @@ fn session_line(id: u64, user: Option<&str>, host: Option<&str>, command: Option
     )
 }
 
+/// Whether the `SHOW GRANTS FOR CURRENT_USER()` output grants the global `PROCESS` privilege
+/// (required to see other database accounts' sessions in `information_schema.PROCESSLIST`).
+pub(crate) fn grants_include_process(grants: &[String]) -> bool {
+    grants.iter().any(|line| {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed
+            .get(..6)
+            .filter(|p| p.eq_ignore_ascii_case("GRANT "))
+            .map(|_| &trimmed[6..])
+        else {
+            return false;
+        };
+        let upper = rest.to_ascii_uppercase();
+        let Some(on_idx) = upper.find(" ON ") else {
+            return false;
+        };
+        let target = rest[on_idx + 4..].trim_start();
+        if !target.starts_with("*.* ") && target != "*.*" {
+            return false;
+        }
+        rest[..on_idx].split(',').any(|p| {
+            let p = p.trim();
+            p.eq_ignore_ascii_case("PROCESS")
+                || p.eq_ignore_ascii_case("ALL PRIVILEGES")
+                || p.eq_ignore_ascii_case("ALL")
+        })
+    })
+}
+
+/// Refuse migration unless the connection holds the global `PROCESS` privilege; without it,
+/// `information_schema.PROCESSLIST` hides sessions owned by other MySQL accounts.
+async fn require_process_privilege(c: &mut Conn) -> Result<(), String> {
+    let grants: Vec<String> = c
+        .query("SHOW GRANTS FOR CURRENT_USER()")
+        .await
+        .map_err(lost)?;
+    if !grants_include_process(&grants) {
+        return Err(
+            "PERMISSION: the MySQL account running the 1.5.5 -> 1.6.0 migration lacks the global \
+             PROCESS privilege (`GRANT PROCESS ON *.*`), so it cannot verify that other accounts \
+             have no live 1.5.5 sessions on this database. Grant PROCESS (or run the upgrade as \
+             an account that holds PROCESS) and start 1.6.0 again. Nothing was written"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 /// The live-writer check (§A5): no other connection on this schema, retried each second for 10 s.
 async fn writers(c: &mut Conn) -> Result<(), String> {
+    require_process_privilege(c).await?;
     type Session = (u64, Option<String>, Option<String>, Option<String>);
     for attempt in 0..=10 {
         let found: Vec<Session> = c.query(WRITERS).await.map_err(lost)?;
@@ -615,6 +672,19 @@ fn validate_orphans(names: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether `names` contains any recreated 1.5.5 table or quarantined orphan that requires
+/// `quarantine()` even on a later (`Arm::Current`) boot.
+pub(crate) fn needs_quarantine(names: &[String]) -> Result<bool, String> {
+    validate_orphans(names)?;
+    Ok(OLD[1..].iter().any(|t| names.iter().any(|n| n == *t))
+        || names.iter().any(|n| orphan_base(n).is_some()))
+}
+
+fn has_saved_tables(names: &[String]) -> bool {
+    OLD.iter()
+        .any(|t| names.iter().any(|n| n == &format!("{SAVED}{t}")))
+}
+
 /// The recreated-table rule (§A5 mysql): a 1.5.5 open that read `schema_version` before the
 /// RENAME may recreate its tables later. Quarantine first (one RENAME each), count second: a
 /// seed-only orphan is dropped; one with any other row refuses, every boot, and is kept.
@@ -665,15 +735,40 @@ async fn quarantine(c: &mut Conn, imports: bool) -> Result<(), String> {
         } else {
             "0"
         };
-        let (rows, seed): (u64, u64) = c
-            .query_first(format!(
-                "SELECT COUNT(*), {seed} FROM {}",
-                quote_identifier(orphan)
-            ))
+        let quoted = quote_identifier(orphan);
+        c.query_drop("SET SESSION lock_wait_timeout = 10")
             .await
-            .map_err(lost)?
-            .ok_or_else(missing_count)?;
+            .map_err(lost)?;
+        let lock_res = c.query_drop(format!("LOCK TABLES {quoted} WRITE")).await;
+        let _ = c
+            .query_drop("SET SESSION lock_wait_timeout = DEFAULT")
+            .await;
+        match lock_res {
+            Ok(()) => {}
+            Err(Wire::MySql(e)) if e.code == 1205 => {
+                return Err(format!(
+                    "LIVE_WRITER: a running statement held quarantined 1.5.5 table `{orphan}` for \
+                     10 s; stop every 1.5.5 instance"
+                ))
+            }
+            Err(e) => return Err(lost(e)),
+        }
+        let count_res: Result<Option<(u64, u64)>, Wire> = c
+            .query_first(format!("SELECT COUNT(*), {seed} FROM {quoted}"))
+            .await;
+        let (rows, seed) = match count_res {
+            Ok(Some(pair)) => pair,
+            Ok(None) => {
+                let _ = c.query_drop("UNLOCK TABLES").await;
+                return Err(missing_count());
+            }
+            Err(e) => {
+                let _ = c.query_drop("UNLOCK TABLES").await;
+                return Err(lost(e));
+            }
+        };
         if rows > seed {
+            let _ = c.query_drop("UNLOCK TABLES").await;
             let route = if imports {
                 "copy the rows you keep into the saved 1.5.5 table this upgrade imports from \
                  (`busbar155_<table>`), then"
@@ -686,9 +781,9 @@ async fn quarantine(c: &mut Conn, imports: bool) -> Result<(), String> {
                  DROP TABLE `{orphan}`, and start 1.6.0 again"
             ));
         }
-        c.query_drop(format!("DROP TABLE {}", quote_identifier(orphan)))
-            .await
-            .map_err(lost)?;
+        let drop_res = c.query_drop(format!("DROP TABLE {quoted}")).await;
+        let _ = c.query_drop("UNLOCK TABLES").await;
+        drop_res.map_err(lost)?;
     }
     Ok(())
 }
@@ -977,11 +1072,12 @@ impl Legacy {
 /// unsigned integer above `i64::MAX`, text that is not UTF-8, another type).
 fn cell(v: &Value) -> Option<Cell<'_>> {
     match v {
-        Value::NULL => Some(Cell::Null),
+        Value::Null => Some(Cell::Null),
         Value::Int(i) => Some(Cell::Int(*i)),
         Value::UInt(u) => i64::try_from(*u).ok().map(Cell::Int),
         Value::Bytes(b) => std::str::from_utf8(b).ok().map(Cell::Text),
-        _ => None,
+        #[cfg(test)]
+        Value::Float(_) => None,
     }
 }
 
@@ -990,7 +1086,7 @@ fn param(cell: Cell<'_>) -> Value {
         Cell::Int(i) => Value::Int(i),
         Cell::Text(t) => Value::Bytes(t.as_bytes().to_vec()),
         Cell::Blob(b) => Value::Bytes(b.to_vec()),
-        Cell::Null | Cell::Real(_) => Value::NULL,
+        Cell::Null | Cell::Real(_) => Value::Null,
     }
 }
 
@@ -1352,9 +1448,10 @@ async fn convert(
     #[cfg(test)]
     if TAMPER.with(|t| t.replace(false)) {
         let _ = tx
-            .query_drop(
+            .exec_drop(
                 "UPDATE busbar_v4_records SET value = CONCAT(value, X'00') \
-                 WHERE namespace = 'busbar.import.r0' LIMIT 1",
+                 WHERE namespace = ? LIMIT 1",
+                (IMPORT_NS.to_vec(),),
             )
             .await;
     }
@@ -1574,10 +1671,21 @@ async fn derive(c: &mut Conn, key: &[u8], tables: &[Legacy]) -> Result<Option<Se
     let n = spec.order_len();
     let (filter, params) = if spec.keys == 0 {
         (String::new(), Params::Empty)
-    } else {
+    } else if spec.order == spec.order_expr {
         (
-            format!(" WHERE ({}) = ({})", spec.order_expr, placeholders(n)),
+            format!(" WHERE ({}) = ({})", spec.order, placeholders(n)),
             Params::Positional(primary.iter().map(|p| param(*p)).collect()),
+        )
+    } else {
+        let ph = placeholders(n);
+        let mut values: Vec<Value> = primary.iter().map(|p| param(*p)).collect();
+        values.extend(primary.iter().map(|p| param(*p)));
+        (
+            format!(
+                " WHERE ({}) = ({ph}) AND ({}) = ({ph})",
+                spec.order, spec.order_expr
+            ),
+            Params::Positional(values),
         )
     };
     let row: Option<Row> = c
@@ -1608,17 +1716,18 @@ fn cursor_hash(crypto: &dyn Crypto, values: &[Value]) -> Result<[u8; 32], String
     let mut total = 0usize;
     for v in values {
         let part = match v {
-            Value::NULL => 1usize,
+            Value::Null => 1usize,
             Value::Int(_) | Value::UInt(_) => 9usize,
             Value::Bytes(b) => 9usize.checked_add(b.len()).ok_or_else(digest_lost)?,
-            _ => 1usize,
+            #[cfg(test)]
+            Value::Float(_) => return Err(digest_lost()),
         };
         total = total.checked_add(part).ok_or_else(digest_lost)?;
     }
     let mut buf = SecureVec::with_capacity(total).map_err(|_| digest_lost())?;
     for v in values {
         match v {
-            Value::NULL => buf.push(0).map_err(|_| digest_lost())?,
+            Value::Null => buf.push(0).map_err(|_| digest_lost())?,
             Value::Int(i) => {
                 buf.push(1).map_err(|_| digest_lost())?;
                 buf.extend(&i.to_le_bytes()).map_err(|_| digest_lost())?;
@@ -1633,7 +1742,8 @@ fn cursor_hash(crypto: &dyn Crypto, values: &[Value]) -> Result<[u8; 32], String
                     .map_err(|_| digest_lost())?;
                 buf.extend(b).map_err(|_| digest_lost())?;
             }
-            _ => buf.push(4).map_err(|_| digest_lost())?,
+            #[cfg(test)]
+            Value::Float(_) => return Err(digest_lost()),
         }
     }
     let digest = crypto
@@ -1689,7 +1799,12 @@ async fn put_import(
         .map_err(|_| digest_lost())?;
     c.exec_drop(
         PUT,
-        (IMPORT_NS, hash.as_slice(), key.as_slice(), value.as_slice()),
+        (
+            IMPORT_NS.as_slice(),
+            hash.as_slice(),
+            key.as_slice(),
+            value.as_slice(),
+        ),
     )
     .await
     .map_err(lost)

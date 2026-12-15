@@ -20,6 +20,8 @@ mod engine;
 mod migrate;
 /// The `mysql://` URL.
 mod opts;
+/// First-party sans-IO MySQL/MariaDB wire codec (zero crypto dependencies).
+mod proto;
 /// The native tables, their marker and its admission.
 mod schema;
 /// The settings bag and its bag rule.
@@ -33,6 +35,10 @@ mod wire;
 const NAME: &str = "busbar-store-mysql";
 
 pub use door::{MysqlStore, PLUGIN};
+
+#[cfg(test)]
+#[path = "tests/local_crypto.rs"]
+pub(crate) mod local_crypto;
 
 #[cfg(test)]
 #[path = "tests/oss_refusals.rs"]
