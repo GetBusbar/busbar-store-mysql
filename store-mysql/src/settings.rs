@@ -850,9 +850,38 @@ mod tests {
         );
     }
 
+    /// #28: a whole number settles however it is written (a fraction of zeros, an exponent, past u64: saturated);
+    /// a fraction, a negative number, zero in any spelling, or a value that is no number is refused at settle.
     #[test]
     fn non_u64_or_non_positive_input_budgets_are_refused() {
-        for raw_budget in ["-1", "16777216.0", "1e7", "18446744073709551616", "null"] {
+        for (raw_budget, budget) in [
+            ("16777216.0", 16_777_216),
+            ("1e7", 10_000_000),
+            ("18446744073709551616", isize::MAX as usize),
+        ] {
+            let doc = format!(r#"{{"url":"{URL}","input_budget":{raw_budget}}}"#);
+            match settle(doc.as_bytes()) {
+                Ok(s) => assert_eq!(s.budget, budget, "{raw_budget}"),
+                Err(err) => panic!("input_budget {raw_budget} settles: {}", err.text()),
+            }
+        }
+        for raw_budget in [
+            "-1",
+            "-16777216",
+            "-1.6777216e7",
+            "0",
+            "-0",
+            "0.0",
+            "0e999",
+            "0.5",
+            "16777216.5",
+            "16777216.00000000000000001",
+            "9007199254740992.5",
+            "1e-1",
+            "16777216000001e-6",
+            "null",
+            "\"16777216\"",
+        ] {
             let doc = format!(r#"{{"url":"{URL}","input_budget":{raw_budget}}}"#);
             let err = match settle(doc.as_bytes()) {
                 Err(err) => err,
@@ -860,6 +889,48 @@ mod tests {
             };
             assert_eq!(err.code(), refused::R_CONFIG, "{raw_budget}");
             assert!(!err.text().contains("u:p@"), "{raw_budget}: {}", err.text());
+        }
+    }
+
+    /// #28 (ASSERTION-MIGRATION: the schema and `open` give one verdict): on a representative set of JSON spellings
+    /// of `input_budget`, each within the locked `jsonschema` crate's precision, the published schema admits a form
+    /// exactly when `open` accepts it: whole numbers written with a fraction or an exponent (the schema's `integer`
+    /// admits them) and integers past u64 (the schema names no maximum). This is not every number form.
+    ///
+    /// Why only these: the dev-only `jsonschema` crate reads numbers as `f64` (its `arbitrary-precision` feature
+    /// needs `num-bigint`, which the locked build does not carry), so on a form whose fraction or exponent needs
+    /// more than `f64`'s 53-bit mantissa it would judge a rounded number, not the one written. Those edge cases
+    /// (`9007199254740992.5`, `16777216.00000000000000001`, `1e400`, ...) are asserted directly against
+    /// `whole_number` and `settle` instead, in `a_whole_number_budget_reads_exactly_in_every_spelling_and_saturates`
+    /// and `non_u64_or_non_positive_input_budgets_are_refused`.
+    #[test]
+    fn the_schema_and_open_give_one_verdict_on_representative_input_budget_forms_within_f64() {
+        let schema: Value = serde_json::from_str(SETTINGS_SCHEMA).unwrap();
+        let validator = jsonschema::validator_for(&schema).unwrap();
+        for (raw, admitted) in [
+            ("16777216", true),
+            ("16777216.0", true),
+            ("16777216e0", true),
+            ("1.6777216e7", true),
+            ("1.6777216E+7", true),
+            ("167772160e-1", true),
+            ("67108864.000", true),
+            ("18446744073709551615", true),
+            ("18446744073709551616", true),
+            ("1e30", true),
+            ("16777215.0", false),
+            ("16777216.5", false),
+            ("1e7", false),
+            ("0.0", false),
+            ("-0", false),
+            ("-16777216", false),
+        ] {
+            let json = format!(r#"{{"url":"{URL}","input_budget":{raw}}}"#);
+            let v: Value = serde_json::from_str(&json).unwrap();
+            assert_eq!(validator.is_valid(&v), admitted, "the schema on {raw}");
+            // What `open` runs: settle, then the floor (B1); `check` runs the same (k1).
+            let opens = settle(json.as_bytes()).and_then(|s| budget_floor(s.budget));
+            assert_eq!(opens.is_ok(), admitted, "open on {raw}");
         }
     }
 }
