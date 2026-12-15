@@ -484,7 +484,6 @@ pub(crate) fn decode_dataset(req: &[u8], budget: usize) -> Result<[u8; 16]> {
 #[test]
 fn scan_reuses_verified_address_hashes_when_fetching_values() {
     use busbar_plugin_sdk::host::Hash;
-    use sha2::Digest as _;
     use std::io::{Read, Write};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -496,7 +495,7 @@ fn scan_reuses_verified_address_hashes_when_fetching_values() {
             match hash {
                 Hash::Sha256 => {
                     self.sha256.fetch_add(1, Ordering::Relaxed);
-                    Ok(SecureVec::from(sha2::Sha256::digest(data).to_vec()))
+                    Ok(SecureVec::from(crate::local_crypto::sha256(data).to_vec()))
                 }
                 _ => panic!("unexpected hash {hash:?}"),
             }
@@ -578,7 +577,7 @@ fn scan_reuses_verified_address_hashes_when_fetching_values() {
         .map(|(k, v)| {
             let mut cat = ns.to_vec();
             cat.extend_from_slice(&k);
-            let h: [u8; 32] = sha2::Sha256::digest(&cat).into();
+            let h: [u8; 32] = crate::local_crypto::sha256(&cat);
             (h, k, v)
         })
         .collect();

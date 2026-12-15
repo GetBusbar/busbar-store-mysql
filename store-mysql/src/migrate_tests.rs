@@ -38,9 +38,7 @@ fn run<F: std::future::Future>(future: F) -> F::Output {
 
 // ---- The host crypto, in this crate's tests ----
 
-#[path = "tests/local_crypto.rs"]
-mod local_crypto;
-use local_crypto::LocalCrypto;
+use crate::local_crypto::LocalCrypto;
 
 #[path = "tests/capacity.rs"]
 mod capacity;
@@ -219,6 +217,9 @@ fn database(url: &str, tag: &str) -> String {
     admin.query_drop(format!("CREATE DATABASE {name}")).unwrap();
     admin
         .query_drop(format!("GRANT ALL PRIVILEGES ON {name}.* TO '{user}'@'%'"))
+        .unwrap();
+    admin
+        .query_drop(format!("GRANT PROCESS ON *.* TO '{user}'@'%'"))
         .unwrap();
     let (base, query) = url
         .split_once('?')
@@ -520,7 +521,7 @@ fn recoverable_rows_without_a_key_refuse_with_nothing_written() {
     assert_eq!(image(&db), before);
     let free: Option<i64> = raw(&db)
         .query_first(
-            "SELECT IS_FREE_LOCK(CONCAT('busbar.migrate:', LEFT(SHA2(DATABASE(), 256), 40)))",
+            "SELECT IS_FREE_LOCK(CONCAT('busbar.migrate:', LEFT(SHA2(LOWER(DATABASE()), 256), 40)))",
         )
         .unwrap();
     assert_eq!(free, Some(1));
@@ -1056,7 +1057,7 @@ fn core_row_conversion_requires_the_exact_selected_width() {
     for spec in &super::SPECS {
         let width = spec.select.split(',').count();
         for length in [0, width - 1, width + 1] {
-            let values = vec![super::Value::NULL; length];
+            let values = vec![super::Value::Null; length];
             let result = super::encode(spec, &values);
             assert!(result.is_err(), "{} width {length}", spec.table);
             assert!(result.unwrap_err().starts_with("UNKNOWN:"));
@@ -1073,12 +1074,12 @@ fn legacy_row_conversion_requires_primary_keys_plus_exact_column_width() {
         &["id".into()],
     );
     for length in [0, 1, 2, 4] {
-        let values = vec![super::Value::NULL; length];
+        let values = vec![super::Value::Null; length];
         let result = legacy.encode(&values);
         assert!(result.is_err(), "legacy width {length}");
         assert!(result.unwrap_err().starts_with("UNKNOWN:"));
     }
-    assert!(legacy.encode(&vec![super::Value::NULL; 3]).is_ok());
+    assert!(legacy.encode(&vec![super::Value::Null; 3]).is_ok());
 }
 
 #[test]
@@ -1670,7 +1671,7 @@ fn api_key_import(table: &super::Legacy, i: usize, labels: &Bytes) -> (Vec<u8>, 
         .iter()
         .zip(api_key_types())
         .map(|(field, ty)| match field {
-            None => Value::NULL,
+            None => Value::Null,
             Some(b) if ty == TINY || ty == LONGLONG => {
                 Value::Int(std::str::from_utf8(b).unwrap().parse().unwrap())
             }
@@ -1856,4 +1857,73 @@ fn a_page_fetch_is_the_longest_prefix_within_the_byte_budget() {
     }
     // Only the first row decides: a later one that large ends the page before it.
     assert_eq!(page_fetch(&[10, u64::MAX], 3), Ok(1));
+}
+
+#[test]
+fn migration_lock_normalizes_database_case_and_bounds_page_size() {
+    assert!(
+        super::LOCK.contains("LOWER(DATABASE())"),
+        "LOCK must normalize DATABASE() case for lower_case_table_names=2: {}",
+        super::LOCK
+    );
+    assert!(
+        super::UNLOCK.contains("LOWER(DATABASE())"),
+        "UNLOCK must normalize DATABASE() case for lower_case_table_names=2: {}",
+        super::UNLOCK
+    );
+    const {
+        assert!(super::PAGE <= 64);
+    }
+}
+
+#[test]
+fn process_privilege_check_requires_global_process_or_all_grant() {
+    let g = |rows: &[&str]| rows.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    assert!(super::grants_include_process(&g(&[
+        "GRANT PROCESS ON *.* TO `busbar`@`%`",
+    ])));
+    assert!(super::grants_include_process(&g(&[
+        "GRANT SELECT, PROCESS, REPLICATION CLIENT ON *.* TO 'u'@'%'",
+    ])));
+    assert!(super::grants_include_process(&g(&[
+        "GRANT ALL PRIVILEGES ON *.* TO `root`@`localhost` WITH GRANT OPTION",
+    ])));
+    assert!(!super::grants_include_process(&g(&[
+        "GRANT USAGE ON *.* TO `busbar`@`%`",
+        "GRANT ALL PRIVILEGES ON `busbar_store`.* TO `busbar`@`%`",
+    ])));
+    assert!(!super::grants_include_process(&g(&[
+        "GRANT SELECT ON `process`.* TO `busbar`@`%`",
+    ])));
+    assert!(!super::grants_include_process(&[]));
+}
+
+#[test]
+fn later_boot_quarantine_detects_recreated_tables_and_orphans() {
+    let s = |rows: &[&str]| rows.iter().map(|t| (*t).to_owned()).collect::<Vec<_>>();
+    assert_eq!(
+        super::needs_quarantine(&s(&[
+            "busbar_v4_meta",
+            "busbar_v4_records",
+            "busbar_v4_slots",
+            "store_meta",
+            "busbar155_api_keys",
+        ])),
+        Ok(false)
+    );
+    assert_eq!(
+        super::needs_quarantine(&s(&["busbar_v4_meta", "store_meta", "api_keys"])),
+        Ok(true)
+    );
+    assert_eq!(
+        super::needs_quarantine(&s(&[
+            "busbar_v4_meta",
+            "store_meta",
+            "busbar16_orphan_api_keys_1700000000",
+        ])),
+        Ok(true)
+    );
+    assert!(
+        super::needs_quarantine(&s(&["busbar_v4_meta", "busbar16_orphan_unrelated",])).is_err()
+    );
 }

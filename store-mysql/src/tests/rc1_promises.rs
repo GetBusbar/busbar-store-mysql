@@ -13,7 +13,6 @@
 //! answers the handshake response with a scripted byte stream, and checks every byte the store sent back.
 
 use super::*;
-use sha2::Digest as _;
 use std::io::{Read, Write};
 use std::time::Duration;
 
@@ -52,7 +51,7 @@ impl Recording {
 impl Crypto for Recording {
     fn digest(&self, hash: Hash, data: &[u8]) -> Result<SecureVec> {
         match hash {
-            Hash::Sha256 => Ok(SecureVec::from(sha2::Sha256::digest(data).to_vec())),
+            Hash::Sha256 => Ok(SecureVec::from(crate::local_crypto::sha256(data).to_vec())),
             _ => Err(Error::Crypto(CryptoErr::Unavailable)),
         }
     }
@@ -71,7 +70,7 @@ impl Crypto for Recording {
 
 /// The 64 lowercase hex digits of the SHA-256 of `der`: the URL's `server_public_key_sha256` value.
 fn pin_of(der: &[u8]) -> String {
-    sha2::Sha256::digest(der)
+    crate::local_crypto::sha256(der)
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
