@@ -965,6 +965,46 @@ mod tests {
         }
     }
 
+    /// #28: every spelling of a whole number reads exactly as that number (no floating-point rounding), and one past
+    /// `isize::MAX`, however large, saturates there.
+    #[test]
+    fn a_whole_number_budget_reads_exactly_in_every_spelling_and_saturates() {
+        let cap = isize::MAX as u64;
+        for (raw, n) in [
+            ("16777216", 16_777_216),
+            ("16777216.0", 16_777_216),
+            ("16777216e0", 16_777_216),
+            ("16777216E+0", 16_777_216),
+            ("1.6777216e7", 16_777_216),
+            ("1.6777216E+7", 16_777_216),
+            ("167772160e-1", 16_777_216),
+            ("167772160.000e-1", 16_777_216),
+            ("0.016777216e9", 16_777_216),
+            // Past f64's exact integers; saturates at a 32-bit target's cap.
+            ("9007199254740993.0", 9_007_199_254_740_993u64.min(cap)),
+            ("9223372036854775807", cap),
+            ("9223372036854775808", cap),
+            ("18446744073709551615", cap),
+            ("18446744073709551616", cap),
+            ("1e30", cap),
+            ("1e400", cap),
+            ("1e99999999999999999999999", cap),
+        ] {
+            assert_eq!(whole_number(raw.as_bytes()), Some(n), "{raw}");
+        }
+        for raw in [
+            "1.5",
+            "1e-1",
+            "9007199254740992.5",
+            "9007199254740993.5",
+            "16777216.00000000000000001",
+            "1e-99999999999999999999999",
+        ] {
+            assert_eq!(whole_number(raw.as_bytes()), None, "{raw}");
+        }
+        assert_eq!(whole_number(b"-0.0e5"), Some(0));
+    }
+
     /// #28 (ASSERTION-MIGRATION: the schema and `open` give one verdict): on a representative set of JSON spellings
     /// of `input_budget`, each within the locked `jsonschema` crate's precision, the published schema admits a form
     /// exactly when `open` accepts it: whole numbers written with a fraction or an exponent (the schema's `integer`

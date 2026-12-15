@@ -1829,3 +1829,31 @@ fn verify_reads_import_rows_over_the_client_reply_limit_in_byte_bounded_pages() 
     });
     server.join().unwrap();
 }
+
+/// #27: a probed page is fetched as the longest prefix whose worst-case reply fits the byte budget, never as
+/// nothing while rows remain (a lone row over the budget is fetched alone), and a first row the client could never
+/// read is refused before any fetch asks for it.
+#[test]
+fn a_page_fetch_is_the_longest_prefix_within_the_byte_budget() {
+    use super::{page_fetch, PAGE_BYTES};
+    use crate::wire::MAX_RESULT_BYTES;
+    let limit = MAX_RESULT_BYTES as u64;
+    assert_eq!(page_fetch(&[], 3), Ok(0));
+    assert_eq!(page_fetch(&[10; 512], 3), Ok(512));
+    // Each row's worst case is a quarter of the budget plus its three length prefixes: three fit, four do not.
+    assert_eq!(page_fetch(&[PAGE_BYTES / 16; 8], 3), Ok(3));
+    // Over the paging budget but readable: fetched alone.
+    assert_eq!(page_fetch(&[PAGE_BYTES; 2], 3), Ok(1));
+    // Its stored bytes and a nine-byte worst-case length prefix per column fit the client's limit exactly.
+    assert_eq!(page_fetch(&[limit - 27, 1], 3), Ok(1));
+    // Its stored bytes plus the worst-case prefixes could cross the client's limit: refused unfetched. At
+    // `limit - 3` over three columns (a 32-byte hash, a 1-byte key and a value of `limit - 36` bytes) one length
+    // byte per column would sum to exactly the limit, yet the value's prefix alone is nine bytes, so the reply is
+    // `limit + 8`.
+    for first in [limit - 26, limit - 3, limit - 2, limit, limit + 1, u64::MAX] {
+        let refused = page_fetch(&[first, 1], 3).expect_err("an unreadable row is refused");
+        assert!(refused.starts_with("UNKNOWN:"), "{refused}");
+    }
+    // Only the first row decides: a later one that large ends the page before it.
+    assert_eq!(page_fetch(&[10, u64::MAX], 3), Ok(1));
+}
