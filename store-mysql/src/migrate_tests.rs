@@ -1272,6 +1272,29 @@ fn a_keyset_page_that_does_not_move_is_refused() {
     );
 }
 
+/// A missing PROCESS grant is the operator's to fix (CONFIG), never a data version this build cannot convert;
+/// only the four version words answer R_VERSION.
+#[test]
+fn a_missing_process_grant_is_a_config_refusal_not_a_version() {
+    use busbar_plugin_sdk::fail::refused;
+    assert!(super::NO_PROCESS_PRIVILEGE.starts_with("PERMISSION: "));
+    assert_eq!(
+        super::fail_of(super::NO_PROCESS_PRIVILEGE.to_owned()).code(),
+        refused::R_CONFIG
+    );
+    assert_eq!(
+        super::fail_of(super::NO_CHECK_ENFORCEMENT.to_owned()).code(),
+        refused::R_CONFIG
+    );
+    for word in ["NEWER", "UNSUPPORTED", "UNKNOWN", "VERIFY"] {
+        assert_eq!(
+            super::fail_of(format!("{word}: a data version")).code(),
+            refused::R_VERSION,
+            "{word}"
+        );
+    }
+}
+
 /// A live-writer refusal lists the server's session text escaped.
 #[test]
 fn a_listed_session_escapes_the_servers_text() {

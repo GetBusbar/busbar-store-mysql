@@ -481,15 +481,23 @@ pub(crate) fn decode_dataset(req: &[u8], budget: usize) -> Result<[u8; 16]> {
     req.try_into().map_err(|_| Bad::Dataset.fail())
 }
 
-#[test]
-fn scan_reuses_verified_address_hashes_when_fetching_values() {
+/// A scripted MySQL server for driving the engine over a real socket (this file's tests only).
+mod scripted {
+    use super::{Crypto, SecureVec};
     use busbar_plugin_sdk::host::Hash;
     use std::io::{Read, Write};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    struct CountingCrypto {
-        sha256: AtomicUsize,
+    pub(super) const BLOB: u8 = 0xfc;
+    pub(super) const LONGLONG: u8 = 0x08;
+    /// An OK packet answering a command.
+    pub(super) const OK: [u8; 7] = [0x00, 0, 0, 0x02, 0x00, 0, 0];
+
+    /// The host's crypto as the engine sees it, counting SHA-256 digests.
+    pub(super) struct CountingCrypto {
+        pub(super) sha256: AtomicUsize,
     }
+
     impl Crypto for CountingCrypto {
         fn digest(&self, hash: Hash, data: &[u8]) -> crate::wire::Result<SecureVec> {
             match hash {
@@ -509,7 +517,7 @@ fn scan_reuses_verified_address_hashes_when_fetching_values() {
         }
     }
 
-    fn pkt(seq: u8, payload: &[u8]) -> Vec<u8> {
+    pub(super) fn pkt(seq: u8, payload: &[u8]) -> Vec<u8> {
         let len = u32::try_from(payload.len()).unwrap().to_le_bytes();
         let mut out = Vec::with_capacity(4 + payload.len());
         out.extend_from_slice(&[len[0], len[1], len[2], seq]);
@@ -517,7 +525,7 @@ fn scan_reuses_verified_address_hashes_when_fetching_values() {
         out
     }
 
-    fn read_pkt(stream: &mut std::net::TcpStream) -> Option<(u8, Vec<u8>)> {
+    pub(super) fn read_pkt(stream: &mut std::net::TcpStream) -> Option<(u8, Vec<u8>)> {
         let mut hdr = [0u8; 4];
         stream.read_exact(&mut hdr).ok()?;
         let len = usize::from(hdr[0]) | usize::from(hdr[1]) << 8 | usize::from(hdr[2]) << 16;
@@ -532,7 +540,7 @@ fn scan_reuses_verified_address_hashes_when_fetching_values() {
         ]
     }
 
-    fn text_row(fields: &[Option<&[u8]>]) -> Vec<u8> {
+    pub(super) fn text_row(fields: &[Option<&[u8]>]) -> Vec<u8> {
         let mut out = Vec::new();
         for f in fields {
             match f {
@@ -547,7 +555,7 @@ fn scan_reuses_verified_address_hashes_when_fetching_values() {
         out
     }
 
-    fn send_result(sock: &mut std::net::TcpStream, cols: &[u8], rows: &[Vec<u8>]) {
+    pub(super) fn send_result(sock: &mut std::net::TcpStream, cols: &[u8], rows: &[Vec<u8>]) {
         let mut seq = 1u8;
         sock.write_all(&pkt(seq, &[cols.len() as u8])).unwrap();
         seq += 1;
@@ -564,8 +572,40 @@ fn scan_reuses_verified_address_hashes_when_fetching_values() {
         sock.write_all(&pkt(seq, &[0xfe, 0, 0, 0x02, 0])).unwrap();
     }
 
-    const BLOB: u8 = 0xfc;
-    const LONGLONG: u8 = 0x08;
+    /// Accept one client: greet it, admit its login, and answer its session setup.
+    pub(super) fn accept(listener: &std::net::TcpListener) -> std::net::TcpStream {
+        let (mut sock, _) = listener.accept().unwrap();
+        let caps: u32 = 0x0000_0200 | 0x0000_8000 | 0x0008_0000;
+        let mut greet = Vec::new();
+        greet.push(10);
+        greet.extend_from_slice(b"8.0.36\0");
+        greet.extend_from_slice(&1u32.to_le_bytes());
+        greet.extend_from_slice(&[1u8; 8]);
+        greet.push(0);
+        greet.extend_from_slice(&(caps as u16).to_le_bytes());
+        greet.push(45);
+        greet.extend_from_slice(&2u16.to_le_bytes());
+        greet.extend_from_slice(&((caps >> 16) as u16).to_le_bytes());
+        greet.push(21);
+        greet.extend_from_slice(&[0u8; 10]);
+        greet.extend_from_slice(&[2u8; 12]);
+        greet.push(0);
+        greet.extend_from_slice(b"mysql_native_password\0");
+        sock.write_all(&pkt(0, &greet)).unwrap();
+        let _ = read_pkt(&mut sock).unwrap();
+        sock.write_all(&pkt(2, &OK)).unwrap();
+        // INIT_BATCH
+        let _ = read_pkt(&mut sock).unwrap();
+        sock.write_all(&pkt(1, &OK)).unwrap();
+        sock
+    }
+}
+
+#[test]
+fn scan_reuses_verified_address_hashes_when_fetching_values() {
+    use self::scripted::*;
+    use std::io::Write;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     let ns = [2u8; 16];
     let mut entries = vec![
@@ -587,32 +627,11 @@ fn scan_reuses_verified_address_hashes_when_fetching_values() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let server = std::thread::spawn(move || {
-        let (mut sock, _) = listener.accept().unwrap();
-        let caps: u32 = 0x0000_0200 | 0x0000_8000 | 0x0008_0000;
-        let mut greet = Vec::new();
-        greet.push(10);
-        greet.extend_from_slice(b"8.0.36\0");
-        greet.extend_from_slice(&1u32.to_le_bytes());
-        greet.extend_from_slice(&[1u8; 8]);
-        greet.push(0);
-        greet.extend_from_slice(&(caps as u16).to_le_bytes());
-        greet.push(45);
-        greet.extend_from_slice(&2u16.to_le_bytes());
-        greet.extend_from_slice(&((caps >> 16) as u16).to_le_bytes());
-        greet.push(21);
-        greet.extend_from_slice(&[0u8; 10]);
-        greet.extend_from_slice(&[2u8; 12]);
-        greet.push(0);
-        greet.extend_from_slice(b"mysql_native_password\0");
-        sock.write_all(&pkt(0, &greet)).unwrap();
-        let _ = read_pkt(&mut sock).unwrap();
-        sock.write_all(&pkt(2, &[0x00, 0, 0, 0x02, 0x00, 0, 0]))
-            .unwrap();
-        // INIT_BATCH, SET ISOLATION, START TRANSACTION
-        for _ in 0..3 {
+        let mut sock = accept(&listener);
+        // SET ISOLATION, START TRANSACTION
+        for _ in 0..2 {
             let _ = read_pkt(&mut sock).unwrap();
-            sock.write_all(&pkt(1, &[0x00, 0, 0, 0x02, 0x00, 0, 0]))
-                .unwrap();
+            sock.write_all(&pkt(1, &OK)).unwrap();
         }
         // generation lookup -> 0 rows
         let _ = read_pkt(&mut sock).unwrap();
@@ -647,8 +666,7 @@ fn scan_reuses_verified_address_hashes_when_fetching_values() {
         send_result(&mut sock, &[BLOB, BLOB], &val_rows);
         // COMMIT
         let _ = read_pkt(&mut sock).unwrap();
-        sock.write_all(&pkt(1, &[0x00, 0, 0, 0x02, 0x00, 0, 0]))
-            .unwrap();
+        sock.write_all(&pkt(1, &OK)).unwrap();
     });
 
     let opts = crate::opts::Opts::parse(&format!(
@@ -694,4 +712,116 @@ fn scan_reuses_verified_address_hashes_when_fetching_values() {
         );
     });
     server.join().unwrap();
+}
+
+/// A range delete binds as many hashes per statement as the explicit client packet ceiling admits (all of a key
+/// batch without one), and the batched statement it sends fits that ceiling.
+#[test]
+fn a_range_delete_batches_its_hashes_within_the_packet_bound() {
+    assert_eq!(delete_rows(None).unwrap(), FETCH_ROWS);
+    for bound in [1024, 4096, 1 << 20] {
+        let rows = delete_rows(Some(bound)).unwrap();
+        assert!((1..=FETCH_ROWS).contains(&rows), "{bound}: {rows}");
+        assert!(
+            !slot::capacity_exceeded([1, delete_len(rows).unwrap()], bound),
+            "{bound}: {rows}"
+        );
+        let next = delete_len(rows + 1).unwrap();
+        assert!(
+            rows == FETCH_ROWS || slot::capacity_exceeded([1, next], bound),
+            "{bound}: {rows}"
+        );
+    }
+    assert_eq!(delete_rows(Some(1 << 20)).unwrap(), FETCH_ROWS);
+}
+
+/// A range delete sends one batched DELETE per key batch, not one round trip per matching key, while the
+/// namespace's exclusive lock is held; only the matching keys' hashes are in it.
+#[test]
+fn a_range_delete_sends_one_delete_per_key_batch() {
+    use self::scripted::*;
+    use std::io::Write;
+    use std::sync::atomic::AtomicUsize;
+
+    let ns = [2u8; 16];
+    let hex = |h: &[u8; 32]| h.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let keys: [&[u8]; 5] = [b"pa", b"pb", b"pc", b"pzz", b"qa"];
+    let mut rows: Vec<([u8; 32], Vec<u8>)> = keys
+        .iter()
+        .map(|k| {
+            let mut cat = ns.to_vec();
+            cat.extend_from_slice(k);
+            (crate::local_crypto::sha256(&cat), k.to_vec())
+        })
+        .collect();
+    rows.sort_by_key(|(h, _)| *h);
+    let server_rows = rows.clone();
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let mut sock = accept(&listener);
+        // key batch 1: lengths, then keys
+        let _ = read_pkt(&mut sock).unwrap();
+        let len_rows: Vec<Vec<u8>> = server_rows
+            .iter()
+            .map(|(h, k)| {
+                let kl = k.len().to_string();
+                text_row(&[Some(h.as_slice()), Some(kl.as_bytes())])
+            })
+            .collect();
+        send_result(&mut sock, &[BLOB, LONGLONG], &len_rows);
+        let _ = read_pkt(&mut sock).unwrap();
+        let key_rows: Vec<Vec<u8>> = server_rows
+            .iter()
+            .map(|(h, k)| text_row(&[Some(h.as_slice()), Some(k.as_slice())]))
+            .collect();
+        send_result(&mut sock, &[BLOB, BLOB], &key_rows);
+        // every DELETE until key batch 2's lengths, which answer no rows
+        let mut deletes = Vec::new();
+        loop {
+            let (_, body) = read_pkt(&mut sock).unwrap();
+            let text = String::from_utf8_lossy(&body[1..]).into_owned();
+            if !text.starts_with("DELETE") {
+                send_result(&mut sock, &[BLOB, LONGLONG], &[]);
+                return deletes;
+            }
+            deletes.push(text);
+            sock.write_all(&pkt(1, &OK)).unwrap();
+        }
+    });
+
+    let opts = crate::opts::Opts::parse(&format!(
+        "mysql://u@127.0.0.1:{}/d?ssl-mode=DISABLED",
+        addr.port()
+    ))
+    .unwrap();
+    let crypto = CountingCrypto {
+        sha256: AtomicUsize::new(0),
+    };
+    let m = Mutn {
+        ns,
+        tag: busbar_plugin_sdk::typed::store::MUTATION_DELETE_RANGE,
+        key: SecureVec::from(b"p".to_vec()),
+        value: SecureVec::new(),
+        exact_length: 2,
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let stream = std::net::TcpStream::connect(addr).unwrap();
+        let mut conn = Conn::open_socket(&crypto, &opts, stream).await.unwrap();
+        delete_range(&mut conn, &crypto, &m)
+            .await
+            .expect("range delete succeeds");
+    });
+    let deletes = server.join().unwrap();
+    assert_eq!(deletes.len(), 1, "{deletes:?}");
+    assert!(deletes[0].contains("address_hash IN ("), "{}", deletes[0]);
+    for (h, k) in &rows {
+        let doomed = k.len() == 2 && k.starts_with(b"p");
+        assert_eq!(deletes[0].contains(&hex(h)), doomed, "{k:?}");
+    }
 }
