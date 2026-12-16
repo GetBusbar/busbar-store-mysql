@@ -13,6 +13,7 @@
 //! answers the handshake response with a scripted byte stream, and checks every byte the store sent back.
 
 use super::*;
+use crate::mock_mysql::{packet, OK};
 use std::io::{Read, Write};
 use std::time::Duration;
 
@@ -81,19 +82,6 @@ fn pem_of(der: &[u8]) -> Vec<u8> {
     let b64 = base64::engine::general_purpose::STANDARD.encode(der);
     format!("-----BEGIN PUBLIC KEY-----\n{b64}\n-----END PUBLIC KEY-----\n").into_bytes()
 }
-
-/// One MySQL packet: the 3-byte little-endian length, the sequence id, the payload.
-fn packet(seq: u8, payload: &[u8]) -> Vec<u8> {
-    let len = u32::try_from(payload.len())
-        .expect("a small packet")
-        .to_le_bytes();
-    let mut out = vec![len[0], len[1], len[2], seq];
-    out.extend_from_slice(payload);
-    out
-}
-
-/// An OK packet (affected 0, insert id 0, status SERVER_STATUS_AUTOCOMMIT, no warnings).
-const OK: [u8; 7] = [0x00, 0, 0, 0x02, 0x00, 0, 0];
 
 /// The password and its NUL XORed with the scramble: the plaintext the RSA step must encrypt.
 fn masked_password() -> Vec<u8> {
