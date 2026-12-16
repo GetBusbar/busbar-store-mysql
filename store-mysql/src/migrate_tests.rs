@@ -658,11 +658,6 @@ fn verify_refuses_an_invented_or_a_dropped_row_and_rolls_back() {
 fn recreated_1_5_5_tables_are_quarantined_and_dropped_only_when_seed_only() {
     let Some(url) = server() else { return };
     let ddl = schema_fixtures::V1_0_6_SCHEMA;
-    // The later pre-release shapes are not this case's; the module is shared.
-    let _ = (
-        schema_fixtures::V6_PLANE_TABLES,
-        schema_fixtures::V10_SCHEMA,
-    );
     for (case, row, refused) in [
         ("seed", "INSERT INTO store_sequence (id, revision) VALUES (1, 0)", false),
         (
