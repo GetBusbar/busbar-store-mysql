@@ -41,5 +41,9 @@ pub use door::{MysqlStore, PLUGIN};
 pub(crate) mod local_crypto;
 
 #[cfg(test)]
+#[path = "tests/mock_mysql.rs"]
+pub(crate) mod mock_mysql;
+
+#[cfg(test)]
 #[path = "tests/oss_refusals.rs"]
 mod oss_refusals;

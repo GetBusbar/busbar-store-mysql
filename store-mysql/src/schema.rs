@@ -465,48 +465,11 @@ mod tests {
         }
     }
 
-    fn pkt(seq: u8, payload: &[u8]) -> Vec<u8> {
-        let len = u32::try_from(payload.len())
-            .expect("small packet")
-            .to_le_bytes();
-        let mut out = Vec::with_capacity(4 + payload.len());
-        out.extend_from_slice(&[len[0], len[1], len[2], seq]);
-        out.extend_from_slice(payload);
-        out
-    }
-
-    fn col_def(ty: u8) -> [u8; 22] {
-        [
-            3, b'd', b'e', b'f', 0, 0, 0, 0, 0, 0x0c, 45, 0, 0, 0, 0, 0, ty, 0, 0, 0, 0, 0,
-        ]
-    }
-
     fn result_set(col_types: &[u8], rows: &[&[Option<&[u8]>]]) -> Vec<u8> {
+        use crate::mock_mysql::{text_row, write_result};
+        let columns: Vec<(u8, u16)> = col_types.iter().map(|&ty| (ty, 0)).collect();
         let mut out = Vec::new();
-        let mut seq = 1u8;
-        out.extend_from_slice(&pkt(seq, &[u8::try_from(col_types.len()).unwrap()]));
-        seq = seq.wrapping_add(1);
-        for &ty in col_types {
-            out.extend_from_slice(&pkt(seq, &col_def(ty)));
-            seq = seq.wrapping_add(1);
-        }
-        out.extend_from_slice(&pkt(seq, &[0xfe, 0, 0, 2, 0]));
-        seq = seq.wrapping_add(1);
-        for row in rows {
-            let mut body = Vec::new();
-            for cell in *row {
-                match cell {
-                    None => body.push(0xfb),
-                    Some(bytes) => {
-                        body.push(u8::try_from(bytes.len()).expect("small cell"));
-                        body.extend_from_slice(bytes);
-                    }
-                }
-            }
-            out.extend_from_slice(&pkt(seq, &body));
-            seq = seq.wrapping_add(1);
-        }
-        out.extend_from_slice(&pkt(seq, &[0xfe, 0, 0, 2, 0]));
+        write_result(&mut out, &columns, rows.iter().map(|&row| text_row(row))).unwrap();
         out
     }
 
@@ -582,52 +545,14 @@ mod tests {
         Fut: std::future::Future<Output = T>,
     {
         let responses: Vec<Vec<u8>> = responses.into_iter().collect();
-        use crate::proto::CapabilityFlags;
-        use std::io::{Read, Write};
-        let caps = CapabilityFlags::CLIENT_PROTOCOL_41
-            | CapabilityFlags::CLIENT_SECURE_CONNECTION
-            | CapabilityFlags::CLIENT_PLUGIN_AUTH;
-        let bits = caps.bits();
-        let mut hs = vec![10];
-        hs.extend_from_slice(b"8.0.36\0");
-        hs.extend_from_slice(&1u32.to_le_bytes());
-        hs.extend_from_slice(&[1u8; 8]);
-        hs.push(0);
-        hs.extend_from_slice(&(bits as u16).to_le_bytes());
-        hs.push(45);
-        hs.extend_from_slice(&2u16.to_le_bytes());
-        hs.extend_from_slice(&((bits >> 16) as u16).to_le_bytes());
-        hs.push(21);
-        hs.extend_from_slice(&[0u8; 10]);
-        hs.extend_from_slice(&[2u8; 12]);
-        hs.push(0);
-        hs.extend_from_slice(b"mysql_native_password\0");
-
-        let read_pkt = |s: &mut std::net::TcpStream| -> bool {
-            let mut hdr = [0u8; 4];
-            if s.read_exact(&mut hdr).is_err() {
-                return false;
-            }
-            let len = usize::from(hdr[0]) | usize::from(hdr[1]) << 8 | usize::from(hdr[2]) << 16;
-            let mut body = vec![0u8; len];
-            s.read_exact(&mut body).is_ok()
-        };
-
+        use crate::mock_mysql::{accept, read_packet};
+        use std::io::Write;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
-            let (mut socket, _) = listener.accept().unwrap();
-            socket.write_all(&pkt(0, &hs)).unwrap();
-            assert!(read_pkt(&mut socket));
-            socket
-                .write_all(&pkt(2, &[0x00, 0, 0, 0x02, 0x00, 0, 0]))
-                .unwrap();
-            assert!(read_pkt(&mut socket));
-            socket
-                .write_all(&pkt(1, &[0x00, 0, 0, 0x02, 0x00, 0, 0]))
-                .unwrap();
+            let mut socket = accept(&listener);
             for resp in responses {
-                if !read_pkt(&mut socket) {
+                if read_packet(&mut socket).is_none() {
                     break;
                 }
                 let _ = socket.write_all(&resp);
