@@ -49,6 +49,7 @@ const GET: &str =
     "SELECT raw_key,value FROM busbar_v4_records WHERE namespace=? AND address_hash=?";
 const PUT: &str = "INSERT INTO busbar_v4_records(namespace,address_hash,raw_key,value) VALUES(?,?,?,?) ON DUPLICATE KEY UPDATE value=VALUES(value)";
 const DELETE: &str = "DELETE FROM busbar_v4_records WHERE namespace=? AND address_hash=?";
+const DELETE_IN: &str = "DELETE FROM busbar_v4_records WHERE namespace=? AND address_hash IN (";
 const SLOT_FIRST_USE: &str =
     "INSERT INTO busbar_v4_slots VALUES(?,?,0,REPEAT(0x00,32),0,0) ON DUPLICATE KEY UPDATE seq=seq";
 const SLOT_LOCK: &str =
@@ -1168,7 +1169,11 @@ fn candidate_fits(req: &CommitReq, bound: usize) -> Result<bool> {
                         (m.ns.as_slice(), hash.as_slice()).into(),
                     )?;
                 }
-                statement(DELETE, (m.ns.as_slice(), hash.as_slice()).into())?;
+                // `delete_range` binds only as many hashes per statement as `bound` admits.
+                statement(
+                    &delete_statement(1),
+                    (m.ns.as_slice(), hash.as_slice()).into(),
+                )?;
             }
             _ => return Err(corrupt()),
         }
@@ -1435,22 +1440,68 @@ pub(crate) async fn commit(
     Ok(answer(wire::COMMIT_APPLIED, now))
 }
 
+/// The batched range delete of `rows` (at least one) address hashes of one namespace.
+fn delete_statement(rows: usize) -> String {
+    let mut sql = String::from(DELETE_IN);
+    sql.push('?');
+    for _ in 1..rows {
+        sql.push_str(",?");
+    }
+    sql.push(')');
+    sql
+}
+
+/// The rendered length of a batched range delete of `rows` hashes (hash contents never change it).
+fn delete_len(rows: usize) -> Result<usize> {
+    let mut params = vec![Value::Bytes(vec![0; 16])];
+    params.resize(1 + rows, Value::Bytes(vec![0; 32]));
+    crate::wire::render_statement(&delete_statement(rows), Params::Positional(params))
+        .map(|sql| sql.len())
+        .map_err(db)
+}
+
+/// The most address hashes (1..=`FETCH_ROWS`) one batched range delete binds while its packet still fits the
+/// explicit client ceiling `bound` (`FETCH_ROWS` without one). Every hash renders at one width, so each hash
+/// after the first adds the same bytes. `candidate_fits` refuses a bound the one-hash delete exceeds.
+fn delete_rows(bound: Option<usize>) -> Result<usize> {
+    let Some(bound) = bound else {
+        return Ok(FETCH_ROWS);
+    };
+    let one = delete_len(1)?;
+    let each = delete_len(2)? - one;
+    let mut rows = 1;
+    while rows < FETCH_ROWS && !slot::capacity_exceeded([1, one + rows * each], bound) {
+        rows += 1;
+    }
+    Ok(rows)
+}
+
 /// A `DeleteRange`: every record of the namespace whose key starts with `m.key` and is `exact_length` long.
+/// Each key batch's matches go in batched deletes (one round trip per `delete_rows` hashes, not per key), so
+/// the namespace's exclusive lock is not held across one round trip per deleted record.
 async fn delete_range(conn: &mut Conn, crypto: &dyn Crypto, m: &Mutn) -> Result<()> {
+    let rows = delete_rows(conn.request_limit())?;
     let mut cursor: Option<Vec<u8>> = None;
     loop {
         let batch = key_batch(conn, &m.ns, cursor.as_deref()).await?;
         if batch.is_empty() {
             return Ok(());
         }
+        let mut doomed = Vec::with_capacity(batch.len());
         for (digest, key) in batch {
             let _ = check_key(crypto, &m.ns, &digest, &key)?;
             if key.starts_with(&m.key) && key.len() as u64 == m.exact_length {
-                conn.exec_drop(DELETE, (m.ns.as_slice(), digest.as_slice()))
-                    .await
-                    .map_err(db)?;
+                doomed.push(Value::Bytes(digest.clone()));
             }
             advance(&mut cursor, digest)?;
+        }
+        for chunk in doomed.chunks(rows) {
+            let mut params = Vec::with_capacity(1 + chunk.len());
+            params.push(Value::Bytes(m.ns.to_vec()));
+            params.extend_from_slice(chunk);
+            conn.exec_drop(delete_statement(chunk.len()), Params::Positional(params))
+                .await
+                .map_err(db)?;
         }
     }
 }

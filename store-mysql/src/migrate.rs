@@ -472,16 +472,17 @@ async fn require_process_privilege(c: &mut Conn) -> Result<(), String> {
         .await
         .map_err(lost)?;
     if !grants_include_process(&grants) {
-        return Err(
-            "PERMISSION: the MySQL account running the 1.5.5 -> 1.6.0 migration lacks the global \
-             PROCESS privilege (`GRANT PROCESS ON *.*`), so it cannot verify that other accounts \
-             have no live 1.5.5 sessions on this database. Grant PROCESS (or run the upgrade as \
-             an account that holds PROCESS) and start 1.6.0 again. Nothing was written"
-                .into(),
-        );
+        return Err(NO_PROCESS_PRIVILEGE.into());
     }
     Ok(())
 }
+
+/// The refusal of a migrating account without the global `PROCESS` privilege: a grant to fix (CONFIG).
+pub(crate) const NO_PROCESS_PRIVILEGE: &str =
+    "PERMISSION: the MySQL account running the 1.5.5 -> 1.6.0 migration lacks the global \
+     PROCESS privilege (`GRANT PROCESS ON *.*`), so it cannot verify that other accounts \
+     have no live 1.5.5 sessions on this database. Grant PROCESS (or run the upgrade as \
+     an account that holds PROCESS) and start 1.6.0 again. Nothing was written";
 
 /// The live-writer check (§A5): no other connection on this schema, retried each second for 10 s.
 async fn writers(c: &mut Conn) -> Result<(), String> {
@@ -1811,17 +1812,18 @@ async fn put_import(
 }
 
 /// A refusal of the data step as the plugin answer it is (IF §7.2): its word says which. A lost server is a
-/// FAILED fact; a live writer is a conflict; CONFIG is the operator's to fix; every other word (NEWER,
-/// UNSUPPORTED, UNKNOWN, VERIFY) is a data version this build does not convert.
+/// FAILED fact; a live writer is a conflict; only NEWER, UNSUPPORTED, UNKNOWN and VERIFY name a data version
+/// this build does not convert; every other word (CONFIG, a missing PERMISSION grant) is the operator's to fix.
 pub(crate) fn fail_of(text: String) -> Fail {
+    const VERSION_WORDS: [&str; 4] = ["NEWER:", "UNSUPPORTED:", "UNKNOWN:", "VERIFY:"];
     if text.starts_with("the mysql store") {
         Fail::failed_because(failed::F_UNAVAILABLE, text)
     } else if text.starts_with("LIVE_WRITER") {
         Fail::refused_because(refused::R_CONFLICT, text)
-    } else if text.starts_with("CONFIG") {
-        Fail::refused_because(refused::R_CONFIG, text)
-    } else {
+    } else if VERSION_WORDS.iter().any(|word| text.starts_with(word)) {
         Fail::refused_because(refused::R_VERSION, text)
+    } else {
+        Fail::refused_because(refused::R_CONFIG, text)
     }
 }
 
