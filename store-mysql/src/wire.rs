@@ -7,7 +7,7 @@
 //! reused connection comes back with its session, one the store does not hold is closed and dialled again.
 //!
 //! The protocol is the text protocol: statements go out as `COM_QUERY` with every parameter a hex literal
-//! ([`crate::sql`]), results come back as text rows typed by their column definitions (`mysql_common`). There is
+//! ([`crate::sql`]), results come back as text rows typed by their column definitions ([`crate::proto`]). There is
 //! no prepared statement, so there is no per-connection statement state to keep.
 //!
 //! Owned packet and credential assembly uses `SecureVec` buffers, and the scrambles are the host's SHA-1 and
@@ -18,21 +18,18 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use crate::proto::{
+    from_row_opt, parse_lenenc_bytes, AuthPlugin, CapabilityFlags, Column, ColumnFlags, ColumnType,
+    FromRow, HandshakePacket, StatusFlags,
+};
 use base64::Engine as _;
 use busbar_plugin_sdk::fail::{fact, failed, refused, Fail};
 use busbar_plugin_sdk::host::{CryptoErr, Digest, Hash, HostExt, Key};
 use busbar_plugin_sdk::secure::SecureVec;
 use busbar_plugin_sdk::typed::conn::{Conn as HostConn, Tls};
 use busbar_plugin_sdk::typed::{egress, Ctx, NeedErr, TrustHandle};
-use mysql_common::constants::{CapabilityFlags, ColumnFlags, ColumnType, StatusFlags};
-use mysql_common::io::ParseBuf;
-use mysql_common::misc::raw::bytes::{LenEnc, RawBytes};
-use mysql_common::packets::{AuthPlugin, Column, HandshakePacket};
-use mysql_common::row::convert::{from_row_opt, FromRow};
 
-pub(crate) use mysql_common::params::Params;
-pub(crate) use mysql_common::row::Row;
-pub(crate) use mysql_common::value::Value;
+pub(crate) use crate::proto::{Params, Row, Value};
 
 use crate::opts::Opts;
 
@@ -488,7 +485,7 @@ fn single_result_status(bits: u16) -> Result<StatusFlags> {
 
 /// A text-protocol value as the binary protocol would have typed it: an integer column is an `Int` (or a `UInt`
 /// when UNSIGNED), everything else stays bytes. The data step reads 1.5.5's rows through this typing.
-fn typed(column: &Column, bytes: RawBytes<'_, LenEnc>) -> Value {
+fn typed(column: &Column, bytes: &[u8]) -> Value {
     let integer = matches!(
         column.column_type(),
         ColumnType::MYSQL_TYPE_TINY
@@ -499,7 +496,7 @@ fn typed(column: &Column, bytes: RawBytes<'_, LenEnc>) -> Value {
             | ColumnType::MYSQL_TYPE_YEAR
     );
     if integer {
-        if let Ok(text) = std::str::from_utf8(&bytes.0) {
+        if let Ok(text) = std::str::from_utf8(bytes) {
             let parsed = if column.flags().contains(ColumnFlags::UNSIGNED_FLAG) {
                 text.parse::<u64>().ok().map(Value::UInt)
             } else {
@@ -510,7 +507,7 @@ fn typed(column: &Column, bytes: RawBytes<'_, LenEnc>) -> Value {
             }
         }
     }
-    Value::Bytes(bytes.0.into_owned())
+    Value::Bytes(bytes.to_vec())
 }
 
 /// Per-statement result accounting, shared by metadata and retained row storage.
@@ -552,10 +549,6 @@ impl From<SecureBytes> for SecureVec {
     fn from(bytes: SecureBytes) -> Self {
         bytes.0
     }
-}
-
-impl mysql_common::value::convert::FromValue for SecureBytes {
-    type Intermediate = Vec<u8>;
 }
 
 /// Raw byte fields retain their original allocations and enter SDK wiping custody on drop.
@@ -603,31 +596,28 @@ fn convert_rows<T: FromRow>(rows: Vec<Row>) -> Result<Vec<T>> {
 
 /// Validate every text field against its packet, including fields in a row the caller discards.
 fn parse_row(payload: &[u8], columns: &Arc<[Column]>, keep: bool) -> Result<Option<Row>> {
-    let mut input = ParseBuf(payload);
+    let mut input = payload;
     let mut values = keep.then(|| RawValues(Vec::with_capacity(columns.len())));
     for column in columns.iter() {
-        let bytes = if input.0.first() == Some(&0xfb) {
-            input.skip(1);
+        let bytes = if let Some(rest) = input.strip_prefix(&[0xfb]) {
+            input = rest;
             None
         } else {
-            Some(
-                input
-                    .parse::<RawBytes<'_, LenEnc>>(())
-                    .map_err(|_| Error::Protocol("a malformed result row"))?,
-            )
+            let (raw, rest) =
+                parse_lenenc_bytes(input).ok_or(Error::Protocol("a malformed result row"))?;
+            input = rest;
+            Some(raw)
         };
         if let Some(values) = &mut values {
             values.0.push(Some(
-                bytes.map_or(Value::NULL, |bytes| typed(column, bytes)),
+                bytes.map_or(Value::Null, |bytes| typed(column, bytes)),
             ));
         }
     }
-    if !input.0.is_empty() {
+    if !input.is_empty() {
         return Err(Error::Protocol("trailing fields in a result row"));
     }
-    Ok(values.map(|mut values| {
-        mysql_common::row::new_row_raw(std::mem::take(&mut values.0), Arc::clone(columns))
-    }))
+    Ok(values.map(|mut values| Row::new(std::mem::take(&mut values.0))))
 }
 
 /// `row` as `T`; a value that does not convert is named by type only.
@@ -994,12 +984,10 @@ impl Conn {
         let payload = self.read_packet().await?;
         let server_caps;
         {
-            let hs = ParseBuf(&payload[..])
-                .parse::<HandshakePacket<'_>>(())
-                .map_err(|_| {
-                    self.broken = true;
-                    Error::Protocol("a malformed server greeting")
-                })?;
+            let hs = HandshakePacket::parse(&payload).ok_or_else(|| {
+                self.broken = true;
+                Error::Protocol("a malformed server greeting")
+            })?;
             if hs.protocol_version() != 10 {
                 self.broken = true;
                 return Err(Error::Protocol("an unsupported protocol version"));
@@ -1371,11 +1359,9 @@ impl Conn {
         for _ in 0..count {
             self.read_packet_into(&mut packet).await?;
             storage = account_result_bytes(storage, packet.len())?;
-            let mut input = ParseBuf(&packet[..]);
-            let column: Column = input
-                .parse(())
-                .map_err(|_| Error::Protocol("a malformed column definition"))?;
-            if !input.0.is_empty() {
+            let (column, tail) =
+                Column::parse(&packet).ok_or(Error::Protocol("a malformed column definition"))?;
+            if !tail.is_empty() {
                 return Err(Error::Protocol("trailing fields in a column definition"));
             }
             columns.push(column);
@@ -1990,7 +1976,7 @@ mod tests {
 
     #[test]
     fn handshake_response_gates_plugin_attrs_and_db_on_negotiated_caps() {
-        use mysql_common::packets::HandshakeResponse;
+        use crate::proto::HandshakeResponse;
         use std::io::Write;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2026,12 +2012,8 @@ mod tests {
             drop(conn);
         });
         let raw_resp = server.join().unwrap();
-        let mut buf = ParseBuf(&raw_resp);
-        let resp: HandshakeResponse<'_> = buf.parse(()).unwrap();
-        assert!(
-            buf.0.is_empty(),
-            "exact wire framing with no trailing bytes"
-        );
+        let (resp, tail) = HandshakeResponse::parse(&raw_resp).unwrap();
+        assert!(tail.is_empty(), "exact wire framing with no trailing bytes");
         assert_eq!(resp.user(), b"u");
         assert_eq!(resp.db_name(), None);
         assert!(resp.auth_plugin().is_none());
@@ -2175,19 +2157,13 @@ mod tests {
     fn typed_and_local_infile_wire_edges() {
         use std::io::Write;
         let signed = Column::new(ColumnType::MYSQL_TYPE_LONGLONG);
+        assert_eq!(typed(&signed, b"-42"), Value::Int(-42));
         assert_eq!(
-            typed(&signed, RawBytes::new(b"-42".as_slice())),
-            Value::Int(-42)
-        );
-        assert_eq!(
-            typed(&signed, RawBytes::new(b"not-int".as_slice())),
+            typed(&signed, b"not-int"),
             Value::Bytes(b"not-int".to_vec())
         );
         let text = Column::new(ColumnType::MYSQL_TYPE_VAR_STRING);
-        assert_eq!(
-            typed(&text, RawBytes::new(b"42".as_slice())),
-            Value::Bytes(b"42".to_vec())
-        );
+        assert_eq!(typed(&text, b"42"), Value::Bytes(b"42".to_vec()));
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();

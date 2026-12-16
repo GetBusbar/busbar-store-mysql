@@ -21,13 +21,6 @@ crate-type = ["rlib"]
 # third-party crates come from the workspace table (`{ workspace = true }`).
 [dependencies]
 busbar-plugin-sdk = { workspace = true }
-# THE MYSQL CLIENT PROTOCOL WITHOUT A SOCKET: `mysql_common` is the sans-IO core the 1.5.5 `mysql` driver is
-# built on (the handshake packet, column definitions, `Value`/`Row`/`FromRow`/`Params`); `src/wire.rs` is the
-# connection logic, every byte over the host's connection Needs.
-mysql_common = { workspace = true }
-# The compressed-packet codec (mysql_common) needs a flate2 backend; fleet policy ships flate2's zlib-rs backend
-# here (fleet/deps.toml zlib-rs row), not the workspace row's miniz_oxide `rust_backend`, so this is a direct spec.
-flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 # The `mysql://` URL is split by hand over a wiping buffer (src/opts.rs) and the settings bag is read by the
 # store's own JSON reader (src/settings.rs): a general parser keeps the password in plain buffers it drops
 # unwiped (busbar#463). percent-encoding decodes the userinfo in place.
@@ -47,8 +40,6 @@ jsonschema = { workspace = true }
 # The parsers the store replaced, kept to prove the hand split and the bag reader read as they did.
 url = { workspace = true }
 serde_json = { workspace = true }
-# The live tests drive the client over a plain TCP stream with no host: SHA-256 for their crypto stand-in.
-sha2 = { workspace = true }
 # The live tests verify what landed INDEPENDENTLY of the store, with the 1.5.5 `mysql` driver (tests only; never
 # in the shipped image).
 mysql = { workspace = true }
