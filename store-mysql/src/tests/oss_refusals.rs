@@ -89,14 +89,112 @@ fn statement_binlog_format_is_refused_as_config_only_with_the_binary_log_on() {
 }
 
 #[test]
-fn open_runs_the_judged_posture_on_the_session_it_read() {
-    let schema = include_str!("../schema.rs");
-    let posture = &schema[schema.find("pub(crate) async fn posture").expect("posture")..];
-    let posture = &posture[..posture.find("\n}\n").expect("its end")];
+fn open_refuses_non_durable_and_small_packet_postures_from_selected_server_variables() {
+    use crate::mock_mysql::{accept, read_packet, text_row, write_result};
+    use std::time::Duration;
+
+    fn run_posture_case(
+        flush: &'static str,
+        binlog: &'static str,
+        sync: &'static str,
+        packet: &'static str,
+    ) -> busbar_plugin_sdk::fail::Fail {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut sock = accept(&listener);
+            sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            sock.set_write_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let (_, body) = read_packet(&mut sock).unwrap();
+            assert_eq!(body[0], 0x03);
+            let sql = std::str::from_utf8(&body[1..]).unwrap();
+            let exprs: Vec<&str> = sql
+                .strip_prefix("SELECT ")
+                .unwrap()
+                .split(',')
+                .map(str::trim)
+                .collect();
+            let mut cols = Vec::with_capacity(exprs.len());
+            let mut row: Vec<Option<&[u8]>> = Vec::with_capacity(exprs.len());
+            for expr in exprs {
+                let (ty, val): (u8, Option<&[u8]>) = match expr {
+                    "@@SESSION.sql_mode" => (0xfd, Some(b"STRICT_ALL_TABLES")),
+                    "@@GLOBAL.innodb_flush_log_at_trx_commit" => (0x08, Some(flush.as_bytes())),
+                    "@@GLOBAL.log_bin" => (0x08, Some(binlog.as_bytes())),
+                    "@@GLOBAL.sync_binlog" => (0x08, Some(sync.as_bytes())),
+                    "@@SESSION.binlog_format" => (0xfd, Some(b"ROW")),
+                    "@@SESSION.max_allowed_packet" => (0x08, Some(packet.as_bytes())),
+                    other => panic!("unexpected posture variable: {other}"),
+                };
+                cols.push((ty, 0));
+                row.push(val);
+            }
+            let encoded = text_row(&row);
+            write_result(&mut sock, &cols, std::iter::once(encoded)).unwrap();
+        });
+        let opts = Opts::parse(&format!(
+            "mysql://u@127.0.0.1:{}/d?ssl-mode=DISABLED",
+            addr.port()
+        ))
+        .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let err = rt.block_on(async {
+            let stream = std::net::TcpStream::connect(addr).unwrap();
+            let mut conn =
+                crate::wire::Conn::open_socket(&crate::local_crypto::LocalCrypto, &opts, stream)
+                    .await
+                    .unwrap();
+            crate::door::open_store(
+                &mut conn,
+                &crate::local_crypto::LocalCrypto,
+                &|_, _| Ok(()),
+                &|_: &crate::migrate::Done| {},
+            )
+            .await
+            .unwrap_err()
+        });
+        server.join().unwrap();
+        err
+    }
+
+    let unsynced = run_posture_case("1", "1", "0", "67108864");
+    assert_eq!(unsynced.code(), refused::R_CONFIG, "{}", unsynced.text());
     assert!(
-        posture.contains("packet_floor(packet)?")
-            && posture.contains("judge_posture(&mode, flush, binlog, sync, format.as_deref())"),
-        "{posture}"
+        unsynced.text().contains("sync_binlog=1"),
+        "{}",
+        unsynced.text()
+    );
+
+    let un_flushed = run_posture_case("2", "1", "1", "67108864");
+    assert_eq!(
+        un_flushed.code(),
+        refused::R_CONFIG,
+        "{}",
+        un_flushed.text()
+    );
+    assert!(
+        un_flushed
+            .text()
+            .contains("innodb_flush_log_at_trx_commit=1"),
+        "{}",
+        un_flushed.text()
+    );
+
+    let small_packet = run_posture_case("1", "1", "1", "16777216");
+    assert_eq!(
+        small_packet.code(),
+        refused::R_CONFIG,
+        "{}",
+        small_packet.text()
+    );
+    assert!(
+        small_packet.text().contains("33554664"),
+        "{}",
+        small_packet.text()
     );
 }
 
@@ -123,6 +221,10 @@ fn the_check_probe_refused_as_a_check_violation_means_check_is_enforced() {
 #[test]
 fn a_check_probe_the_server_accepts_is_a_server_that_does_not_enforce_check() {
     assert_eq!(crate::migrate::check_enforced(Ok(())), Ok(false));
+    assert_eq!(
+        crate::migrate::check_enforced(Err(server_error(1062))),
+        Ok(false)
+    );
     let text = crate::migrate::NO_CHECK_ENFORCEMENT;
     assert!(
         text.starts_with("CONFIG: this server does not enforce CHECK constraints")
@@ -196,12 +298,77 @@ fn process_held_through_a_role_passes_and_only_a_privilege_refusal_is_refused() 
 
 #[test]
 fn any_other_probe_error_is_the_connections_and_never_reads_as_enforced() {
-    for code in [1062, 1146, 1064, 3820] {
+    for code in [1146, 1064, 3820] {
         let verdict = crate::migrate::check_enforced(Err(server_error(code)));
         let text = verdict.expect_err("not a CHECK verdict");
         assert!(text.contains(&format!("server error {code}")), "{text}");
     }
     assert!(crate::migrate::check_enforced(Err(Error::Io("eof"))).is_err());
+}
+
+#[test]
+fn migration_refusals_report_stage_and_required_lock_tables_privilege() {
+    let perm = crate::migrate::lost(server_error(1044));
+    assert!(perm.contains("LOCK TABLES"), "{perm}");
+
+    let after_stub = crate::migrate::process_effective_at(
+        Err(server_error(1227)),
+        crate::migrate::Stage::AfterStub,
+    )
+    .unwrap_err();
+    assert!(!after_stub.contains("Nothing was written"), "{after_stub}");
+    assert!(
+        after_stub.contains("upgrade stub were created"),
+        "{after_stub}"
+    );
+
+    let after_rename = crate::migrate::process_effective_at(
+        Err(server_error(1227)),
+        crate::migrate::Stage::AfterRename,
+    )
+    .unwrap_err();
+    assert!(
+        !after_rename.contains("Nothing was written"),
+        "{after_rename}"
+    );
+    assert!(after_rename.contains("busbar155_*"), "{after_rename}");
+    assert!(after_rename.contains("rollback recipe"), "{after_rename}");
+
+    let gate_before = crate::cold::not_admitted(2, false);
+    assert!(gate_before.contains("nothing was written"), "{gate_before}");
+    let gate_after = crate::cold::not_admitted(2, true);
+    assert!(!gate_after.contains("nothing was written"), "{gate_after}");
+    assert!(gate_after.contains("busbar155_*"), "{gate_after}");
+    assert!(gate_after.contains("rollback recipe"), "{gate_after}");
+}
+
+#[test]
+fn invalid_utf8_in_user_or_database_is_refused_never_replaced() {
+    for url in [
+        "mysql://caf%e9@127.0.0.1/app",
+        "mysql://u@127.0.0.1/caf%e9",
+        "mysql://u@127.0.0.1/app?user=caf%e9",
+        "mysql://u@127.0.0.1/app?db_name=caf%e9",
+    ] {
+        let err = Opts::parse(url).unwrap_err();
+        assert_ne!(err, crate::opts::OptsError(crate::opts::WITHHELD), "{url}");
+        assert!(
+            err.to_string().contains("has an invalid value"),
+            "{url}: {err}"
+        );
+    }
+    for url in [
+        "mysql://caf%e9:pw@127.0.0.1/app",
+        "mysql://u:pw@127.0.0.1/caf%e9",
+        "mysql://u:pw@127.0.0.1/app?user=caf%e9",
+        "mysql://u:pw@127.0.0.1/app?db_name=caf%e9",
+    ] {
+        assert_eq!(
+            Opts::parse(url).unwrap_err(),
+            crate::opts::OptsError(crate::opts::WITHHELD),
+            "{url}"
+        );
+    }
 }
 
 /// The README's list: host-owned pool and socket options, `compress`, `secure_auth=false` and every TLS parameter

@@ -559,3 +559,235 @@ fn commit_hashes_each_address_once_per_exclusive_namespace() {
         );
     });
 }
+
+fn read_req_for(addresses: &[([u8; 16], &[u8])]) -> engine::ReadReq {
+    let mut request = Reply::new();
+    request
+        .put_pod(
+            wire::tag::READ_HEAD,
+            &wire::ReadHead {
+                dataset: facts().dataset,
+                guard: wire::TimeGuard {
+                    flags: 0,
+                    _r: 0,
+                    not_before: 0,
+                    before: 0,
+                },
+            },
+        )
+        .unwrap();
+    for &(ns, key) in addresses {
+        request
+            .put_pod_tail(wire::tag::ADDRESS, &wire::AddressRec { namespace: ns }, key)
+            .unwrap();
+    }
+    engine::ReadReq::decode(request.as_bytes(), usize::MAX).unwrap()
+}
+
+fn decode_read_values(out: &Values) -> Vec<Option<Vec<u8>>> {
+    let mut records = Records::new(out.bytes());
+    let done = records.next_rec().unwrap().unwrap();
+    assert_eq!(done.tag, wire::tag::READ_DONE);
+    assert_eq!(
+        done.pod::<wire::ReadDone>().unwrap().code,
+        wire::READ_VALUES
+    );
+    let mut values = Vec::new();
+    while let Some(rec) = records.next_rec().unwrap() {
+        assert_eq!(rec.tag, wire::tag::VALUE);
+        let (hdr, body) = rec.pod_tail::<wire::ValueRec>().unwrap();
+        values.push((hdr.found == 1).then(|| body.to_vec()));
+    }
+    values
+}
+
+#[test]
+fn read_refuses_mismatched_stored_identity_even_after_reply_limit_overflow() {
+    use busbar_plugin_sdk::fail::failed;
+    let Some(url) = server() else { return };
+    let db = empty_database(&url, "read_identity");
+    run(async {
+        let mut conn = connection(&db, None).await;
+        assert_eq!(
+            answer(&mut conn, &candidate(b"original", false, 1))
+                .await
+                .code,
+            wire::COMMIT_APPLIED
+        );
+        // Also store two 9 MiB records so a read naming both overflows REPLY_BYTES (16 MiB).
+        let big = vec![b'b'; 9 * 1024 * 1024];
+        let mut out_cand = Reply::new();
+        out_cand
+            .put_pod(
+                wire::tag::CAND_HEAD,
+                &wire::CandHead {
+                    id: wire::AttemptId {
+                        dataset: facts().dataset,
+                        writer: [7; 16],
+                        operation: [9; 16],
+                        writer_epoch: 1,
+                        execution_epoch: 1,
+                    },
+                    codec: wire::CODEC_VERSION,
+                    slot: 0,
+                    seq: 2,
+                    guard: wire::TimeGuard {
+                        flags: 0,
+                        _r: 0,
+                        not_before: 0,
+                        before: 0,
+                    },
+                },
+            )
+            .unwrap();
+        for (k, v) in [(b"big1".as_slice(), &big), (b"big2".as_slice(), &big)] {
+            out_cand
+                .put_pod_tail(
+                    wire::tag::MUTATION,
+                    &wire::MutationRec {
+                        namespace: [4; 16],
+                        tag: wire::MUTATION_PUT,
+                        key_len: k.len() as u32,
+                        exact_length: 0,
+                    },
+                    &[k, v.as_slice()].concat(),
+                )
+                .unwrap();
+        }
+        out_cand.put(wire::tag::RESULT, b"result").unwrap();
+        let big_req = CommitReq::decode(out_cand.as_bytes(), [10; 32], usize::MAX).unwrap();
+        assert_eq!(answer(&mut conn, &big_req).await.code, wire::COMMIT_APPLIED);
+
+        // Corrupt the stored raw_key of `large`.
+        raw(&db)
+            .query_drop(
+                "UPDATE busbar_v4_records SET raw_key=X'6f74686572' WHERE raw_key=X'6c61726765'",
+            )
+            .unwrap();
+
+        // Direct read of the corrupted key returns F_INTERNAL.
+        let mut out = Values::new();
+        let err = engine::read(
+            &mut conn,
+            &LocalCrypto,
+            &facts(),
+            &read_req_for(&[([4; 16], b"large")]),
+            &mut out,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), failed::F_INTERNAL, "{}", err.text());
+
+        // Overflowing REPLY_BYTES first without corruption yields F_LIMIT.
+        let mut out = Values::new();
+        let err = engine::read(
+            &mut conn,
+            &LocalCrypto,
+            &facts(),
+            &read_req_for(&[([4; 16], b"big1"), ([4; 16], b"big2")]),
+            &mut out,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), failed::F_LIMIT, "{}", err.text());
+
+        // Overflowing REPLY_BYTES before reaching the corrupted key still detects F_INTERNAL.
+        let mut out = Values::new();
+        let err = engine::read(
+            &mut conn,
+            &LocalCrypto,
+            &facts(),
+            &read_req_for(&[([4; 16], b"big1"), ([4; 16], b"big2"), ([4; 16], b"large")]),
+            &mut out,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), failed::F_INTERNAL, "{}", err.text());
+    });
+}
+
+#[test]
+fn read_interleaved_two_namespaces_over_64_addresses_preserves_exact_order() {
+    let Some(url) = server() else { return };
+    let db = empty_database(&url, "read_interleaved");
+    let ns_a = [0x11; 16];
+    let ns_b = [0x22; 16];
+    run(async {
+        let mut conn = connection(&db, Some(4096)).await;
+        let mut cand = Reply::new();
+        cand.put_pod(
+            wire::tag::CAND_HEAD,
+            &wire::CandHead {
+                id: wire::AttemptId {
+                    dataset: facts().dataset,
+                    writer: [7; 16],
+                    operation: [11; 16],
+                    writer_epoch: 1,
+                    execution_epoch: 1,
+                },
+                codec: wire::CODEC_VERSION,
+                slot: 0,
+                seq: 1,
+                guard: wire::TimeGuard {
+                    flags: 0,
+                    _r: 0,
+                    not_before: 0,
+                    before: 0,
+                },
+            },
+        )
+        .unwrap();
+        for i in 0..20u8 {
+            let ka = format!("a-{i:02}");
+            let va = format!("va-{i:02}");
+            let kb = format!("b-{i:02}");
+            let vb = format!("vb-{i:02}");
+            for (ns, k, v) in [(ns_a, ka, va), (ns_b, kb, vb)] {
+                cand.put_pod_tail(
+                    wire::tag::MUTATION,
+                    &wire::MutationRec {
+                        namespace: ns,
+                        tag: wire::MUTATION_PUT,
+                        key_len: k.len() as u32,
+                        exact_length: 0,
+                    },
+                    &[k.as_bytes(), v.as_bytes()].concat(),
+                )
+                .unwrap();
+            }
+        }
+        cand.put(wire::tag::RESULT, b"result").unwrap();
+        let req = CommitReq::decode(cand.as_bytes(), [12; 32], usize::MAX).unwrap();
+        assert_eq!(answer(&mut conn, &req).await.code, wire::COMMIT_APPLIED);
+
+        // 70 addresses (> VALUE_BATCH 64) interleaved across ns_a and ns_b, with duplicates and absent keys.
+        let mut specs: Vec<([u8; 16], Vec<u8>, Option<Vec<u8>>)> = Vec::new();
+        for idx in 0..70usize {
+            let ns = if idx % 2 == 0 { ns_a } else { ns_b };
+            let tag = if idx % 2 == 0 { 'a' } else { 'b' };
+            if idx % 7 == 0 {
+                specs.push((ns, format!("missing-{idx}").into_bytes(), None));
+            } else {
+                // Repeat some indices (idx % 10) to exercise duplicates across batches.
+                let k_idx = idx % 15;
+                let key = format!("{tag}-{k_idx:02}").into_bytes();
+                let val = format!("v{tag}-{k_idx:02}").into_bytes();
+                specs.push((ns, key, Some(val)));
+            }
+        }
+        let addrs: Vec<([u8; 16], &[u8])> =
+            specs.iter().map(|(ns, k, _)| (*ns, k.as_slice())).collect();
+        let expected: Vec<Option<Vec<u8>>> = specs.into_iter().map(|(_, _, v)| v).collect();
+        let mut out = Values::new();
+        engine::read(
+            &mut conn,
+            &LocalCrypto,
+            &facts(),
+            &read_req_for(&addrs),
+            &mut out,
+        )
+        .await
+        .unwrap();
+        assert_eq!(decode_read_values(&out), expected);
+    });
+}

@@ -21,7 +21,7 @@ async fn node(url: &str) -> (Conn, Facts) {
     let mut conn = Conn::open_socket(&LocalCrypto, &opts, stream)
         .await
         .unwrap_or_else(|e| panic!("the test MySQL session handshakes: {e}"));
-    let facts = crate::door::open_store(&mut conn, &LocalCrypto, &never, &|_: &Done| {})
+    let facts = crate::door::open_store(&mut conn, &LocalCrypto, &|n, _| never(n), &|_: &Done| {})
         .await
         .unwrap_or_else(|e| panic!("the store's own open sequence opens a native store: {e:?}"));
     (conn, facts)
