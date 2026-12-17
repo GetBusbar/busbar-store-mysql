@@ -1209,6 +1209,110 @@ fn shifted() -> String {
         .to_owned()
 }
 
+/// Validates a migration table prefix (`""` or [`SAVED`]) and table name (from [`OLD`]).
+fn allowed_table(prefix: &str, table: &str) -> Result<(&'static str, &'static str), String> {
+    let prefix = match prefix {
+        "" => "",
+        SAVED => SAVED,
+        _ => return Err("invalid migration table prefix".to_owned()),
+    };
+    let table = OLD
+        .iter()
+        .copied()
+        .find(|&allowed| allowed == table)
+        .ok_or_else(|| "invalid migration table name".to_owned())?;
+    Ok((prefix, table))
+}
+
+/// Validates that a SQL projection or keyset-order fragment contains only safe column/expression
+/// tokens (identifiers, balanced backtick-quoted identifiers, parentheses, commas, whitespace,
+/// `+`, and ASCII alphanumerics) with no statement terminators, comments, or string literals.
+fn validate_sql_fragment(fragment: &str) -> Result<&str, String> {
+    if fragment.is_empty() {
+        return Err("invalid migration SQL fragment".to_owned());
+    }
+    let bytes = fragment.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'`' {
+            i += 1;
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == b'`' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'`' {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                if bytes[i] == 0 || bytes[i].is_ascii_control() {
+                    return Err("invalid migration SQL fragment".to_owned());
+                }
+                i += 1;
+            }
+            if !closed {
+                return Err("invalid migration SQL fragment".to_owned());
+            }
+            continue;
+        }
+        if !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b'(' | b')' | b',' | b' ' | b'+')) {
+            return Err("invalid migration SQL fragment".to_owned());
+        }
+        i += 1;
+    }
+    Ok(fragment)
+}
+
+/// Writes a validated keyset-paginated `SELECT` statement into `query`.
+fn write_page_query(
+    query: &mut String,
+    projection: &str,
+    prefix: &str,
+    table: &str,
+    order: &str,
+    key_count: Option<usize>,
+    limit: usize,
+) -> Result<(), String> {
+    let (prefix, table) = allowed_table(prefix, table)?;
+    let projection = validate_sql_fragment(projection)?;
+    let order = validate_sql_fragment(order)?;
+    query.clear();
+    let head = ["SELECT ", projection, " FROM ", prefix, table];
+    for part in head {
+        query.push_str(part);
+    }
+    if let Some(keys) = key_count {
+        for part in [" WHERE (", order, ") > ("] {
+            query.push_str(part);
+        }
+        for i in 0..keys {
+            if i > 0 {
+                query.push_str(", ");
+            }
+            query.push('?');
+        }
+        query.push(')');
+    }
+    for part in [" ORDER BY ", order, " LIMIT "] {
+        query.push_str(part);
+    }
+    let _ = write!(query, "{limit}");
+    Ok(())
+}
+
+/// Builds a validated `SELECT COUNT(*) FROM <prefix><table>` statement.
+fn count_query(prefix: &str, table: &str) -> Result<String, String> {
+    let (prefix, table) = allowed_table(prefix, table)?;
+    let mut query = String::with_capacity(24 + prefix.len() + table.len());
+    query.push_str("SELECT COUNT(*) FROM ");
+    query.push_str(prefix);
+    query.push_str(table);
+    Ok(query)
+}
+
 impl Pass<'_> {
     fn new(crypto: &dyn Crypto, write: bool, tables: usize) -> Pass<'_> {
         Pass {
@@ -1277,36 +1381,40 @@ impl Pass<'_> {
     {
         let mut after: Option<Values> = None;
         let mut seen = BTreeSet::new();
+        let mut query = String::new();
         loop {
             let sent = after.take();
-            let filter = match &sent {
-                None => String::new(),
-                Some(_) => format!(
-                    "WHERE ({}) > ({})",
-                    spec.order,
-                    placeholders(spec.key_count)
-                ),
-            };
+            let key_count = sent.as_ref().map(|_| spec.key_count);
             let params = || match &sent {
                 None => Params::Empty,
                 Some(last) => Params::Positional(last.0.clone()),
             };
             // The page's row sizes first: a reply over the client's limit would end the connection.
-            let probe = format!(
-                "SELECT {} FROM {prefix}{} {filter} ORDER BY {} LIMIT {PAGE}",
-                spec.lengths, spec.table_name, spec.order
-            );
-            let lengths: Vec<u64> = c.exec(probe, params()).await.map_err(lost)?;
+            write_page_query(
+                &mut query,
+                spec.lengths,
+                prefix,
+                spec.table_name,
+                spec.order,
+                key_count,
+                PAGE,
+            )?;
+            let lengths: Vec<u64> = c.exec(query.as_str(), params()).await.map_err(lost)?;
             let fetch = page_fetch(&lengths, spec.columns)?;
             if fetch == 0 {
                 return Ok(());
             }
             let more = fetch < lengths.len() || lengths.len() == PAGE;
-            let sql = format!(
-                "SELECT {} FROM {prefix}{} {filter} ORDER BY {} LIMIT {fetch}",
-                spec.select, spec.table_name, spec.order
-            );
-            let rows: Vec<Row> = c.exec(sql, params()).await.map_err(lost)?;
+            write_page_query(
+                &mut query,
+                spec.select,
+                prefix,
+                spec.table_name,
+                spec.order,
+                key_count,
+                fetch,
+            )?;
+            let rows: Vec<Row> = c.exec(query.as_str(), params()).await.map_err(lost)?;
             let mut rows = RawRows(rows);
             if rows.0.len() != fetch {
                 return Err(shifted());
@@ -1486,14 +1594,14 @@ async fn check_source_counts(
     let mut source = [0u64; TAG_COUNT];
     for spec in &SPECS {
         let rows: Option<u64> = c
-            .query_first(format!("SELECT COUNT(*) FROM {prefix}{}", spec.table))
+            .query_first(count_query(prefix, spec.table)?)
             .await
             .map_err(lost)?;
         source[usize::from(spec.tag)] = authoritative(rows)?;
     }
     for (table, &held) in tables.iter().zip(&pass.per_table) {
         let rows: u64 = c
-            .query_first(format!("SELECT COUNT(*) FROM {prefix}{}", table.name))
+            .query_first(count_query(prefix, table.name)?)
             .await
             .map_err(lost)?
             .ok_or_else(missing_count)?;
