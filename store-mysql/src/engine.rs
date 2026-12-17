@@ -47,6 +47,11 @@ const LOCK_S: &str = "SELECT ns FROM busbar_v4_locks WHERE ns=? LOCK IN SHARE MO
 const GET_KEY: &str = "SELECT raw_key FROM busbar_v4_records WHERE namespace=? AND address_hash=?";
 const GET: &str =
     "SELECT raw_key,value FROM busbar_v4_records WHERE namespace=? AND address_hash=?";
+/// A read batch's stored lengths, one row per stored address (the `IN (` list is closed by [`in_statement`]).
+const READ_LENGTHS: &str = "SELECT address_hash,OCTET_LENGTH(raw_key),OCTET_LENGTH(value) FROM busbar_v4_records WHERE namespace=? AND address_hash IN (";
+/// A read batch's raw keys and values, by address hash.
+const READ_VALUES: &str =
+    "SELECT address_hash,raw_key,value FROM busbar_v4_records WHERE namespace=? AND address_hash IN (";
 const PUT: &str = "INSERT INTO busbar_v4_records(namespace,address_hash,raw_key,value) VALUES(?,?,?,?) ON DUPLICATE KEY UPDATE value=VALUES(value)";
 const DELETE: &str = "DELETE FROM busbar_v4_records WHERE namespace=? AND address_hash=?";
 const DELETE_IN: &str = "DELETE FROM busbar_v4_records WHERE namespace=? AND address_hash IN (";
@@ -613,9 +618,11 @@ pub(crate) async fn read(
         used: room(std::mem::size_of::<wire::ReadDone>()),
         values: Vec::new(),
     });
-    for (ns, key) in &req.addresses {
-        let value = get(&mut tx, crypto, ns, key).await?;
-        retain_read_value(&mut values, value, REPLY_BYTES);
+    // A few statements per [`VALUE_BATCH`] addresses, not one point query per address; values in request order.
+    for batch in req.addresses.chunks(VALUE_BATCH) {
+        for value in read_batch(&mut tx, crypto, batch).await? {
+            retain_read_value(&mut values, value, REPLY_BYTES);
+        }
     }
     let observed_at = clock_now(&mut tx).await?;
     tx.commit().await.map_err(db)?;
@@ -635,6 +642,93 @@ pub(crate) async fn read(
         out.value(value.as_deref())?;
     }
     Ok(())
+}
+
+/// `template` (ending in `IN (`) with `rows` placeholders and the list closed.
+fn in_statement(template: &str, rows: usize) -> String {
+    let mut sql = String::with_capacity(template.len() + 2 * rows + 1);
+    sql.push_str(template);
+    for at in 0..rows {
+        sql.push_str(if at == 0 { "?" } else { ",?" });
+    }
+    sql.push(')');
+    sql
+}
+
+/// The values of one batch of read `addresses` (at most [`VALUE_BATCH`]), in their order (`None`: not stored). Per
+/// namespace the batch names, one statement lists its addresses' stored lengths, then the values are fetched in
+/// statements bounded by [`BATCH_BYTES`] as `scan` bounds its own (a larger single value is still fetched alone).
+/// A stored raw key that is not the address's key is a hash collision, refused as [`get`] refuses it. Under READ
+/// COMMITTED each address reads a committed state, as one point query each did: a row deleted between the two
+/// statements reads as absent.
+async fn read_batch(
+    conn: &mut Conn,
+    crypto: &dyn Crypto,
+    addresses: &[([u8; 16], SecureVec)],
+) -> Result<Vec<Option<SecureVec>>> {
+    let mut hashes: Vec<[u8; 32]> = Vec::with_capacity(addresses.len());
+    for (ns, key) in addresses {
+        hashes.push(hash_parts(crypto, ns, key)?);
+    }
+    let mut found: Vec<Option<SecureVec>> = Vec::with_capacity(addresses.len());
+    found.resize_with(addresses.len(), || None);
+    for (first, (ns, _)) in addresses.iter().enumerate() {
+        if addresses[..first].iter().any(|(seen, _)| seen == ns) {
+            continue;
+        }
+        // This namespace's addresses in the batch (a request may name one address more than once).
+        let members: Vec<usize> = (first..addresses.len())
+            .filter(|&at| addresses[at].0 == *ns)
+            .collect();
+        let mut params = Vec::with_capacity(1 + members.len());
+        params.push(Value::Bytes(ns.to_vec()));
+        params.extend(members.iter().map(|&at| Value::Bytes(hashes[at].to_vec())));
+        let lengths: Vec<(Vec<u8>, u64, u64)> = conn
+            .exec(
+                in_statement(READ_LENGTHS, members.len()),
+                Params::Positional(params),
+            )
+            .await
+            .map_err(db)?;
+        for (_, key_len, value_len) in &lengths {
+            check_blob_length(*key_len)?;
+            check_blob_length(*value_len)?;
+        }
+        let mut at = 0;
+        while at < lengths.len() {
+            let end = value_batch_end_iter(
+                lengths.iter().skip(at).map(|(_, key_len, value_len)| {
+                    (usize::try_from(*key_len).unwrap_or(usize::MAX), *value_len)
+                }),
+                at,
+            );
+            let chunk = &lengths[at..end];
+            at = end;
+            let mut params = Vec::with_capacity(1 + chunk.len());
+            params.push(Value::Bytes(ns.to_vec()));
+            params.extend(chunk.iter().map(|(hash, ..)| Value::Bytes(hash.clone())));
+            let rows: Vec<(Vec<u8>, SecureBytes, SecureBytes)> = conn
+                .exec(
+                    in_statement(READ_VALUES, chunk.len()),
+                    Params::Positional(params),
+                )
+                .await
+                .map_err(db)?;
+            for (hash, stored, value) in rows {
+                let (stored, value) = adopt_row(stored, value);
+                for &member in &members {
+                    if hashes[member].as_slice() != hash.as_slice() {
+                        continue;
+                    }
+                    if stored.as_slice() != addresses[member].1.as_slice() {
+                        return Err(corrupt());
+                    }
+                    found[member] = Some(value.clone());
+                }
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// The values a read has fetched, with the bytes their answer records will take.
