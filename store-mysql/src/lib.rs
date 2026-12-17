@@ -13,6 +13,25 @@
 
 /// The R0 cell codec of this store's own data step.
 mod cells;
+/// The cold code of [`door`] (refusal text, the once-per-open report): the one sanctioned cold module, outside the
+/// request-path marker.
+mod cold;
+/// The kind impl: every entry core calls. A request-path tree (clippy.toml's fleet bans are raised here).
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 mod door;
 /// `read`, `scan`, `commit` and `clock` over InnoDB.
 mod engine;

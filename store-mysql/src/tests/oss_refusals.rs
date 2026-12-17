@@ -129,16 +129,69 @@ fn a_check_probe_the_server_accepts_is_a_server_that_does_not_enforce_check() {
             && text.contains("MySQL 8.0.16+"),
         "{text}"
     );
-    // The stub answers that refusal (and removes the probe row it was let write) when the probe is accepted.
+    // The stub answers that refusal when the probe is accepted, and drops the stub the probe got into (the server
+    // stored it without its CHECK, and `CREATE TABLE IF NOT EXISTS` would keep it past a server upgrade) instead of
+    // leaving it behind.
     let migrate = include_str!("../migrate.rs");
     let stub = &migrate[migrate.find("async fn stub(").expect("stub")..];
     let stub = &stub[..stub.find("\n}\n").expect("its end")];
     assert!(
         stub.contains("check_enforced(")
-            && stub.contains("DELETE FROM busbar16_poison WHERE k = 'probe'")
+            && stub.contains("c.query_drop(DROP_STUB)")
             && stub.contains("Err(NO_CHECK_ENFORCEMENT.into())"),
         "{stub}"
     );
+    assert_eq!(
+        crate::migrate::DROP_STUB,
+        "DROP TABLE IF EXISTS busbar16_poison"
+    );
+}
+
+/// A missing grant or database in the data step is the operator's to fix: refused (CONFIG) in fixed words that name
+/// only the server error code, never the resumable FAILED unavailable a transient server error is.
+#[test]
+fn a_missing_grant_or_database_is_refused_never_reported_as_resumable() {
+    use busbar_plugin_sdk::fail::failed;
+    for code in [1044, 1045, 1142, 1143, 1227] {
+        let text = crate::migrate::lost(server_error(code));
+        assert!(text.starts_with("PERMISSION: "), "{text}");
+        assert!(
+            text.contains(&format!("server error {code}")) && !text.contains("resumes"),
+            "{text}"
+        );
+        assert_eq!(crate::migrate::fail_of(text).code(), refused::R_CONFIG);
+    }
+    let text = crate::migrate::lost(server_error(1046));
+    assert!(
+        text.starts_with("CONFIG: ") && !text.contains("resumes"),
+        "{text}"
+    );
+    assert_eq!(crate::migrate::fail_of(text).code(), refused::R_CONFIG);
+    let transient = crate::migrate::lost(server_error(1213));
+    assert!(transient.contains("resumes"), "{transient}");
+    assert_eq!(
+        crate::migrate::fail_of(transient).code(),
+        failed::F_UNAVAILABLE
+    );
+}
+
+/// `PROCESS` held only through a role passes the migration gate: the effective-privilege probe the server answers
+/// decides, a probe refused for the privilege (1227) is the fixed PERMISSION refusal, and any other probe failure is
+/// the connection's.
+#[test]
+fn process_held_through_a_role_passes_and_only_a_privilege_refusal_is_refused() {
+    assert_eq!(crate::migrate::process_effective(Ok(())), Ok(()));
+    assert_eq!(
+        crate::migrate::process_effective(Err(server_error(1227))),
+        Err(crate::migrate::NO_PROCESS_PRIVILEGE.to_owned())
+    );
+    let lost = crate::migrate::process_effective(Err(Error::Io("eof"))).unwrap_err();
+    assert!(lost.contains("lost its server connection"), "{lost}");
+    // A role-granted PROCESS is not in the direct grant lines: the probe, not the parse, answers for it.
+    assert!(!crate::migrate::grants_include_process(&[
+        "GRANT USAGE ON *.* TO `busbar`@`%`".to_owned(),
+        "GRANT `r_proc`@`%` TO `busbar`@`%`".to_owned(),
+    ]));
 }
 
 #[test]

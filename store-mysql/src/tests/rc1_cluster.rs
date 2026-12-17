@@ -13,23 +13,17 @@ use busbar_plugin_sdk::records::{Records, Reply, Writer};
 use busbar_plugin_sdk::store as wire;
 use busbar_plugin_sdk::typed::store::Values;
 
-/// One node's open on its own connection, as `door::start` runs it: the durability posture, the data step, then the
-/// native marker's facts.
+/// One node's open on its own connection, by the store's own open sequence (`door::open_store`, which `door::start`
+/// runs with the host's crypto, gate and log): the durability posture, the data step, then the native marker's facts.
 async fn node(url: &str) -> (Conn, Facts) {
     let opts = Opts::parse(url).unwrap_or_else(|_| panic!("the test URL parses"));
     let stream = plain_stream(&opts);
     let mut conn = Conn::open_socket(&LocalCrypto, &opts, stream)
         .await
         .unwrap_or_else(|e| panic!("the test MySQL session handshakes: {e}"));
-    schema::posture(&mut conn)
+    let facts = crate::door::open_store(&mut conn, &LocalCrypto, &never, &|_: &Done| {})
         .await
-        .unwrap_or_else(|e| panic!("the server meets the store's durability posture: {e}"));
-    data(&mut conn, &LocalCrypto, &never)
-        .await
-        .unwrap_or_else(|e| panic!("the data step leaves a native store: {e}"));
-    let facts = schema::inspect_current(&mut conn)
-        .await
-        .unwrap_or_else(|e| panic!("the native marker reads: {e}"));
+        .unwrap_or_else(|e| panic!("the store's own open sequence opens a native store: {e:?}"));
     (conn, facts)
 }
 
@@ -49,6 +43,11 @@ fn put(
     key: &[u8],
     value: &[u8],
 ) -> CommitReq {
+    puts(facts, writer, seq, &[(namespace, key, value)])
+}
+
+/// A commit candidate from `writer` (its `seq`-th on slot 0) putting each (namespace, key, value) of `records`.
+fn puts(facts: &Facts, writer: u8, seq: u64, records: &[([u8; 16], &[u8], &[u8])]) -> CommitReq {
     let mut out = Reply::new();
     out.put_pod(
         wire::tag::CAND_HEAD,
@@ -67,17 +66,19 @@ fn put(
         },
     )
     .unwrap();
-    out.put_pod_tail(
-        wire::tag::MUTATION,
-        &wire::MutationRec {
-            namespace,
-            tag: wire::MUTATION_PUT,
-            key_len: u32::try_from(key.len()).unwrap(),
-            exact_length: 0,
-        },
-        &[key, value].concat(),
-    )
-    .unwrap();
+    for &(namespace, key, value) in records {
+        out.put_pod_tail(
+            wire::tag::MUTATION,
+            &wire::MutationRec {
+                namespace,
+                tag: wire::MUTATION_PUT,
+                key_len: u32::try_from(key.len()).unwrap(),
+                exact_length: 0,
+            },
+            &[key, value].concat(),
+        )
+        .unwrap();
+    }
     out.put(wire::tag::RESULT, b"result").unwrap();
     CommitReq::decode(out.as_bytes(), [writer; 32], usize::MAX).unwrap()
 }
@@ -193,5 +194,88 @@ fn promise_mysql_store_is_durable_and_cluster_shared_every_node_reads_what_any_n
             );
         }
         c.discard().await;
+    });
+}
+
+/// M17 `ATOMIC_COMMIT` (the claim `door`'s describe makes to core), live: a real two-namespace commit is cut by the
+/// engine's crash injection (`engine::cut`) after each of its native writes in turn, its connection is lost as a
+/// crashed process loses it, and a node reopened on the dataset reads none of the commit or all of it. Every cut
+/// before COMMIT leaves nothing, the one after COMMIT loses only the answer, and a cut past every write lets the
+/// commit run whole.
+#[test]
+fn a_commit_cut_after_any_native_write_is_all_or_nothing() {
+    const NS_A: [u8; 16] = [0x61; 16];
+    const NS_B: [u8; 16] = [0x62; 16];
+    let Some(url) = server() else { return };
+    let db = database(&url, "rc1_cut");
+    run(async {
+        let (mut conn, facts) = node(&db).await;
+        let (mut nothing, mut everything) = (0_usize, 0_usize);
+        let mut whole = false;
+        for writes in 0..64_usize {
+            let seq = u64::try_from(writes).unwrap() + 1;
+            let key_a = [b"cut/a/".as_slice(), &writes.to_le_bytes()].concat();
+            let key_b = [b"cut/b/".as_slice(), &writes.to_le_bytes()].concat();
+            let request = puts(
+                &facts,
+                0xc3,
+                seq,
+                &[
+                    (NS_A, key_a.as_slice(), b"value a".as_slice()),
+                    (NS_B, key_b.as_slice(), b"value b".as_slice()),
+                ],
+            );
+            engine::cut::arm(facts.dataset, writes);
+            let answer = engine::commit(&mut conn, &LocalCrypto, &facts, &request).await;
+            if answer.is_err() {
+                // The cut is a lost connection: the server rolls back whatever it had not committed.
+                conn.discard().await;
+                let (fresh, reopened) = node(&db).await;
+                assert_eq!(
+                    reopened, facts,
+                    "a reopen after a cut opens the same dataset"
+                );
+                conn = fresh;
+            }
+            let a = read(&mut conn, &facts, NS_A, &key_a).await;
+            let b = read(&mut conn, &facts, NS_B, &key_b).await;
+            assert_eq!(
+                a.is_some(),
+                b.is_some(),
+                "a commit cut after {writes} native writes is all or nothing"
+            );
+            if a.is_some() {
+                assert_eq!(a.as_deref(), Some(b"value a".as_slice()));
+                assert_eq!(b.as_deref(), Some(b"value b".as_slice()));
+            }
+            match answer {
+                Ok(committed) => {
+                    assert_eq!(
+                        committed.code,
+                        wire::COMMIT_APPLIED,
+                        "the uncut commit applied"
+                    );
+                    assert!(a.is_some(), "the uncut commit is visible");
+                    whole = true;
+                    break;
+                }
+                Err(_) if a.is_some() => everything += 1,
+                Err(_) => nothing += 1,
+            }
+        }
+        conn.discard().await;
+        assert!(
+            whole,
+            "a cut armed past every native write lets the commit run whole"
+        );
+        // The two mutations, the slot row and COMMIT each come after a cut point that leaves nothing.
+        assert!(
+            nothing >= 4,
+            "every cut before COMMIT leaves nothing ({nothing})"
+        );
+        assert_eq!(
+            everything, 1,
+            "only the cut after COMMIT leaves the commit whole"
+        );
     });
 }

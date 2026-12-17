@@ -150,9 +150,28 @@ impl Done {
     }
 }
 
-/// A server statement failed: its error code only (a server message can quote row values).
-fn lost(error: Wire) -> String {
+/// The server errors no retry can clear: the account lacks a grant the step needs (ER_DBACCESS_DENIED_ERROR 1044,
+/// ER_ACCESS_DENIED_ERROR 1045, ER_TABLEACCESS_DENIED_ERROR 1142, ER_COLUMNACCESS_DENIED_ERROR 1143,
+/// ER_SPECIFIC_ACCESS_DENIED_ERROR 1227).
+const DENIED: [u16; 5] = [1044, 1045, 1142, 1143, 1227];
+/// ER_NO_DB_ERROR: the session has no database selected.
+const NO_DATABASE: u16 = 1046;
+
+/// A server statement failed: its error code only (a server message can quote row values). A missing grant or
+/// database is the operator's to fix (PERMISSION, CONFIG: refused, never resumed); every other server error is
+/// the connection's (FAILED unavailable: the next start resumes).
+pub(crate) fn lost(error: Wire) -> String {
     match error {
+        Wire::MySql(e) if DENIED.contains(&e.code) => format!(
+            "PERMISSION: the server refused the mysql store's upgrade a privilege (server error {}); grant \
+             the store's account every privilege on its database (SELECT, INSERT, UPDATE, DELETE, CREATE, \
+             DROP, ALTER, INDEX) and start 1.6.0 again. Every completed step is kept",
+            e.code
+        ),
+        Wire::MySql(e) if e.code == NO_DATABASE => "CONFIG: the mysql store's session has no database \
+             selected; name the database in the url's path and start 1.6.0 again. Every completed step is \
+             kept"
+            .to_owned(),
         Wire::MySql(e) => format!(
             "the mysql store's upgrade stopped on server error {}; every completed step is kept \
              and the next start resumes from it",
@@ -466,15 +485,33 @@ pub(crate) fn grants_include_process(grants: &[String]) -> bool {
 
 /// Refuse migration unless the connection holds the global `PROCESS` privilege; without it,
 /// `information_schema.PROCESSLIST` hides sessions owned by other MySQL accounts.
+///
+/// A direct grant is read from `SHOW GRANTS`. One held through a role (MySQL 8 and MariaDB list only the
+/// `GRANT role TO user` line) is not, so the session's effective privilege decides: reading
+/// `information_schema.INNODB_TRX` needs `PROCESS` from any source, active roles included, and the server refuses it
+/// with ER_SPECIFIC_ACCESS_DENIED_ERROR (1227) otherwise.
 async fn require_process_privilege(c: &mut Conn) -> Result<(), String> {
     let grants: Vec<String> = c
         .query("SHOW GRANTS FOR CURRENT_USER()")
         .await
         .map_err(lost)?;
-    if !grants_include_process(&grants) {
-        return Err(NO_PROCESS_PRIVILEGE.into());
+    if grants_include_process(&grants) {
+        return Ok(());
     }
-    Ok(())
+    process_effective(c.query_drop(PROCESS_PROBE).await)
+}
+
+/// A read only a session holding `PROCESS` (by any grant, a role's included) may make.
+const PROCESS_PROBE: &str = "SELECT COUNT(*) FROM information_schema.INNODB_TRX";
+
+/// The effective-privilege probe's verdict: answered, the session holds `PROCESS`; refused for it (1227), it does
+/// not; any other failure is the connection's, worded by [`lost`].
+pub(crate) fn process_effective(probe: Result<(), Wire>) -> Result<(), String> {
+    match probe {
+        Ok(()) => Ok(()),
+        Err(Wire::MySql(e)) if e.code == 1227 => Err(NO_PROCESS_PRIVILEGE.into()),
+        Err(e) => Err(lost(e)),
+    }
 }
 
 /// The refusal of a migrating account without the global `PROCESS` privilege: a grant to fix (CONFIG).
@@ -560,20 +597,29 @@ async fn native(c: &mut Conn) -> Result<(), String> {
 }
 
 /// The stub and its CHECK probe: a server that does not refuse the probe cannot hold the stub.
+///
+/// A stub the probe got into holds no CHECK (the server stored the table without it), and `CREATE TABLE IF NOT
+/// EXISTS` would keep it forever, so it is dropped: the stub is not yet `store_meta` (the RENAME comes after),
+/// and nothing else names it. The second attempt makes a stub that a server upgraded in place since an earlier
+/// refused boot (which left such a table) enforces; a server that still does not enforce CHECK is refused, with
+/// no stub left behind.
 async fn stub(c: &mut Conn) -> Result<(), String> {
-    c.query_drop(POISON_DDL).await.map_err(lost)?;
-    c.query_drop(POISON_ROW).await.map_err(lost)?;
-    let probe = c
-        .query_drop("INSERT INTO busbar16_poison VALUES ('probe', 'x')")
-        .await;
-    if check_enforced(probe)? {
-        return Ok(());
+    for _ in 0..2 {
+        c.query_drop(POISON_DDL).await.map_err(lost)?;
+        c.query_drop(POISON_ROW).await.map_err(lost)?;
+        let probe = c
+            .query_drop("INSERT INTO busbar16_poison VALUES ('probe', 'x')")
+            .await;
+        if check_enforced(probe)? {
+            return Ok(());
+        }
+        c.query_drop(DROP_STUB).await.map_err(lost)?;
     }
-    let _ = c
-        .query_drop("DELETE FROM busbar16_poison WHERE k = 'probe'")
-        .await;
     Err(NO_CHECK_ENFORCEMENT.into())
 }
+
+/// Drops a stub its CHECK probe got into (it holds no CHECK); never `store_meta`, which the RENAME makes of it.
+pub(crate) const DROP_STUB: &str = "DROP TABLE IF EXISTS busbar16_poison";
 
 /// The refusal of a server that accepted the CHECK probe's row.
 pub(crate) const NO_CHECK_ENFORCEMENT: &str =
@@ -866,6 +912,11 @@ impl Spec {
     fn order_len(&self) -> usize {
         self.order.split(',').count()
     }
+
+    /// Whether VERIFY finds this table's rows by their key cells (every key cell an `order` column), in batches.
+    fn keyed(&self) -> bool {
+        self.keys > 0 && self.keys == self.order_len()
+    }
 }
 
 /// The 1.5.5 tables copied as legacy rows: every table of [`OLD`] that no core-kind spec reads and that is not the
@@ -1134,7 +1185,22 @@ struct Pass<'a> {
     heads: u64,
     /// The running source digest: each row folds into it, `SHA-256(previous || len(key) || key || len(value) || value)`.
     digest: SecureVec,
+    /// The write pass's IMPORT rows not yet sent (address hash, key, value): one multi-row INSERT carries them.
+    pending: Vec<(SecureVec, SecureVec, SecureVec)>,
+    /// The rendered bytes of `pending`'s rows in that INSERT, at their worst case ([`PUT_ROW_TEXT`] each beyond
+    /// their hex literals).
+    pending_bytes: usize,
 }
+
+/// The multi-row IMPORT insert: this head, then one `(?, ?, ?, ?)` tuple per row.
+const PUT_ROWS: &str =
+    "INSERT INTO busbar_v4_records (namespace, address_hash, raw_key, value) VALUES ";
+/// One IMPORT row's rendered bytes in [`PUT_ROWS`] beyond the two hex digits per key and value byte: the 16-byte
+/// namespace and 32-byte hash literals, the four `X''` quotes, the tuple's parentheses and separators.
+const PUT_ROW_TEXT: usize = 2 * (16 + 32) + 4 * 3 + 16;
+/// The most statement bytes one multi-row IMPORT insert is filled to (a lone larger row is sent alone, as one
+/// row always was); far under the server packet floor the open's posture requires.
+const PUT_BYTES: usize = 8 * 1024 * 1024;
 
 struct PageSpec<'a> {
     table_name: &'a str,
@@ -1322,7 +1388,39 @@ impl Pass<'_> {
             per_table: vec![0; tables],
             heads: 0,
             digest: SecureVec::zeroed(32),
+            pending: Vec::new(),
+            pending_bytes: 0,
         }
+    }
+
+    /// Sends the pending IMPORT rows as one multi-row INSERT (nothing when none are pending).
+    async fn flush(&mut self, c: &mut Conn) -> Result<(), String> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let rows = std::mem::take(&mut self.pending);
+        self.pending_bytes = 0;
+        let mut sql = String::with_capacity(PUT_ROWS.len() + rows.len() * 14);
+        sql.push_str(PUT_ROWS);
+        let mut params = Vec::with_capacity(rows.len() * 4);
+        for (at, (hash, key, value)) in rows.iter().enumerate() {
+            sql.push_str(if at == 0 {
+                "(?, ?, ?, ?)"
+            } else {
+                ", (?, ?, ?, ?)"
+            });
+            // The bound copies are wiped once the statement is rendered (`sql::render_owned`).
+            params.extend([
+                Value::Bytes(IMPORT_NS.to_vec()),
+                Value::Bytes(hash.as_slice().to_vec()),
+                Value::Bytes(key.as_slice().to_vec()),
+                Value::Bytes(value.as_slice().to_vec()),
+            ]);
+        }
+        drop(rows);
+        c.exec_drop(sql, Params::Positional(params))
+            .await
+            .map_err(lost)
     }
 
     async fn emit(&mut self, c: &mut Conn, key: SecureVec, value: SecureVec) -> Result<(), String> {
@@ -1364,7 +1462,25 @@ impl Pass<'_> {
             .digest(Hash::Sha256, &row)
             .map_err(|_| digest_lost())?;
         if self.write {
-            put_import(c, self.crypto, key, value).await?;
+            // One multi-row INSERT per batch, not one round trip per row: a batch holds at most a page of rows and
+            // [`PUT_BYTES`] (or the client's own statement ceiling) of statement text.
+            let hash = import_hash(self.crypto, &key)?;
+            let row = key
+                .len()
+                .saturating_add(value.len())
+                .saturating_mul(2)
+                .saturating_add(PUT_ROW_TEXT);
+            let bound = c
+                .request_limit()
+                .map_or(PUT_BYTES, |limit| limit.min(PUT_BYTES));
+            let text = (1 + PUT_ROWS.len())
+                .saturating_add(self.pending_bytes)
+                .saturating_add(row);
+            if !self.pending.is_empty() && (self.pending.len() >= PAGE || text > bound) {
+                self.flush(c).await?;
+            }
+            self.pending_bytes = self.pending_bytes.saturating_add(row);
+            self.pending.push((hash, key, value));
         }
         Ok(())
     }
@@ -1499,7 +1615,7 @@ impl Pass<'_> {
         for (at, table) in tables.iter().enumerate() {
             self.legacy(c, prefix, at, table).await?;
         }
-        Ok(())
+        self.flush(c).await
     }
 }
 
@@ -1694,13 +1810,17 @@ async fn verify(
             .into_iter()
             .map(|(hash, key, value)| (hash, SecureVec::from(key), SecureVec::from(value)))
             .collect();
-        for (hash, key, value) in page {
-            // `address_hash > ?` in hash order: a page that does not move forward is never looped on.
-            if after.as_deref().is_some_and(|last| hash.as_slice() <= last) {
+        // `address_hash > ?` in hash order: a page that does not move forward is never looped on.
+        let mut last = after.take();
+        for (hash, ..) in &page {
+            if last.as_deref().is_some_and(|l| hash.as_slice() <= l) {
                 return Err(stalled());
             }
+            last = Some(hash.clone());
+        }
+        let derived = derive_page(c, &page, tables).await?;
+        for ((_, key, value), derived) in page.iter().zip(derived) {
             seen += 1;
-            let derived = derive(c, &key, tables).await?;
             if derived.as_deref() != Some(value.as_slice()) {
                 let tag = usize::from(key.first().copied().unwrap_or(0));
                 return Err(refuse(format!(
@@ -1708,8 +1828,8 @@ async fn verify(
                     TAGS.get(tag).copied().unwrap_or("?")
                 )));
             }
-            after = Some(hash);
         }
+        after = last;
         if !more {
             break;
         }
@@ -1814,6 +1934,107 @@ async fn derive(c: &mut Conn, key: &[u8], tables: &[Legacy]) -> Result<Option<Se
     }
 }
 
+/// The R0 value of the source row each IMPORT row of a VERIFY `page` names (`None`: no such row), in page order:
+/// one batched source SELECT per keyed table the page names, not one point query per row. A fetched source row
+/// re-derives both its IMPORT key and value; it answers the IMPORT row whose key it derives byte for byte. Heads
+/// (no query), the unkeyed `store_sequence` row and unknown tags are read as [`derive`] reads them.
+async fn derive_page(
+    c: &mut Conn,
+    page: &[(Vec<u8>, SecureVec, SecureVec)],
+    tables: &[Legacy],
+) -> Result<Vec<Option<SecureVec>>, String> {
+    let mut out: Vec<Option<SecureVec>> = Vec::with_capacity(page.len());
+    out.resize_with(page.len(), || None);
+    let mut decoded: Vec<(u8, Vec<Cell<'_>>)> = Vec::with_capacity(page.len());
+    for (_, key, _) in page {
+        let primary = cells::decode(key.get(1..).unwrap_or_default()).map_err(|_| {
+            "VERIFY: an IMPORT key is malformed; the upgrade was rolled back".to_owned()
+        })?;
+        decoded.push((key.first().copied().unwrap_or(0), primary));
+    }
+    for (at, (tag, _)) in decoded.iter().enumerate() {
+        if *tag != table::ROW && !SPECS.iter().any(|s| s.tag == *tag && s.keyed()) {
+            out[at] = derive(c, &page[at].1, tables).await?;
+        }
+    }
+    for spec in SPECS.iter().filter(|s| s.keyed()) {
+        let members: Vec<usize> = (0..decoded.len())
+            .filter(|&at| decoded[at].0 == spec.tag && decoded[at].1.len() == spec.keys)
+            .collect();
+        let keys: Vec<&[Cell<'_>]> = members.iter().map(|&at| decoded[at].1.as_slice()).collect();
+        let exact = (spec.order != spec.order_expr).then_some(spec.order_expr);
+        let mut rows = lookup(c, spec.select, spec.table, spec.order, exact, &keys).await?;
+        while let Some(row) = rows.0.pop() {
+            let values = row_values(row)?;
+            let (key, value) = encode(spec, &values.0)?;
+            if let Some(&at) = members
+                .iter()
+                .find(|&&at| page[at].1.as_slice() == key.as_slice())
+            {
+                out[at] = Some(value);
+            }
+        }
+    }
+    for legacy in tables {
+        let members: Vec<usize> = (0..decoded.len())
+            .filter(|&at| {
+                decoded[at].0 == table::ROW
+                    && matches!(decoded[at].1.split_first(),
+                        Some((Cell::Text(name), primary)) if *name == legacy.name && primary.len() == legacy.key_columns)
+            })
+            .collect();
+        let keys: Vec<&[Cell<'_>]> = members.iter().map(|&at| &decoded[at].1[1..]).collect();
+        let mut rows = lookup(c, &legacy.select, legacy.name, &legacy.order, None, &keys).await?;
+        while let Some(row) = rows.0.pop() {
+            let values = row_values(row)?;
+            let (key, value) = legacy.encode(&values.0)?;
+            if let Some(&at) = members
+                .iter()
+                .find(|&&at| page[at].1.as_slice() == key.as_slice())
+            {
+                out[at] = Some(value);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// One batched VERIFY lookup: every `select` row of the saved `table` whose key `columns` are one of `keys`'s
+/// tuples (and, when given, whose byte-exact `exact` key expressions are too: a non-binary collation's equality
+/// is not byte equality). No keys, no statement.
+async fn lookup(
+    c: &mut Conn,
+    select: &str,
+    table: &str,
+    columns: &str,
+    exact: Option<&str>,
+    keys: &[&[Cell<'_>]],
+) -> Result<RawRows, String> {
+    let Some(width) = keys.first().map(|k| k.len()) else {
+        return Ok(RawRows(Vec::new()));
+    };
+    let (prefix, table) = allowed_table(SAVED, table)?;
+    let select = validate_sql_fragment(select)?;
+    let columns = validate_sql_fragment(columns)?;
+    let tuple = format!("({})", placeholders(width));
+    let tuples = vec![tuple.as_str(); keys.len()].join(", ");
+    let mut sql = format!("SELECT {select} FROM {prefix}{table} WHERE ({columns}) IN ({tuples})");
+    let mut params: Vec<Value> = keys
+        .iter()
+        .flat_map(|key| key.iter().map(|p| param(*p)))
+        .collect();
+    if let Some(exact) = exact {
+        let exact = validate_sql_fragment(exact)?;
+        let _ = write!(sql, " AND ({exact}) IN ({tuples})");
+        params.extend(keys.iter().flat_map(|key| key.iter().map(|p| param(*p))));
+    }
+    let rows: Vec<Row> = c
+        .exec(sql, Params::Positional(params))
+        .await
+        .map_err(lost)?;
+    Ok(RawRows(rows))
+}
+
 /// The digest the step folds its rows into could not be computed (the host refused the hash).
 fn digest_lost() -> String {
     "the mysql store's upgrade could not compute its source digest; every completed step is kept and \
@@ -1891,21 +2112,26 @@ fn stalled() -> String {
         .to_owned()
 }
 
-/// One row under IMPORT: its address hash is SHA-256 of the namespace then the key, as every record's is.
+/// An IMPORT row's address hash: SHA-256 of the namespace then the key, as every record's is.
+fn import_hash(crypto: &dyn Crypto, key: &[u8]) -> Result<SecureVec, String> {
+    // The key is record data: the concatenation is sized once and wiped on drop.
+    let mut address =
+        SecureVec::with_capacity(IMPORT_NS.len() + key.len()).map_err(|_| digest_lost())?;
+    address.extend(&IMPORT_NS).map_err(|_| digest_lost())?;
+    address.extend(key).map_err(|_| digest_lost())?;
+    crypto
+        .digest(Hash::Sha256, &address)
+        .map_err(|_| digest_lost())
+}
+
+/// One row under IMPORT, under its [`import_hash`].
 async fn put_import(
     c: &mut Conn,
     crypto: &dyn Crypto,
     key: SecureVec,
     value: SecureVec,
 ) -> Result<(), String> {
-    // The key is record data: the concatenation is sized once and wiped on drop.
-    let mut address =
-        SecureVec::with_capacity(IMPORT_NS.len() + key.len()).map_err(|_| digest_lost())?;
-    address.extend(&IMPORT_NS).map_err(|_| digest_lost())?;
-    address.extend(&key).map_err(|_| digest_lost())?;
-    let hash = crypto
-        .digest(Hash::Sha256, &address)
-        .map_err(|_| digest_lost())?;
+    let hash = import_hash(crypto, &key)?;
     c.exec_drop(
         PUT,
         (

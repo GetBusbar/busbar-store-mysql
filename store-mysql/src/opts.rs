@@ -31,6 +31,10 @@ pub(crate) const WITHHELD: &str =
      percent-encode `?`, `@`, `/` and `:` inside it)";
 const NOT_MYSQL: &str = "mysql store: the URL scheme must be mysql://";
 const NO_HOST: &str = "mysql store: the URL names no host (or `?socket=`)";
+/// Every store statement names its tables unqualified, in the session's database: a URL without one would pass
+/// every check and fail only at the first statement, as a server error.
+const NO_DATABASE: &str =
+    "mysql store: the URL names no database (write it as the path: mysql://user@host/<database>)";
 const TLS_PARAMETER: &str = "mysql store: TLS is chosen only by ssl-mode (REQUIRED, VERIFY_CA, VERIFY_IDENTITY \
      or DISABLED); busbar's connector secures the connection and verifies the server against advanced.tls";
 const HOST_OWNED: &str =
@@ -537,6 +541,9 @@ impl Opts {
             }
             _ => return Err(OptsError(NO_HOST)),
         };
+        if db_name.as_deref().is_none_or(str::is_empty) {
+            return Err(OptsError(NO_DATABASE));
+        }
         Ok(Opts {
             user,
             password,
@@ -752,6 +759,31 @@ mod tests {
             (&b"a"[..], &b"1 2"[..])
         );
         assert_eq!(pairs.len(), 5);
+    }
+
+    /// A URL that names no database (no path, an empty path, an empty `db_name=`) is a CONFIG refusal at parse, in
+    /// fixed words that quote nothing of it, never a server error at the first statement.
+    #[test]
+    fn a_url_without_a_database_is_refused_in_fixed_words() {
+        for url in [
+            "mysql://u@db.internal:3306",
+            "mysql://u@db.internal:3306/",
+            "mysql://u@db.internal/?ssl-mode=REQUIRED",
+            "mysql://u@db.internal/app?db_name=",
+            "mysql://u@h/?socket=/run/mysqld.sock",
+        ] {
+            assert_eq!(
+                Opts::parse(url).unwrap_err(),
+                OptsError(NO_DATABASE),
+                "{url}"
+            );
+        }
+        let e = Opts::parse("mysql://u:hunter2@db.internal:3306")
+            .unwrap_err()
+            .to_string();
+        assert!(!e.contains("hunter2") && !e.contains("db.internal"), "{e}");
+        let named = Opts::parse("mysql://u@db.internal/?db_name=app").unwrap();
+        assert_eq!(named.db_name.as_deref(), Some("app"));
     }
 
     #[test]

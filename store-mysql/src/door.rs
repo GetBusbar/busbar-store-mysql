@@ -19,8 +19,9 @@ use busbar_plugin_sdk::typed::{
     egress, endpoint_purpose, Ctx, Describe, Endpoints, Full, Plugin, Settled,
 };
 
+use crate::cold;
 use crate::engine;
-use crate::migrate::{self, Arm};
+use crate::migrate::{self, Arm, Done, Gate};
 use crate::opts::Opts;
 use crate::schema::{self, Facts};
 use crate::settings::{self, SETTINGS_SCHEMA};
@@ -48,14 +49,6 @@ fn opts_of(url: &[u8]) -> Result<Opts, Fail> {
     let text = std::str::from_utf8(url)
         .map_err(|_| Fail::refused_because(refused::R_CONFIG, crate::opts::WITHHELD))?;
     Opts::parse(text).map_err(|e| Fail::refused_because(refused::R_CONFIG, e.0))
-}
-
-/// The gate's text when core cannot seal the store's recoverable credentials.
-fn not_admitted(n: u64) -> String {
-    format!(
-        "CONFIG: this store holds {n} recoverable credentials and core could not admit sealing them; nothing \
-         was written"
-    )
 }
 
 impl MysqlStore {
@@ -136,26 +129,37 @@ impl Plugin for MysqlStore {
         // InnoDB): the namespace locks, the slot row, the fences, the guard and every predicate are read before the
         // first mutation, and the mutations, the generations and the slot row are written in that transaction and made
         // durable by its one COMMIT. An error, a dropped transaction or a lost connection rolls it back. The native
-        // crash case (`tests/crash.rs`) cuts a commit after each of its native writes.
+        // crash case (`a_commit_cut_after_any_native_write_is_all_or_nothing`, src/tests/rc1_cluster.rs) cuts a real
+        // commit after each of its native writes.
         d.ref_path("/url")
             .endpoint_path(endpoint_purpose::FETCH, "/url")
             .max_out(OUT_MAX);
     }
 }
 
-/// The open's work on its one connection: the server posture, the data step (gated by the host's
-/// `migrate_admit`), then the native tables and the marker as the step left them.
+/// The open's work on its one connection, with the host's crypto, its `migrate_admit` gate and its log.
 async fn start(conn: &mut Conn, cx: Ctx<'static>) -> Result<Facts, Fail> {
+    let gate = |n: u64| migrate_admit(cx, n).map_err(|_| cold::not_admitted(n));
+    open_store(conn, &cx, &gate, &|done: &Done| cold::report(cx, done)).await
+}
+
+/// THE OPEN SEQUENCE on one connection: the server posture (a server that is not durable is refused before
+/// anything is read or written), the data step (gated by `gate`; `report` hears of every arm but the current
+/// one), then the native tables and the marker as the step left them.
+pub(crate) async fn open_store(
+    conn: &mut Conn,
+    crypto: &dyn Crypto,
+    gate: Gate<'_>,
+    report: &(dyn Fn(&Done) + Sync),
+) -> Result<Facts, Fail> {
     schema::posture(conn)
         .await
         .map_err(crate::wire::Error::into_fail)?;
-    let crypto: &dyn Crypto = &cx;
-    let gate = |n: u64| migrate_admit(cx, n).map_err(|_| not_admitted(n));
-    let done = migrate::data(conn, crypto, &gate)
+    let done = migrate::data(conn, crypto, gate)
         .await
         .map_err(migrate::fail_of)?;
     if done.arm != Arm::Current {
-        cx.services().log(level::INFO, &done.report());
+        report(&done);
     }
     schema::inspect_current(conn)
         .await

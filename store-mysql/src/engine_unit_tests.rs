@@ -751,3 +751,13 @@ fn a_range_delete_sends_one_delete_per_key_batch() {
         assert_eq!(deletes[0].contains(&hex(h)), doomed, "{k:?}");
     }
 }
+
+/// A read batch's statements close their `IN (` list with exactly one placeholder per address, so one length
+/// statement and one value statement bind a whole batch of hashes after the namespace.
+#[test]
+fn a_read_batch_statement_binds_one_placeholder_per_address() {
+    assert_eq!(in_statement(READ_LENGTHS, 1), format!("{READ_LENGTHS}?)"));
+    let sql = in_statement(READ_VALUES, VALUE_BATCH);
+    assert!(sql.starts_with(READ_VALUES) && sql.ends_with("?)"), "{sql}");
+    assert_eq!(sql.matches('?').count(), 1 + VALUE_BATCH, "{sql}");
+}
