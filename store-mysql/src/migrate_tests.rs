@@ -1828,3 +1828,43 @@ fn later_boot_quarantine_detects_recreated_tables_and_orphans() {
         super::needs_quarantine(&s(&["busbar_v4_meta", "busbar16_orphan_unrelated",])).is_err()
     );
 }
+
+#[test]
+fn validated_page_and_count_queries_enforce_table_and_fragment_allowlists() {
+    let mut query = String::new();
+    super::write_page_query(
+        &mut query,
+        "`id`, `display``name`, COALESCE(OCTET_LENGTH(`a-b`), 0)",
+        super::SAVED,
+        "api_keys",
+        "CAST(CONVERT(`id` USING utf8mb4) AS BINARY)",
+        Some(2),
+        64,
+    )
+    .expect("allowlisted table and valid quoted fragments");
+    assert_eq!(
+        query,
+        "SELECT `id`, `display``name`, COALESCE(OCTET_LENGTH(`a-b`), 0) FROM busbar155_api_keys \
+         WHERE (CAST(CONVERT(`id` USING utf8mb4) AS BINARY)) > (?, ?) \
+         ORDER BY CAST(CONVERT(`id` USING utf8mb4) AS BINARY) LIMIT 64"
+    );
+    assert_eq!(
+        super::count_query("", "credentials").expect("allowlisted count"),
+        "SELECT COUNT(*) FROM credentials"
+    );
+    assert!(super::count_query("evil_", "api_keys").is_err());
+    assert!(super::count_query("", "api_keys; DROP TABLE api_keys").is_err());
+    assert!(super::write_page_query(
+        &mut query,
+        "id; DROP TABLE api_keys",
+        "",
+        "api_keys",
+        "id",
+        None,
+        10
+    )
+    .is_err());
+    assert!(
+        super::write_page_query(&mut query, "`unclosed", "", "api_keys", "id", None, 10).is_err()
+    );
+}
