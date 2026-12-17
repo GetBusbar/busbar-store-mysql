@@ -1918,14 +1918,8 @@ fn validated_page_and_count_queries_enforce_table_and_fragment_allowlists() {
         10
     )
     .is_err());
-    assert!(super::write_page_query(
-        &mut query,
-        "`unclosed",
-        "",
-        "api_keys",
-        &bare_id,
-        false,
-        10
-    )
-    .is_err());
+    assert!(
+        super::write_page_query(&mut query, "`unclosed", "", "api_keys", &bare_id, false, 10)
+            .is_err()
+    );
 }
