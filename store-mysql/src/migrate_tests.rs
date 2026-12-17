@@ -1434,6 +1434,13 @@ fn hex_after(sql: &str, marker: &str) -> Option<Vec<u8>> {
     )
 }
 
+/// Every hex literal (`X'..'`) a rendered statement holds, in order.
+fn hex_literals(sql: &str) -> Vec<Vec<u8>> {
+    sql.match_indices("X'")
+        .filter_map(|(at, _)| hex_after(&sql[at..], "X'"))
+        .collect()
+}
+
 /// The keyset cursor a rendered statement pages after (`> X'..'` or `> (X'..')`), if any.
 fn page_cursor(sql: &str) -> Option<Vec<u8>> {
     hex_after(sql, "> (X'").or_else(|| hex_after(sql, "> X'"))
@@ -1675,12 +1682,18 @@ fn verify_reads_import_rows_over_the_client_reply_limit_in_byte_bounded_pages() 
             );
         }
         if sql.contains("FROM busbar155_api_keys WHERE") {
-            // The point query re-deriving one legacy row by its primary key.
-            let id = hex_after(sql, "= X'").unwrap();
-            let i = (0..BIG_ROWS)
-                .find(|&i| api_key_id(i).as_bytes() == id.as_slice())
-                .unwrap();
-            return (api_key_types(), vec![api_key_row(i, &labels)]);
+            // The batched lookup re-deriving a page's legacy rows by their primary keys (one statement per page).
+            let ids = hex_literals(sql);
+            assert!(!ids.is_empty(), "{sql}");
+            let rows = (0..BIG_ROWS)
+                .filter(|&i| {
+                    ids.iter()
+                        .any(|id| api_key_id(i).as_bytes() == id.as_slice())
+                })
+                .map(|i| api_key_row(i, &labels))
+                .collect::<Vec<_>>();
+            assert_eq!(rows.len(), ids.len(), "{sql}");
+            return (api_key_types(), rows);
         }
         assert!(sql.contains("busbar_v4_records"), "{sql}");
         let after = page_cursor(sql);

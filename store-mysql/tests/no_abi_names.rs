@@ -3,8 +3,9 @@
 
 //! LR-185 abi-names (busbar-release LINT-RULES): the plugin's source names no SDK wire path, so an ABI swap changes no
 //! line here (the SDK's typed trait and adapter own the wire). The scan is busbar-release's `abi_names`: paths rooted
-//! at `busbar_plugin_sdk`, written out or grouped; a plugin's own names are its own. Comments and string literals are
-//! left out, and `tests` directories and `*tests.rs` files are skipped.
+//! at `busbar_plugin_sdk`, written out or grouped, and paths through a `use .. as` alias of an SDK module (the alias
+//! stands for the path it renames); a plugin's own names are its own. Comments and string literals are left out, and
+//! `tests` directories and `*tests.rs` files are skipped.
 
 /// The SDK's crate name: every banned path starts here.
 const ROOT: &str = "busbar_plugin_sdk";
@@ -41,17 +42,63 @@ enum Tok {
     Comma,
 }
 
-/// Each banned SDK path in `src`, with its 1-based line (`busbar_plugin_sdk::records`, `..::secret::tag`).
+/// A `use .. as` alias of an SDK path: the alias, and the full path it stands for.
+type Alias = (String, Vec<String>);
+
+/// Each banned SDK path in `src`, with its 1-based line (`busbar_plugin_sdk::records`, `..::secret::tag`), written
+/// out from the root or through an alias (`use busbar_plugin_sdk::store as wire;` then `wire::tag`).
 fn scan(src: &str) -> Vec<(usize, String)> {
     let toks = tokens(src);
     let mut found = Vec::new();
+    let mut aliases: Vec<Alias> = Vec::new();
     for i in 0..toks.len() {
-        if toks[i].1 == Tok::Word(ROOT.into()) && toks.get(i + 1).is_some_and(|t| t.1 == Tok::Path)
-        {
-            walk_tree(&toks, i + 2, &mut vec![ROOT.to_owned()], &mut found);
+        if toks[i].1 != Tok::Word(ROOT.into()) {
+            continue;
+        }
+        if toks.get(i + 1).is_some_and(|t| t.1 == Tok::Path) {
+            walk_tree(
+                &toks,
+                i + 2,
+                &mut vec![ROOT.to_owned()],
+                &mut found,
+                &mut aliases,
+            );
+        } else {
+            alias_at(&toks, i + 1, &[ROOT.to_owned()], &mut aliases);
         }
     }
+    // Each alias (an alias of an alias included) is followed once: a path that starts with it is the path it renames.
+    let mut next = 0;
+    while let Some((alias, path)) = aliases.get(next).cloned() {
+        next += 1;
+        for i in 0..toks.len() {
+            let starts = i == 0 || toks[i - 1].1 != Tok::Path;
+            if starts
+                && toks[i].1 == Tok::Word(alias.clone())
+                && toks.get(i + 1).is_some_and(|t| t.1 == Tok::Path)
+            {
+                walk_tree(&toks, i + 2, &mut path.clone(), &mut found, &mut aliases);
+            }
+        }
+    }
+    found.sort();
+    found.dedup();
     found
+}
+
+/// Records `as <alias>` at `toks[at..]` (if there) as standing for `path`; returns the index past it.
+fn alias_at(toks: &[(usize, Tok)], at: usize, path: &[String], aliases: &mut Vec<Alias>) -> usize {
+    if toks.get(at).is_none_or(|t| t.1 != Tok::Word("as".into())) {
+        return at;
+    }
+    if let Some((_, Tok::Word(alias))) = toks.get(at + 1) {
+        let entry = (alias.clone(), path.to_vec());
+        if alias != "_" && !aliases.contains(&entry) {
+            aliases.push(entry);
+        }
+        return at + 2;
+    }
+    at + 1
 }
 
 /// The use-tree at `toks[at..]` under `prefix`; returns the index past it.
@@ -60,17 +107,20 @@ fn walk_tree(
     at: usize,
     prefix: &mut Vec<String>,
     found: &mut Vec<(usize, String)>,
+    aliases: &mut Vec<Alias>,
 ) -> usize {
     match toks.get(at) {
+        // `{self as alias}` renames the path so far.
+        Some((_, Tok::Word(seg))) if seg == "self" => alias_at(toks, at + 1, prefix, aliases),
         Some((line, Tok::Word(seg))) => {
             prefix.push(seg.clone());
             if banned(&prefix[1..]) {
                 found.push((*line, prefix.join("::")));
             }
             let end = if toks.get(at + 1).is_some_and(|t| t.1 == Tok::Path) {
-                walk_tree(toks, at + 2, prefix, found)
+                walk_tree(toks, at + 2, prefix, found, aliases)
             } else {
-                at + 1
+                alias_at(toks, at + 1, prefix, aliases)
             };
             prefix.pop();
             end
@@ -82,7 +132,7 @@ fn walk_tree(
                     Tok::Close => return i + 1,
                     Tok::Comma => i += 1,
                     _ => {
-                        let next = walk_tree(toks, i, prefix, found);
+                        let next = walk_tree(toks, i, prefix, found, aliases);
                         i = next.max(i + 1);
                     }
                 }
@@ -208,5 +258,42 @@ fn the_source_names_no_sdk_wire_path() {
         found.is_empty(),
         "the typed interface hides the wire:\n{}",
         found.join("\n")
+    );
+}
+
+/// An `as` alias of an allowed SDK module does not hide a banned path behind it: `wire::tag` through
+/// `use busbar_plugin_sdk::store as wire;` is `busbar_plugin_sdk::store::tag`, as is a grouped `self as` alias, an
+/// alias of the root, and an alias of an alias. Through an alias of a module with no banned children nothing is
+/// found, and a path that merely ends in the alias's name is not the alias.
+#[test]
+fn an_alias_of_an_sdk_module_does_not_hide_a_banned_path() {
+    let names = |src: &str| {
+        scan(src)
+            .into_iter()
+            .map(|(line, path)| format!("{line}:{path}"))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        names("use busbar_plugin_sdk::store as wire;\nfn f() { let _ = wire::tag::CAND_HEAD; }"),
+        ["2:busbar_plugin_sdk::store::tag"]
+    );
+    assert_eq!(
+        names("use busbar_plugin_sdk::{store::{self as w}, fail};\nuse w::{tag};"),
+        ["2:busbar_plugin_sdk::store::tag"]
+    );
+    assert_eq!(
+        names("use busbar_plugin_sdk as sdk;\nuse sdk::records::Reply;"),
+        ["2:busbar_plugin_sdk::records"]
+    );
+    assert_eq!(
+        names("use busbar_plugin_sdk as sdk;\nuse sdk::secret as s;\nfn f() { s::tag::X; }"),
+        ["3:busbar_plugin_sdk::secret::tag"]
+    );
+    assert!(names(
+        "use busbar_plugin_sdk::typed::store::{self as wire, Values};\nfn f() { wire::tag::X; }"
+    )
+    .is_empty());
+    assert!(
+        names("use busbar_plugin_sdk::store as wire;\nfn f() { crate::wire::tag::X; }").is_empty()
     );
 }
