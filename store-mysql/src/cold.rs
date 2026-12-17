@@ -12,11 +12,19 @@ use crate::migrate::Done;
 /// The gate's text when core cannot seal the store's recoverable credentials.
 #[cold]
 #[inline(never)]
-pub(crate) fn not_admitted(n: u64) -> String {
-    format!(
-        "CONFIG: this store holds {n} recoverable credentials and core could not admit sealing them; nothing \
-         was written"
-    )
+pub(crate) fn not_admitted(n: u64, after_rename: bool) -> String {
+    if after_rename {
+        format!(
+            "CONFIG: this store holds {n} recoverable credentials and core could not admit sealing them; \
+             the 1.5.5 tables are already saved as busbar155_* — fix the cause and restart 1.6.0, or \
+             follow the rollback recipe"
+        )
+    } else {
+        format!(
+            "CONFIG: this store holds {n} recoverable credentials and core could not admit sealing them; \
+             nothing was written"
+        )
+    }
 }
 
 /// The data step's migration report, logged once by the open that converted or created the store.

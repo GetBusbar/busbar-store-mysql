@@ -44,14 +44,19 @@ const BATCH_ROW_OVERHEAD: u64 = 256;
 const READ_COMMITTED: &str = "SET TRANSACTION ISOLATION LEVEL READ COMMITTED";
 const LOCK_X: &str = "INSERT INTO busbar_v4_locks VALUES(?) ON DUPLICATE KEY UPDATE ns=ns";
 const LOCK_S: &str = "SELECT ns FROM busbar_v4_locks WHERE ns=? LOCK IN SHARE MODE";
-const GET_KEY: &str = "SELECT raw_key FROM busbar_v4_records WHERE namespace=? AND address_hash=?";
 const GET: &str =
     "SELECT raw_key,value FROM busbar_v4_records WHERE namespace=? AND address_hash=?";
 /// A read batch's stored lengths, one row per stored address (the `IN (` list is closed by [`in_statement`]).
 const READ_LENGTHS: &str = "SELECT address_hash,OCTET_LENGTH(raw_key),OCTET_LENGTH(value) FROM busbar_v4_records WHERE namespace=? AND address_hash IN (";
+/// A read batch's raw keys only, by address hash (collision check when values are not needed).
+const READ_KEYS: &str =
+    "SELECT address_hash,raw_key FROM busbar_v4_records WHERE namespace=? AND address_hash IN (";
 /// A read batch's raw keys and values, by address hash.
 const READ_VALUES: &str =
     "SELECT address_hash,raw_key,value FROM busbar_v4_records WHERE namespace=? AND address_hash IN (";
+/// A scan page's raw keys and values, by address hash.
+const SCAN_VALUES: &str =
+    "SELECT raw_key,value FROM busbar_v4_records WHERE namespace=? AND address_hash IN (";
 const PUT: &str = "INSERT INTO busbar_v4_records(namespace,address_hash,raw_key,value) VALUES(?,?,?,?) ON DUPLICATE KEY UPDATE value=VALUES(value)";
 const DELETE: &str = "DELETE FROM busbar_v4_records WHERE namespace=? AND address_hash=?";
 const DELETE_IN: &str = "DELETE FROM busbar_v4_records WHERE namespace=? AND address_hash IN (";
@@ -63,17 +68,13 @@ const SLOT_RECORD: &str =
     "UPDATE busbar_v4_slots SET seq=?,fp=?,verdict=?,observed=CAST(? AS CHAR CHARACTER SET ascii) WHERE writer=? AND slot=?";
 const SLOT_CLOSE: &str = "DELETE FROM busbar_v4_slots WHERE writer=?";
 const CLOCK: &str = "SELECT TIMESTAMPDIFF(SECOND,'1970-01-01 00:00:00',UTC_TIMESTAMP())";
-const LENGTHS: [&str; 2] = [
-    "SELECT address_hash,OCTET_LENGTH(raw_key) FROM busbar_v4_records WHERE namespace=? ORDER BY address_hash LIMIT ",
-    "SELECT address_hash,OCTET_LENGTH(raw_key) FROM busbar_v4_records WHERE namespace=? AND address_hash>? ORDER BY address_hash LIMIT ",
+const DELETE_LENGTHS: [&str; 2] = [
+    "SELECT address_hash,OCTET_LENGTH(raw_key) FROM busbar_v4_records WHERE namespace=? AND OCTET_LENGTH(raw_key)=? AND LEFT(raw_key,?)=? ORDER BY address_hash LIMIT ",
+    "SELECT address_hash,OCTET_LENGTH(raw_key) FROM busbar_v4_records WHERE namespace=? AND OCTET_LENGTH(raw_key)=? AND LEFT(raw_key,?)=? AND address_hash>? ORDER BY address_hash LIMIT ",
 ];
-const SCAN_LENGTHS: [&str; 2] = [
-    "SELECT address_hash,OCTET_LENGTH(raw_key),OCTET_LENGTH(value) FROM busbar_v4_records WHERE namespace=? ORDER BY address_hash LIMIT ",
-    "SELECT address_hash,OCTET_LENGTH(raw_key),OCTET_LENGTH(value) FROM busbar_v4_records WHERE namespace=? AND address_hash>? ORDER BY address_hash LIMIT ",
-];
-const KEYS: [&str; 2] = [
-    "SELECT address_hash,raw_key FROM busbar_v4_records WHERE namespace=? ORDER BY address_hash LIMIT ",
-    "SELECT address_hash,raw_key FROM busbar_v4_records WHERE namespace=? AND address_hash>? ORDER BY address_hash LIMIT ",
+const DELETE_KEYS: [&str; 2] = [
+    "SELECT address_hash,raw_key FROM busbar_v4_records WHERE namespace=? AND OCTET_LENGTH(raw_key)=? AND LEFT(raw_key,?)=? ORDER BY address_hash LIMIT ",
+    "SELECT address_hash,raw_key FROM busbar_v4_records WHERE namespace=? AND OCTET_LENGTH(raw_key)=? AND LEFT(raw_key,?)=? AND address_hash>? ORDER BY address_hash LIMIT ",
 ];
 
 /// Fixed-width numeric spelling keeps the native range statements exactly measurable before locks.
@@ -387,16 +388,6 @@ async fn lock_namespaces(conn: &mut Conn, order: &[([u8; 16], bool)]) -> Result<
     Ok(())
 }
 
-async fn get(
-    conn: &mut Conn,
-    crypto: &dyn Crypto,
-    namespace: &[u8; 16],
-    key: &[u8],
-) -> Result<Option<SecureVec>> {
-    let hash = hash_parts(crypto, namespace, key)?;
-    get_hashed(conn, &hash, namespace, key).await
-}
-
 /// `get` for a key whose address `hash` the caller already made.
 async fn get_hashed(
     conn: &mut Conn,
@@ -458,13 +449,6 @@ async fn generation_hashed(conn: &mut Conn, hash: &[u8; 32], namespace: &[u8; 16
     }
 }
 
-/// One condition against the state as it is now (a condition on `GENERATION_NS` names the namespace whose
-/// generation record it reads: the plain lookup, since the record sits in that namespace).
-async fn condition_holds(conn: &mut Conn, crypto: &dyn Crypto, c: &Cond) -> Result<bool> {
-    let current = get(conn, crypto, &c.ns, &c.key).await?;
-    Ok(slot::holds(c.tag, &c.expected, current.as_deref()))
-}
-
 trait ExpectedLength {
     fn digest(&self) -> &[u8];
     fn key_len(&self) -> u64;
@@ -488,10 +472,52 @@ impl ExpectedLength for (Vec<u8>, u64, u64) {
     }
 }
 
-fn batch_params(namespace: &[u8; 16], after: Option<&[u8]>) -> Params {
-    let mut values = Vec::with_capacity(1 + usize::from(after.is_some()));
+fn delete_range_params(
+    namespace: &[u8; 16],
+    exact_length: u64,
+    prefix: &[u8],
+    cursor: Option<&[u8]>,
+) -> Params {
+    let mut values = Vec::with_capacity(4 + usize::from(cursor.is_some()));
     values.push(Value::Bytes(namespace.to_vec()));
-    if let Some(cursor) = after {
+    values.push(Value::UInt(exact_length));
+    values.push(Value::UInt(prefix.len() as u64));
+    values.push(Value::Bytes(prefix.to_vec()));
+    if let Some(cursor) = cursor {
+        values.push(Value::Bytes(cursor.to_vec()));
+    }
+    Params::Positional(values)
+}
+
+fn scan_statement(cols: &str, has_after: bool, has_cursor: bool, rows: usize) -> String {
+    use std::fmt::Write as _;
+    let mut sql =
+        format!("SELECT {cols} FROM busbar_v4_records WHERE namespace=? AND LEFT(raw_key,?)=?");
+    if has_after {
+        sql.push_str(" AND raw_key>?");
+    }
+    if has_cursor {
+        sql.push_str(" AND address_hash>?");
+    }
+    let _ = write!(sql, " ORDER BY address_hash LIMIT {rows:03}");
+    sql
+}
+
+fn scan_batch_params(
+    namespace: &[u8; 16],
+    prefix: &[u8],
+    after: Option<&[u8]>,
+    cursor: Option<&[u8]>,
+) -> Params {
+    let mut values =
+        Vec::with_capacity(3 + usize::from(after.is_some()) + usize::from(cursor.is_some()));
+    values.push(Value::Bytes(namespace.to_vec()));
+    values.push(Value::UInt(prefix.len() as u64));
+    values.push(Value::Bytes(prefix.to_vec()));
+    if let Some(after) = after {
+        values.push(Value::Bytes(after.to_vec()));
+    }
+    if let Some(cursor) = cursor {
         values.push(Value::Bytes(cursor.to_vec()));
     }
     Params::Positional(values)
@@ -512,31 +538,12 @@ fn batch_fetch_count<L: ExpectedLength>(lengths: &[L]) -> usize {
     fetch
 }
 
-async fn fetch_batch_keys(
-    conn: &mut Conn,
-    namespace: &[u8; 16],
-    after: Option<&[u8]>,
-    fetch: usize,
-) -> Result<Vec<(Vec<u8>, SecureVec)>> {
-    let at = usize::from(after.is_some());
-    let rows: Vec<(Vec<u8>, SecureBytes)> = conn
-        .exec(
-            key_statement(KEYS[at], fetch),
-            batch_params(namespace, after),
-        )
-        .await
-        .map_err(db)?;
-    // Stored keys entered wiping custody as each row converted.
-    Ok(rows
-        .into_iter()
-        .map(|(digest, key)| (digest, key.into()))
-        .collect())
-}
-
-/// The next batch of a namespace's keys after the hash `after`, in hash order.
+/// The next batch of a namespace's keys matching `(prefix, exact_length)` after `after`, in hash order.
 async fn key_batch(
     conn: &mut Conn,
     namespace: &[u8; 16],
+    exact_length: u64,
+    prefix: &[u8],
     after: Option<&[u8]>,
 ) -> Result<Vec<(Vec<u8>, SecureVec)>> {
     let at = usize::from(after.is_some());
@@ -544,8 +551,8 @@ async fn key_batch(
     // overflows the response budget. The byte target only changes batching: even a larger first key is fetched.
     let lengths: Vec<(Vec<u8>, u64)> = conn
         .exec(
-            key_statement(LENGTHS[at], FETCH_ROWS),
-            batch_params(namespace, after),
+            key_statement(DELETE_LENGTHS[at], FETCH_ROWS),
+            delete_range_params(namespace, exact_length, prefix, after),
         )
         .await
         .map_err(db)?;
@@ -556,7 +563,17 @@ async fn key_batch(
     if fetch == 0 {
         return Ok(Vec::new());
     }
-    let rows = fetch_batch_keys(conn, namespace, after, fetch).await?;
+    let rows: Vec<(Vec<u8>, SecureBytes)> = conn
+        .exec(
+            key_statement(DELETE_KEYS[at], fetch),
+            delete_range_params(namespace, exact_length, prefix, after),
+        )
+        .await
+        .map_err(db)?;
+    let rows: Vec<(Vec<u8>, SecureVec)> = rows
+        .into_iter()
+        .map(|(digest, key)| (digest, key.into()))
+        .collect();
     keys_answer_lengths(&rows, &lengths, fetch)?;
     Ok(rows)
 }
@@ -619,10 +636,10 @@ pub(crate) async fn read(
         values: Vec::new(),
     });
     // A few statements per [`VALUE_BATCH`] addresses, not one point query per address; values in request order.
+    // Once the probed reply size exceeds `REPLY_BYTES`, stop fetching values while still evaluating later
+    // addresses for errors (including hash collisions via `READ_KEYS`).
     for batch in req.addresses.chunks(VALUE_BATCH) {
-        for value in read_batch(&mut tx, crypto, batch).await? {
-            retain_read_value(&mut values, value, REPLY_BYTES);
-        }
+        read_batch(&mut tx, crypto, batch, &mut values).await?;
     }
     let observed_at = clock_now(&mut tx).await?;
     tx.commit().await.map_err(db)?;
@@ -655,57 +672,233 @@ fn in_statement(template: &str, rows: usize) -> String {
     sql
 }
 
-/// The values of one batch of read `addresses` (at most [`VALUE_BATCH`]), in their order (`None`: not stored). Per
-/// namespace the batch names, one statement lists its addresses' stored lengths, then the values are fetched in
-/// statements bounded by [`BATCH_BYTES`] as `scan` bounds its own (a larger single value is still fetched alone).
-/// A stored raw key that is not the address's key is a hash collision, refused as [`get`] refuses it. Under READ
-/// COMMITTED each address reads a committed state, as one point query each did: a row deleted between the two
-/// statements reads as absent.
-async fn read_batch(
-    conn: &mut Conn,
-    crypto: &dyn Crypto,
-    addresses: &[([u8; 16], SecureVec)],
-) -> Result<Vec<Option<SecureVec>>> {
-    let mut hashes: Vec<[u8; 32]> = Vec::with_capacity(addresses.len());
-    for (ns, key) in addresses {
-        hashes.push(hash_parts(crypto, ns, key)?);
+fn hash_batch_len(template: &str, rows: usize) -> Result<usize> {
+    let mut params = Vec::with_capacity(1 + rows);
+    params.push(Value::Bytes(vec![0; 16]));
+    params.resize(1 + rows, Value::Bytes(vec![0; 32]));
+    crate::wire::render_statement(&in_statement(template, rows), Params::Positional(params))
+        .map(|sql| sql.len())
+        .map_err(db)
+}
+
+fn hash_batch_rows(template: &str, max_rows: usize, bound: Option<usize>) -> Result<usize> {
+    let Some(bound) = bound else {
+        return Ok(max_rows);
+    };
+    let one = hash_batch_len(template, 1)?;
+    let each = hash_batch_len(template, 2)? - one;
+    let mut rows = 1;
+    while rows < max_rows && !slot::capacity_exceeded([1, one + rows * each], bound) {
+        rows += 1;
     }
-    let mut found: Vec<Option<SecureVec>> = Vec::with_capacity(addresses.len());
-    found.resize_with(addresses.len(), || None);
-    for (first, (ns, _)) in addresses.iter().enumerate() {
-        if addresses[..first].iter().any(|(seen, _)| seen == ns) {
-            continue;
-        }
-        // This namespace's addresses in the batch (a request may name one address more than once).
-        let members: Vec<usize> = (first..addresses.len())
-            .filter(|&at| addresses[at].0 == *ns)
-            .collect();
-        let mut params = Vec::with_capacity(1 + members.len());
+    Ok(rows)
+}
+
+fn read_entry_framed_size(value_len: Option<u64>) -> Option<usize> {
+    let payload_len = match value_len {
+        None => 0usize,
+        Some(len) => usize::try_from(len).ok()?,
+    };
+    let body = std::mem::size_of::<wire::ValueRec>().checked_add(payload_len)?;
+    let framed = room(body);
+    (framed != usize::MAX).then_some(framed)
+}
+
+/// Query `READ_LENGTHS` for `hashes` in `ns`, chunked to `conn.request_limit()`.
+async fn fetch_read_lengths(
+    conn: &mut Conn,
+    ns: &[u8; 16],
+    hashes: &[[u8; 32]],
+) -> Result<Vec<(Vec<u8>, u64, u64)>> {
+    let max_hashes = hash_batch_rows(READ_LENGTHS, VALUE_BATCH, conn.request_limit())?;
+    let mut lengths = Vec::new();
+    for chunk in hashes.chunks(max_hashes) {
+        let mut params = Vec::with_capacity(1 + chunk.len());
         params.push(Value::Bytes(ns.to_vec()));
-        params.extend(members.iter().map(|&at| Value::Bytes(hashes[at].to_vec())));
-        let lengths: Vec<(Vec<u8>, u64, u64)> = conn
+        params.extend(chunk.iter().map(|h| Value::Bytes(h.to_vec())));
+        let mut rows: Vec<(Vec<u8>, u64, u64)> = conn
             .exec(
-                in_statement(READ_LENGTHS, members.len()),
+                in_statement(READ_LENGTHS, chunk.len()),
                 Params::Positional(params),
             )
             .await
             .map_err(db)?;
-        for (_, key_len, value_len) in &lengths {
+        for (_, key_len, value_len) in &rows {
             check_blob_length(*key_len)?;
             check_blob_length(*value_len)?;
         }
+        lengths.append(&mut rows);
+    }
+    Ok(lengths)
+}
+
+/// Check stored raw keys without fetching values (used when reply budget already overflowed or for `PUT`/`DELETE`
+/// collision pre-reads).
+async fn verify_stored_keys(
+    conn: &mut Conn,
+    ns: &[u8; 16],
+    hashes: &[[u8; 32]],
+    key_lengths: &[usize],
+    check: impl Fn(&[u8], &[u8]) -> Result<()>,
+    expected_lengths: Option<&[(Vec<u8>, u64, u64)]>,
+) -> Result<()> {
+    let max_hashes = hash_batch_rows(READ_KEYS, VALUE_BATCH, conn.request_limit())?;
+    let mut at = 0;
+    while at < hashes.len() {
+        let end = value_batch_end_iter(key_lengths[at..].iter().map(|&kl| (kl, 0)), at, max_hashes);
+        let chunk = &hashes[at..end];
+        at = end;
+        let mut params = Vec::with_capacity(1 + chunk.len());
+        params.push(Value::Bytes(ns.to_vec()));
+        params.extend(chunk.iter().map(|h| Value::Bytes(h.to_vec())));
+        let rows: Vec<(Vec<u8>, SecureBytes)> = conn
+            .exec(
+                in_statement(READ_KEYS, chunk.len()),
+                Params::Positional(params),
+            )
+            .await
+            .map_err(db)?;
+        for (hash, stored) in rows {
+            let stored: SecureVec = stored.into();
+            if let Some(lengths) = expected_lengths {
+                let (_, exp_key_len, _) = lengths
+                    .iter()
+                    .find(|(h, ..)| h.as_slice() == hash.as_slice())
+                    .ok_or_else(corrupt)?;
+                if stored.len() as u64 != *exp_key_len {
+                    return Err(corrupt());
+                }
+            }
+            check(&hash, stored.as_slice())?;
+        }
+    }
+    Ok(())
+}
+
+/// Read one batch of `addresses` (at most [`VALUE_BATCH`]), verifying stored keys and lengths, and appending
+/// values into `retained` unless the probed framed reply size exceeds `REPLY_BYTES`.
+async fn read_batch(
+    conn: &mut Conn,
+    crypto: &dyn Crypto,
+    addresses: &[([u8; 16], SecureVec)],
+    retained: &mut Option<Retained>,
+) -> Result<()> {
+    let mut hashes: Vec<[u8; 32]> = Vec::with_capacity(addresses.len());
+    for (ns, key) in addresses {
+        hashes.push(hash_parts(crypto, ns, key)?);
+    }
+    struct NsGroup {
+        ns: [u8; 16],
+        members: Vec<usize>,
+        unique_hashes: Vec<[u8; 32]>,
+        lengths: Vec<(Vec<u8>, u64, u64)>,
+    }
+    let mut groups: Vec<NsGroup> = Vec::new();
+    for (idx, (ns, _)) in addresses.iter().enumerate() {
+        let group = if let Some(g) = groups.iter_mut().find(|g| g.ns == *ns) {
+            g
+        } else {
+            groups.push(NsGroup {
+                ns: *ns,
+                members: Vec::new(),
+                unique_hashes: Vec::new(),
+                lengths: Vec::new(),
+            });
+            groups.last_mut().ok_or_else(corrupt)?
+        };
+        group.members.push(idx);
+        if !group.unique_hashes.contains(&hashes[idx]) {
+            group.unique_hashes.push(hashes[idx]);
+        }
+    }
+    for group in &mut groups {
+        group.lengths = fetch_read_lengths(conn, &group.ns, &group.unique_hashes).await?;
+    }
+    // Account probed reply sizes in request order (counting duplicates) before fetching any value.
+    if let Some(state) = retained.as_mut() {
+        let mut probed_used = state.used;
+        let mut overflow = false;
+        for (idx, (ns, _)) in addresses.iter().enumerate() {
+            let group = groups.iter().find(|g| g.ns == *ns).ok_or_else(corrupt)?;
+            let vlen = group
+                .lengths
+                .iter()
+                .find(|(h, ..)| h.as_slice() == hashes[idx].as_slice())
+                .map(|(_, _, vl)| *vl);
+            let Some(size) = read_entry_framed_size(vlen) else {
+                overflow = true;
+                break;
+            };
+            match probed_used.checked_add(size) {
+                Some(next) if next <= REPLY_BYTES => probed_used = next,
+                _ => {
+                    overflow = true;
+                    break;
+                }
+            }
+        }
+        if overflow {
+            *retained = None;
+        }
+    }
+    if retained.is_none() {
+        // Budget already exceeded: do not fetch values, only verify stored keys for collision errors.
+        for group in &groups {
+            let present_hashes: Vec<[u8; 32]> = group
+                .lengths
+                .iter()
+                .filter_map(|(h, ..)| <[u8; 32]>::try_from(h.as_slice()).ok())
+                .collect();
+            if present_hashes.len() != group.lengths.len() {
+                return Err(corrupt());
+            }
+            let key_lens: Vec<usize> = group
+                .lengths
+                .iter()
+                .map(|(_, kl, _)| usize::try_from(*kl).unwrap_or(usize::MAX))
+                .collect();
+            verify_stored_keys(
+                conn,
+                &group.ns,
+                &present_hashes,
+                &key_lens,
+                |hash, stored| {
+                    for &member in &group.members {
+                        if hashes[member].as_slice() == hash
+                            && stored != addresses[member].1.as_slice()
+                        {
+                            return Err(corrupt());
+                        }
+                    }
+                    Ok(())
+                },
+                Some(&group.lengths),
+            )
+            .await?;
+        }
+        return Ok(());
+    }
+    let max_val_hashes = hash_batch_rows(READ_VALUES, VALUE_BATCH, conn.request_limit())?;
+    let mut found: Vec<Option<SecureVec>> = Vec::with_capacity(addresses.len());
+    found.resize_with(addresses.len(), || None);
+    for group in &groups {
         let mut at = 0;
-        while at < lengths.len() {
+        while at < group.lengths.len() {
             let end = value_batch_end_iter(
-                lengths.iter().skip(at).map(|(_, key_len, value_len)| {
-                    (usize::try_from(*key_len).unwrap_or(usize::MAX), *value_len)
-                }),
+                group
+                    .lengths
+                    .iter()
+                    .skip(at)
+                    .map(|(_, key_len, value_len)| {
+                        (usize::try_from(*key_len).unwrap_or(usize::MAX), *value_len)
+                    }),
                 at,
+                max_val_hashes,
             );
-            let chunk = &lengths[at..end];
+            let chunk = &group.lengths[at..end];
             at = end;
             let mut params = Vec::with_capacity(1 + chunk.len());
-            params.push(Value::Bytes(ns.to_vec()));
+            params.push(Value::Bytes(group.ns.to_vec()));
             params.extend(chunk.iter().map(|(hash, ..)| Value::Bytes(hash.clone())));
             let rows: Vec<(Vec<u8>, SecureBytes, SecureBytes)> = conn
                 .exec(
@@ -716,19 +909,35 @@ async fn read_batch(
                 .map_err(db)?;
             for (hash, stored, value) in rows {
                 let (stored, value) = adopt_row(stored, value);
-                for &member in &members {
+                let (_, exp_key_len, exp_val_len) = chunk
+                    .iter()
+                    .find(|(h, ..)| h.as_slice() == hash.as_slice())
+                    .ok_or_else(corrupt)?;
+                if stored.len() as u64 != *exp_key_len || value.len() as u64 != *exp_val_len {
+                    return Err(corrupt());
+                }
+                let mut last_member = None;
+                for &member in &group.members {
                     if hashes[member].as_slice() != hash.as_slice() {
                         continue;
                     }
                     if stored.as_slice() != addresses[member].1.as_slice() {
                         return Err(corrupt());
                     }
-                    found[member] = Some(value.clone());
+                    if let Some(prev) = last_member.replace(member) {
+                        found[prev] = Some(value.clone());
+                    }
+                }
+                if let Some(last) = last_member {
+                    found[last] = Some(value);
                 }
             }
         }
     }
-    Ok(found)
+    for value in found {
+        retain_read_value(retained, value, REPLY_BYTES);
+    }
+    Ok(())
 }
 
 /// The values a read has fetched, with the bytes their answer records will take.
@@ -917,13 +1126,21 @@ pub(crate) fn scan_row_fits(key_len: usize, value_len: usize) -> bool {
 async fn scan_key_batch(
     conn: &mut Conn,
     namespace: &[u8; 16],
+    prefix: &[u8],
     after: Option<&[u8]>,
+    cursor: Option<&[u8]>,
 ) -> Result<Vec<(Vec<u8>, SecureVec, u64)>> {
-    let at = usize::from(after.is_some());
+    let has_after = after.is_some();
+    let has_cursor = cursor.is_some();
     let lengths: Vec<(Vec<u8>, u64, u64)> = conn
         .exec(
-            key_statement(SCAN_LENGTHS[at], FETCH_ROWS),
-            batch_params(namespace, after),
+            scan_statement(
+                "address_hash,OCTET_LENGTH(raw_key),OCTET_LENGTH(value)",
+                has_after,
+                has_cursor,
+                FETCH_ROWS,
+            ),
+            scan_batch_params(namespace, prefix, after, cursor),
         )
         .await
         .map_err(db)?;
@@ -935,7 +1152,17 @@ async fn scan_key_batch(
     if fetch == 0 {
         return Ok(Vec::new());
     }
-    let rows = fetch_batch_keys(conn, namespace, after, fetch).await?;
+    let rows: Vec<(Vec<u8>, SecureBytes)> = conn
+        .exec(
+            scan_statement("address_hash,raw_key", has_after, has_cursor, fetch),
+            scan_batch_params(namespace, prefix, after, cursor),
+        )
+        .await
+        .map_err(db)?;
+    let rows: Vec<(Vec<u8>, SecureVec)> = rows
+        .into_iter()
+        .map(|(digest, key)| (digest, key.into()))
+        .collect();
     keys_answer_lengths(&rows, &lengths, fetch)?;
     Ok(rows
         .into_iter()
@@ -944,10 +1171,14 @@ async fn scan_key_batch(
         .collect())
 }
 
-fn value_batch_end_iter(entries: impl Iterator<Item = (usize, u64)>, start: usize) -> usize {
+fn value_batch_end_iter(
+    entries: impl Iterator<Item = (usize, u64)>,
+    start: usize,
+    max_hashes: usize,
+) -> usize {
     let mut end = start;
     let mut bytes = 0u64;
-    for (key_len, value_len) in entries.take(VALUE_BATCH) {
+    for (key_len, value_len) in entries.take(max_hashes) {
         let next = bytes
             .saturating_add(key_len as u64)
             .saturating_add(value_len)
@@ -966,6 +1197,7 @@ fn value_batch_end<K: AsRef<[u8]>>(keys: &[(K, u64)], start: usize) -> usize {
     value_batch_end_iter(
         keys.iter().skip(start).map(|(k, v)| (k.as_ref().len(), *v)),
         start,
+        VALUE_BATCH,
     )
 }
 
@@ -995,7 +1227,14 @@ pub(crate) async fn scan(
     let mut selected = Selection::new();
     let mut cursor: Option<Vec<u8>> = None;
     loop {
-        let batch = scan_key_batch(&mut tx, &req.namespace, cursor.as_deref()).await?;
+        let batch = scan_key_batch(
+            &mut tx,
+            &req.namespace,
+            &req.prefix,
+            req.after.as_deref(),
+            cursor.as_deref(),
+        )
+        .await?;
         if batch.is_empty() {
             break;
         }
@@ -1036,22 +1275,23 @@ pub(crate) async fn scan(
     let fetch = keys.len();
     let mut page: Vec<(SecureVec, SecureVec)> = Vec::new();
     page.try_reserve_exact(fetch).map_err(|_| limit())?;
+    let scan_max_hashes = hash_batch_rows(SCAN_VALUES, VALUE_BATCH, tx.request_limit())?;
     let mut used = 0usize;
     let mut at = 0;
     'page: while at < keys.len() {
-        let end = value_batch_end_iter(keys.iter().skip(at).map(|(k, (_, v))| (k.len(), *v)), at);
+        let end = value_batch_end_iter(
+            keys.iter().skip(at).map(|(k, (_, v))| (k.len(), *v)),
+            at,
+            scan_max_hashes,
+        );
         let chunk = &keys[at..end];
         at = end;
-        let mut marks = String::with_capacity(2 * chunk.len());
         let mut params = Vec::with_capacity(1 + chunk.len());
         params.push(Value::Bytes(req.namespace.to_vec()));
         for (_, (hash, _)) in chunk {
             params.push(Value::Bytes(hash.to_vec()));
-            marks.push_str(if marks.is_empty() { "?" } else { ",?" });
         }
-        let sql = format!(
-            "SELECT raw_key,value FROM busbar_v4_records WHERE namespace=? AND address_hash IN ({marks})"
-        );
+        let sql = in_statement(SCAN_VALUES, chunk.len());
         let rows: Vec<(SecureBytes, SecureBytes)> =
             tx.exec(sql, Params::Positional(params)).await.map_err(db)?;
         let mut adopted = adopt_rows(rows)?;
@@ -1230,13 +1470,27 @@ fn candidate_fits(req: &CommitReq, bound: usize) -> Result<bool> {
                 .into(),
         )?;
     }
-    for c in req.fences.iter().chain(&req.predicates) {
-        statement(GET, (c.ns.as_slice(), hash.as_slice()).into())?;
+    if !req.fences.is_empty() || !req.predicates.is_empty() {
+        statement(
+            &in_statement(READ_LENGTHS, 1),
+            ([0u8; 16].as_slice(), hash.as_slice()).into(),
+        )?;
+        statement(
+            &in_statement(READ_VALUES, 1),
+            ([0u8; 16].as_slice(), hash.as_slice()).into(),
+        )?;
+    }
+    if req
+        .mutations
+        .iter()
+        .any(|m| matches!(m.tag, wire::MUTATION_PUT | wire::MUTATION_DELETE))
+    {
+        statement(
+            &in_statement(READ_KEYS, 1),
+            ([0u8; 16].as_slice(), hash.as_slice()).into(),
+        )?;
     }
     for m in &req.mutations {
-        if matches!(m.tag, wire::MUTATION_PUT | wire::MUTATION_DELETE) {
-            statement(GET_KEY, (m.ns.as_slice(), hash.as_slice()).into())?;
-        }
         match m.tag {
             wire::MUTATION_PUT => statement(
                 PUT,
@@ -1253,14 +1507,14 @@ fn candidate_fits(req: &CommitReq, bound: usize) -> Result<bool> {
                 statement(SLOT_CLOSE, (m.key.as_slice(),).into())?
             }
             wire::MUTATION_DELETE_RANGE => {
-                for templates in [LENGTHS, KEYS] {
+                for templates in [DELETE_LENGTHS, DELETE_KEYS] {
                     statement(
                         &key_statement(templates[0], FETCH_ROWS),
-                        (m.ns.as_slice(),).into(),
+                        delete_range_params(&m.ns, m.exact_length, &m.key, None),
                     )?;
                     statement(
                         &key_statement(templates[1], FETCH_ROWS),
-                        (m.ns.as_slice(), hash.as_slice()).into(),
+                        delete_range_params(&m.ns, m.exact_length, &m.key, Some(&hash)),
                     )?;
                 }
                 // `delete_range` binds only as many hashes per statement as `bound` admits.
@@ -1413,11 +1667,9 @@ pub(crate) async fn commit(
     }
     let now = clock_now(&mut tx).await?;
     // Step 3: fences. Any failure answers FENCED and writes nothing, not even the slot record.
-    for fence in &req.fences {
-        if !condition_holds(&mut tx, crypto, fence).await? {
-            tx.rollback().await.map_err(db)?;
-            return Ok(answer(wire::COMMIT_FENCED, now));
-        }
+    if !conditions_hold(&mut tx, crypto, &req.fences).await? {
+        tx.rollback().await.map_err(db)?;
+        return Ok(answer(wire::COMMIT_FENCED, now));
     }
     // Step 4: the time guard, then the predicates, are the verdict. Every evaluated verdict is recorded.
     let mut verdict = if permits(&req.guard, now)? {
@@ -1425,13 +1677,8 @@ pub(crate) async fn commit(
     } else {
         Some(Verdict::TimeGuard)
     };
-    if verdict.is_none() {
-        for predicate in &req.predicates {
-            if !condition_holds(&mut tx, crypto, predicate).await? {
-                verdict = Some(Verdict::Conflict);
-                break;
-            }
-        }
+    if verdict.is_none() && !conditions_hold(&mut tx, crypto, &req.predicates).await? {
+        verdict = Some(Verdict::Conflict);
     }
     if let Some(verdict) = verdict {
         if let Some((index, seq)) = slotted {
@@ -1443,25 +1690,11 @@ pub(crate) async fn commit(
         cut.at()?;
         return Ok(answer(verdict.code(), now));
     }
-    // Step 5: apply the mutations in order (a SLOT_NS DeleteRange is G1's per-writer delete), bump each mutated
-    // namespace's generation, write the slot record.
-    for m in &req.mutations {
-        let hash = if matches!(m.tag, wire::MUTATION_PUT | wire::MUTATION_DELETE) {
-            let hash = hash_parts(crypto, &m.ns, &m.key)?;
-            let existing: Option<SecureBytes> = tx
-                .exec_first(GET_KEY, (m.ns.as_slice(), hash.as_slice()))
-                .await
-                .map_err(db)?;
-            if let Some(existing) = existing {
-                let existing: SecureVec = existing.into();
-                if existing.as_slice() != m.key.as_slice() {
-                    return Err(corrupt());
-                }
-            }
-            Some(hash)
-        } else {
-            None
-        };
+    // Step 5: pre-read stored keys for all point mutations in bounded `IN (...)` batches to refuse hash
+    // collisions, then apply the mutations in order (a SLOT_NS DeleteRange is G1's per-writer delete), bump each
+    // mutated namespace's generation, write the slot record.
+    let mut_hashes = check_mutation_keys(&mut tx, crypto, &req.mutations).await?;
+    for (m, hash) in req.mutations.iter().zip(&mut_hashes) {
         cut.at()?;
         match m.tag {
             wire::MUTATION_PUT => {
@@ -1534,50 +1767,197 @@ pub(crate) async fn commit(
     Ok(answer(wire::COMMIT_APPLIED, now))
 }
 
+/// Batch-evaluate fences or predicates in order, returning `false` on the first condition that does not hold.
+async fn conditions_hold(conn: &mut Conn, crypto: &dyn Crypto, conds: &[Cond]) -> Result<bool> {
+    if conds.is_empty() {
+        return Ok(true);
+    }
+    let max_val_hashes = hash_batch_rows(READ_VALUES, VALUE_BATCH, conn.request_limit())?;
+    for batch in conds.chunks(VALUE_BATCH) {
+        let mut hashes: Vec<[u8; 32]> = Vec::with_capacity(batch.len());
+        for c in batch {
+            hashes.push(hash_parts(crypto, &c.ns, &c.key)?);
+        }
+        struct NsGroup {
+            ns: [u8; 16],
+            members: Vec<usize>,
+            unique_hashes: Vec<[u8; 32]>,
+        }
+        let mut groups: Vec<NsGroup> = Vec::new();
+        for (idx, c) in batch.iter().enumerate() {
+            let group = if let Some(g) = groups.iter_mut().find(|g| g.ns == c.ns) {
+                g
+            } else {
+                groups.push(NsGroup {
+                    ns: c.ns,
+                    members: Vec::new(),
+                    unique_hashes: Vec::new(),
+                });
+                groups.last_mut().ok_or_else(corrupt)?
+            };
+            group.members.push(idx);
+            if !group.unique_hashes.contains(&hashes[idx]) {
+                group.unique_hashes.push(hashes[idx]);
+            }
+        }
+        let mut found: Vec<Option<SecureVec>> = Vec::with_capacity(batch.len());
+        found.resize_with(batch.len(), || None);
+        for group in &groups {
+            let lengths = fetch_read_lengths(conn, &group.ns, &group.unique_hashes).await?;
+            let mut at = 0;
+            while at < lengths.len() {
+                let end = value_batch_end_iter(
+                    lengths.iter().skip(at).map(|(_, key_len, value_len)| {
+                        (usize::try_from(*key_len).unwrap_or(usize::MAX), *value_len)
+                    }),
+                    at,
+                    max_val_hashes,
+                );
+                let chunk = &lengths[at..end];
+                at = end;
+                let mut params = Vec::with_capacity(1 + chunk.len());
+                params.push(Value::Bytes(group.ns.to_vec()));
+                params.extend(chunk.iter().map(|(hash, ..)| Value::Bytes(hash.clone())));
+                let rows: Vec<(Vec<u8>, SecureBytes, SecureBytes)> = conn
+                    .exec(
+                        in_statement(READ_VALUES, chunk.len()),
+                        Params::Positional(params),
+                    )
+                    .await
+                    .map_err(db)?;
+                for (hash, stored, value) in rows {
+                    let (stored, value) = adopt_row(stored, value);
+                    let (_, exp_key_len, exp_val_len) = chunk
+                        .iter()
+                        .find(|(h, ..)| h.as_slice() == hash.as_slice())
+                        .ok_or_else(corrupt)?;
+                    if stored.len() as u64 != *exp_key_len || value.len() as u64 != *exp_val_len {
+                        return Err(corrupt());
+                    }
+                    let mut last_member = None;
+                    for &member in &group.members {
+                        if hashes[member].as_slice() != hash.as_slice() {
+                            continue;
+                        }
+                        if stored.as_slice() != batch[member].key.as_slice() {
+                            return Err(corrupt());
+                        }
+                        if let Some(prev) = last_member.replace(member) {
+                            found[prev] = Some(value.clone());
+                        }
+                    }
+                    if let Some(last) = last_member {
+                        found[last] = Some(value);
+                    }
+                }
+            }
+        }
+        for (cond, current) in batch.iter().zip(&found) {
+            if !slot::holds(cond.tag, &cond.expected, current.as_deref()) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Pre-read stored raw keys for all `MUTATION_PUT | MUTATION_DELETE` mutations in bounded `IN (...)` batches,
+/// computing each address hash once and refusing any stored identity mismatch.
+async fn check_mutation_keys(
+    conn: &mut Conn,
+    crypto: &dyn Crypto,
+    mutations: &[Mutn],
+) -> Result<Vec<Option<[u8; 32]>>> {
+    let mut hashes = Vec::with_capacity(mutations.len());
+    for m in mutations {
+        let hash = if matches!(m.tag, wire::MUTATION_PUT | wire::MUTATION_DELETE) {
+            Some(hash_parts(crypto, &m.ns, &m.key)?)
+        } else {
+            None
+        };
+        hashes.push(hash);
+    }
+    struct NsGroup {
+        ns: [u8; 16],
+        members: Vec<usize>,
+        unique_hashes: Vec<[u8; 32]>,
+        key_lens: Vec<usize>,
+    }
+    let mut groups: Vec<NsGroup> = Vec::new();
+    for (idx, (m, hash)) in mutations.iter().zip(&hashes).enumerate() {
+        let Some(hash) = hash else {
+            continue;
+        };
+        let group = if let Some(g) = groups.iter_mut().find(|g| g.ns == m.ns) {
+            g
+        } else {
+            groups.push(NsGroup {
+                ns: m.ns,
+                members: Vec::new(),
+                unique_hashes: Vec::new(),
+                key_lens: Vec::new(),
+            });
+            groups.last_mut().ok_or_else(corrupt)?
+        };
+        group.members.push(idx);
+        if !group.unique_hashes.contains(hash) {
+            group.unique_hashes.push(*hash);
+            group.key_lens.push(m.key.len());
+        }
+    }
+    for group in &groups {
+        verify_stored_keys(
+            conn,
+            &group.ns,
+            &group.unique_hashes,
+            &group.key_lens,
+            |hash, stored| {
+                for &member in &group.members {
+                    if hashes[member]
+                        .as_ref()
+                        .is_some_and(|h| h.as_slice() == hash)
+                        && stored != mutations[member].key.as_slice()
+                    {
+                        return Err(corrupt());
+                    }
+                }
+                Ok(())
+            },
+            None,
+        )
+        .await?;
+    }
+    Ok(hashes)
+}
+
 /// The batched range delete of `rows` (at least one) address hashes of one namespace.
 fn delete_statement(rows: usize) -> String {
-    let mut sql = String::from(DELETE_IN);
-    sql.push('?');
-    for _ in 1..rows {
-        sql.push_str(",?");
-    }
-    sql.push(')');
-    sql
+    in_statement(DELETE_IN, rows)
 }
 
 /// The rendered length of a batched range delete of `rows` hashes (hash contents never change it).
+#[cfg(test)]
 fn delete_len(rows: usize) -> Result<usize> {
-    let mut params = vec![Value::Bytes(vec![0; 16])];
-    params.resize(1 + rows, Value::Bytes(vec![0; 32]));
-    crate::wire::render_statement(&delete_statement(rows), Params::Positional(params))
-        .map(|sql| sql.len())
-        .map_err(db)
+    hash_batch_len(DELETE_IN, rows)
 }
 
 /// The most address hashes (1..=`FETCH_ROWS`) one batched range delete binds while its packet still fits the
-/// explicit client ceiling `bound` (`FETCH_ROWS` without one). Every hash renders at one width, so each hash
-/// after the first adds the same bytes. `candidate_fits` refuses a bound the one-hash delete exceeds.
+/// explicit client ceiling `bound` (`FETCH_ROWS` without one).
 fn delete_rows(bound: Option<usize>) -> Result<usize> {
-    let Some(bound) = bound else {
-        return Ok(FETCH_ROWS);
-    };
-    let one = delete_len(1)?;
-    let each = delete_len(2)? - one;
-    let mut rows = 1;
-    while rows < FETCH_ROWS && !slot::capacity_exceeded([1, one + rows * each], bound) {
-        rows += 1;
-    }
-    Ok(rows)
+    hash_batch_rows(DELETE_IN, FETCH_ROWS, bound)
 }
 
 /// A `DeleteRange`: every record of the namespace whose key starts with `m.key` and is `exact_length` long.
 /// Each key batch's matches go in batched deletes (one round trip per `delete_rows` hashes, not per key), so
 /// the namespace's exclusive lock is not held across one round trip per deleted record.
 async fn delete_range(conn: &mut Conn, crypto: &dyn Crypto, m: &Mutn) -> Result<()> {
+    if m.exact_length < m.key.len() as u64 {
+        return Ok(());
+    }
     let rows = delete_rows(conn.request_limit())?;
     let mut cursor: Option<Vec<u8>> = None;
     loop {
-        let batch = key_batch(conn, &m.ns, cursor.as_deref()).await?;
+        let batch = key_batch(conn, &m.ns, m.exact_length, &m.key, cursor.as_deref()).await?;
         if batch.is_empty() {
             return Ok(());
         }

@@ -298,6 +298,7 @@ struct Session {
     plugin: Plug,
     tls: bool,
     socket: bool,
+    init_batch_unsupported: bool,
 }
 
 impl Session {
@@ -312,6 +313,7 @@ impl Session {
             plugin: Plug::Native,
             tls: false,
             socket: opts.socket,
+            init_batch_unsupported: false,
         }
     }
 
@@ -759,11 +761,15 @@ impl Conn {
     }
 
     async fn initialize(&mut self) -> Result<()> {
-        match self.run(INIT_BATCH.as_bytes(), 0).await {
-            Ok(_) => return Ok(()),
-            // Older dialects and managed SQL filters can reject the combined spelling.
-            Err(Error::MySql(e)) if matches!(e.code, 1064 | 1142 | 1143 | 1193 | 1227) => {}
-            Err(e) => return Err(e),
+        if !self.sess.init_batch_unsupported {
+            match self.run(INIT_BATCH.as_bytes(), 0).await {
+                Ok(_) => return Ok(()),
+                // Older dialects and managed SQL filters can reject the combined spelling.
+                Err(Error::MySql(e)) if matches!(e.code, 1064 | 1142 | 1143 | 1193 | 1227) => {
+                    self.sess.init_batch_unsupported = true;
+                }
+                Err(e) => return Err(e),
+            }
         }
         for statement in INIT {
             self.run(statement.as_bytes(), 0).await?;
@@ -1213,6 +1219,7 @@ impl Conn {
             match (self.sess.plugin, payload[0]) {
                 (_, 0x00) => {
                     self.sess.status = ok_status(&payload).inspect_err(|_| self.broken = true)?;
+                    self.sess.nonce = Vec::new();
                     return Ok(());
                 }
                 (Plug::Sha2, 0x01) => match payload.get(1) {
@@ -1241,12 +1248,19 @@ impl Conn {
                             ));
                         }
                     };
-                    let mut data = rest.get(end + 1..).unwrap_or_default().to_vec();
-                    if data.last() == Some(&0) {
-                        data.pop();
+                    let data = rest.get(end + 1..).unwrap_or_default();
+                    let data = data.strip_suffix(&[0]).unwrap_or(data);
+                    let expected = match plugin {
+                        Plug::Native | Plug::Sha2 => 20,
+                        Plug::Clear => 0,
+                    };
+                    if data.len() != expected {
+                        self.broken = true;
+                        return Err(Error::Protocol("an invalid authentication switch scramble"));
                     }
                     self.sess.plugin = plugin;
-                    self.sess.nonce = data;
+                    self.sess.nonce.clear();
+                    self.sess.nonce.extend_from_slice(data);
                     let response = self.auth_response(crypto, opts, plugin, &self.sess.nonce)?;
                     self.send(None, &response).await?;
                 }
@@ -2003,7 +2017,12 @@ mod tests {
             true,
         );
         assert!(ans.is_ok());
-        assert_eq!(body.len(), 20);
+        assert_eq!(
+            body,
+            scramble_native(&Echo, b"pw", &[3u8; 20])
+                .unwrap()
+                .as_slice()
+        );
 
         let (ans, _) = run_auth(
             "mysql://u:pw@127.0.0.1/d?ssl-mode=DISABLED",

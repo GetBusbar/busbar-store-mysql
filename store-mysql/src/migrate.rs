@@ -26,7 +26,8 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 /// The recoverable gate (§5): `Ok` when core can seal `n` recoverable credentials, else its text.
-pub(crate) type Gate<'a> = &'a (dyn Fn(u64) -> Result<(), String> + Sync);
+/// `after_rename` tells the gate whether the 1.5.5 tables have already been moved to `busbar155_*`.
+pub(crate) type Gate<'a> = &'a (dyn Fn(u64, bool) -> Result<(), String> + Sync);
 
 /// The eight 1.5.5 tables (v1.0.6), `store_meta` first.
 pub(crate) const OLD: [&str; 8] = [
@@ -165,7 +166,7 @@ pub(crate) fn lost(error: Wire) -> String {
         Wire::MySql(e) if DENIED.contains(&e.code) => format!(
             "PERMISSION: the server refused the mysql store's upgrade a privilege (server error {}); grant \
              the store's account every privilege on its database (SELECT, INSERT, UPDATE, DELETE, CREATE, \
-             DROP, ALTER, INDEX) and start 1.6.0 again. Every completed step is kept",
+             DROP, ALTER, INDEX, LOCK TABLES) and start 1.6.0 again. Every completed step is kept",
             e.code
         ),
         Wire::MySql(e) if e.code == NO_DATABASE => "CONFIG: the mysql store's session has no database \
@@ -382,7 +383,8 @@ async fn locked(c: &mut Conn, crypto: &dyn Crypto, gate: Gate<'_>) -> Result<Don
     if marker(c).await? {
         let names = catalog(c).await?;
         if needs_quarantine(&names)? {
-            quarantine(c, has_saved_tables(&names)).await?;
+            check_rollback_stub(c, &names).await?;
+            quarantine(c, QuarantineRoute::Current).await?;
         }
         return Ok(Done::bare(Arm::Current));
     }
@@ -390,7 +392,12 @@ async fn locked(c: &mut Conn, crypto: &dyn Crypto, gate: Gate<'_>) -> Result<Don
     // The live-writer check guards the arms that read 1.5.5 data. A fresh arm reads none: a
     // 1.5.5 starting beside it loses the stub's RENAME or meets the stub.
     if matches!(arm, Arm::Migrate | Arm::Resume) {
-        writers(c).await?;
+        let stage = if arm == Arm::Resume {
+            Stage::AfterRename
+        } else {
+            Stage::BeforeRename
+        };
+        writers(c, stage).await?;
     }
     boundary("locked")?;
     match arm {
@@ -408,24 +415,29 @@ async fn locked(c: &mut Conn, crypto: &dyn Crypto, gate: Gate<'_>) -> Result<Don
             native(c).await?;
             stub(c).await?;
             boundary("stub")?;
-            writers(c).await?;
+            writers(c, Stage::AfterStub).await?;
             rename(c).await?;
             boundary("rename")?;
             // The preflight judged a snapshot; the RENAME moved what the tables held then. A recoverable
             // credential a 1.5.5 client wrote in between is asked for too (a refusal here resumes later).
             let moved = count_recoverable(c, SAVED).await?;
             if moved != admitted {
-                ask(gate, moved)?;
+                ask(gate, moved, true)?;
             }
         }
         Arm::Resume => {
             // The earlier attempt passed the gate; a key removed since is refused here, and the
             // store stays as that attempt left it (§5).
-            ask(gate, count_recoverable(c, SAVED).await?)?;
+            ask(gate, count_recoverable(c, SAVED).await?, true)?;
         }
         Arm::FreshResume | Arm::Current => {}
     }
-    quarantine(c, matches!(arm, Arm::Migrate | Arm::Resume)).await?;
+    let route = if matches!(arm, Arm::Migrate | Arm::Resume) {
+        QuarantineRoute::Imports
+    } else {
+        QuarantineRoute::Fresh
+    };
+    quarantine(c, route).await?;
     native(c).await?;
     boundary("native")?;
     if matches!(arm, Arm::Fresh | Arm::FreshResume) {
@@ -483,6 +495,53 @@ pub(crate) fn grants_include_process(grants: &[String]) -> bool {
     })
 }
 
+/// Where in the migration a refusal fires, so its wording accurately reflects what has been written.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Stage {
+    BeforeRename,
+    AfterStub,
+    AfterRename,
+}
+
+fn stage_tail(stage: Stage) -> &'static str {
+    match stage {
+        Stage::BeforeRename => "Nothing was written",
+        Stage::AfterStub => {
+            "Empty native tables and the upgrade stub were created, and the 1.5.5 tables are untouched"
+        }
+        Stage::AfterRename => {
+            "The 1.5.5 tables are already saved as busbar155_*; fix the cause and restart 1.6.0, \
+             or follow the rollback recipe"
+        }
+    }
+}
+
+/// Before quarantining on a marker-present boot, confirm `store_meta` still holds the 1.6 stub so a database
+/// rolled back to 1.5.5 with `busbar_v4_meta` left behind is never dismantled.
+async fn check_rollback_stub(c: &mut Conn, names: &[String]) -> Result<(), String> {
+    if !names.iter().any(|n| n == "store_meta") {
+        return Err(
+            "UNKNOWN: store_meta is missing while the native marker busbar_v4_meta is present and \
+             1.5.5 tables exist; nothing was written"
+                .to_owned(),
+        );
+    }
+    let version: Option<String> = c
+        .query_first::<Option<String>>("SELECT v FROM store_meta WHERE k = 'schema_version'")
+        .await
+        .map_err(lost)?
+        .flatten();
+    if version.as_deref() != Some(POISON) {
+        return Err(format!(
+            "UNKNOWN: store_meta.schema_version is {version:?} instead of the 1.6 stub while the \
+             native marker busbar_v4_meta is present; this database was rolled back to 1.5.5 with \
+             the marker left in place (follow the rollback recipe starting with DROP TABLE \
+             busbar_v4_meta). Nothing was written"
+        ));
+    }
+    Ok(())
+}
+
 /// Refuse migration unless the connection holds the global `PROCESS` privilege; without it,
 /// `information_schema.PROCESSLIST` hides sessions owned by other MySQL accounts.
 ///
@@ -490,7 +549,7 @@ pub(crate) fn grants_include_process(grants: &[String]) -> bool {
 /// `GRANT role TO user` line) is not, so the session's effective privilege decides: reading
 /// `information_schema.INNODB_TRX` needs `PROCESS` from any source, active roles included, and the server refuses it
 /// with ER_SPECIFIC_ACCESS_DENIED_ERROR (1227) otherwise.
-async fn require_process_privilege(c: &mut Conn) -> Result<(), String> {
+async fn require_process_privilege(c: &mut Conn, stage: Stage) -> Result<(), String> {
     let grants: Vec<String> = c
         .query("SHOW GRANTS FOR CURRENT_USER()")
         .await
@@ -498,7 +557,7 @@ async fn require_process_privilege(c: &mut Conn) -> Result<(), String> {
     if grants_include_process(&grants) {
         return Ok(());
     }
-    process_effective(c.query_drop(PROCESS_PROBE).await)
+    process_effective_at(c.query_drop(PROCESS_PROBE).await, stage)
 }
 
 /// A read only a session holding `PROCESS` (by any grant, a role's included) may make.
@@ -506,10 +565,27 @@ const PROCESS_PROBE: &str = "SELECT COUNT(*) FROM information_schema.INNODB_TRX"
 
 /// The effective-privilege probe's verdict: answered, the session holds `PROCESS`; refused for it (1227), it does
 /// not; any other failure is the connection's, worded by [`lost`].
+#[cfg(test)]
 pub(crate) fn process_effective(probe: Result<(), Wire>) -> Result<(), String> {
+    process_effective_at(probe, Stage::BeforeRename)
+}
+
+pub(crate) fn process_effective_at(probe: Result<(), Wire>, stage: Stage) -> Result<(), String> {
     match probe {
         Ok(()) => Ok(()),
-        Err(Wire::MySql(e)) if e.code == 1227 => Err(NO_PROCESS_PRIVILEGE.into()),
+        Err(Wire::MySql(e)) if e.code == 1227 => {
+            if stage == Stage::BeforeRename {
+                Err(NO_PROCESS_PRIVILEGE.into())
+            } else {
+                Err(format!(
+                    "PERMISSION: the MySQL account running the 1.5.5 -> 1.6.0 migration lacks the \
+                     global PROCESS privilege (`GRANT PROCESS ON *.*`), so it cannot verify that \
+                     other accounts have no live 1.5.5 sessions on this database. Grant PROCESS \
+                     (or run the upgrade as an account that holds PROCESS) and start 1.6.0 again. {}",
+                    stage_tail(stage)
+                ))
+            }
+        }
         Err(e) => Err(lost(e)),
     }
 }
@@ -522,8 +598,8 @@ pub(crate) const NO_PROCESS_PRIVILEGE: &str =
      an account that holds PROCESS) and start 1.6.0 again. Nothing was written";
 
 /// The live-writer check (§A5): no other connection on this schema, retried each second for 10 s.
-async fn writers(c: &mut Conn) -> Result<(), String> {
-    require_process_privilege(c).await?;
+async fn writers(c: &mut Conn, stage: Stage) -> Result<(), String> {
+    require_process_privilege(c, stage).await?;
     type Session = (u64, Option<String>, Option<String>, Option<String>);
     for attempt in 0..=10 {
         let found: Vec<Session> = c.query(WRITERS).await.map_err(lost)?;
@@ -539,8 +615,9 @@ async fn writers(c: &mut Conn) -> Result<(), String> {
                 .collect();
             return Err(format!(
                 "LIVE_WRITER: stop every 1.5.5 instance and close the listed sessions on this \
-                 database: {}. Nothing was written",
-                list.join("; ")
+                 database: {}. {}",
+                list.join("; "),
+                stage_tail(stage)
             ));
         }
         c.query_drop("DO SLEEP(1)").await.map_err(lost)?;
@@ -576,16 +653,16 @@ async fn preflight(c: &mut Conn, crypto: &dyn Crypto, gate: Gate<'_>) -> Result<
         })?;
     let n0 = count_recoverable(&mut snapshot, "").await?;
     snapshot.commit().await.map_err(lost)?;
-    ask(gate, n0)?;
+    ask(gate, n0, false)?;
     Ok(n0)
 }
 
 /// Asks the recoverable gate for `n` credentials; with none to seal there is nothing to ask (§5).
-fn ask(gate: Gate<'_>, n: u64) -> Result<(), String> {
+fn ask(gate: Gate<'_>, n: u64, after_rename: bool) -> Result<(), String> {
     if n == 0 {
         return Ok(());
     }
-    gate(n)
+    gate(n, after_rename)
 }
 
 /// The native tables, empty and idempotent (the DDL the open admits).
@@ -628,13 +705,14 @@ pub(crate) const NO_CHECK_ENFORCEMENT: &str =
 
 /// The CHECK probe's verdict: `true` when the server refused the probe row as a CHECK violation
 /// (`ER_CHECK_CONSTRAINT_VIOLATED` 3819 on MySQL, `ER_CONSTRAINT_FAILED` 4025 on MariaDB), `false` when it
-/// accepted the row (it does not enforce CHECK).
+/// accepted the row or rejected it as duplicate key 1062 (an existing probe row proves the stub has no CHECK).
 ///
 /// # Errors
 /// Any other failure: the connection's, worded by [`lost`].
 pub(crate) fn check_enforced(probe: Result<(), Wire>) -> Result<bool, String> {
     match probe {
         Err(Wire::MySql(e)) if e.code == 3819 || e.code == 4025 => Ok(true),
+        Err(Wire::MySql(e)) if e.code == 1062 => Ok(false),
         Err(e) => Err(lost(e)),
         Ok(()) => Ok(false),
     }
@@ -658,11 +736,11 @@ async fn rename(c: &mut Conn) -> Result<(), String> {
     match renamed {
         Ok(()) => Ok(()),
         // ER_LOCK_WAIT_TIMEOUT: a running statement holds a 1.5.5 table's metadata lock.
-        Err(Wire::MySql(e)) if e.code == 1205 => Err(
+        Err(Wire::MySql(e)) if e.code == 1205 => Err(format!(
             "LIVE_WRITER: a running statement held the 1.5.5 tables for 10 s; stop every 1.5.5 \
-             instance. Nothing was written"
-                .into(),
-        ),
+             instance. {}",
+            stage_tail(Stage::AfterStub)
+        )),
         Err(e) => Err(lost(e)),
     }
 }
@@ -727,16 +805,17 @@ pub(crate) fn needs_quarantine(names: &[String]) -> Result<bool, String> {
         || names.iter().any(|n| orphan_base(n).is_some()))
 }
 
-fn has_saved_tables(names: &[String]) -> bool {
-    OLD.iter()
-        .any(|t| names.iter().any(|n| n == &format!("{SAVED}{t}")))
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QuarantineRoute {
+    Imports,
+    Fresh,
+    Current,
 }
 
 /// The recreated-table rule (§A5 mysql): a 1.5.5 open that read `schema_version` before the
 /// RENAME may recreate its tables later. Quarantine first (one RENAME each), count second: a
 /// seed-only orphan is dropped; one with any other row refuses, every boot, and is kept.
-/// `imports`: whether this arm converts the saved `busbar155_*` tables (migrate, resume); a fresh create has none.
-async fn quarantine(c: &mut Conn, imports: bool) -> Result<(), String> {
+async fn quarantine(c: &mut Conn, route: QuarantineRoute) -> Result<(), String> {
     let now: u64 = c
         .query_first("SELECT UNIX_TIMESTAMP()")
         .await
@@ -816,15 +895,22 @@ async fn quarantine(c: &mut Conn, imports: bool) -> Result<(), String> {
         };
         if rows > seed {
             let _ = c.query_drop("UNLOCK TABLES").await;
-            let route = if imports {
-                "copy the rows you keep into the saved 1.5.5 table this upgrade imports from \
-                 (`busbar155_<table>`), then"
-            } else {
-                "export the rows you keep (nothing imports them: this database started empty), then"
+            let route_text = match route {
+                QuarantineRoute::Imports => {
+                    "copy the rows you keep into the saved 1.5.5 table this upgrade imports from \
+                     (`busbar155_<table>`), then"
+                }
+                QuarantineRoute::Fresh => {
+                    "export the rows you keep (nothing imports them: this database started empty), then"
+                }
+                QuarantineRoute::Current => {
+                    "export the rows you keep and re-create them through 1.6.0 (nothing imports \
+                     them after the marker is written), then"
+                }
             };
             return Err(format!(
                 "LIVE_WRITER: a client wrote {rows} rows into a 1.5.5 table after the upgrade \
-                 renamed it; they are kept in `{orphan}`; stop every 1.5.5 instance, {route} \
+                 renamed it; they are kept in `{orphan}`; stop every 1.5.5 instance, {route_text} \
                  DROP TABLE `{orphan}`, and start 1.6.0 again"
             ));
         }
@@ -861,13 +947,12 @@ fn facts(crypto: &dyn Crypto) -> Result<Vec<u8>, String> {
 }
 
 /// One core-kind R0 table read from a 1.5.5 table (§A4): `order` is its primary key (keyset pages; the
-/// first `keys` of them are the R0 key cells); `order_expr` evaluates text PKs in binary UTF-8 order; `select`
-/// begins with the `order` columns, then the R0 value cells in the table's order.
+/// first `keys` of them are the R0 key cells); `select` begins with the `order` columns, then the R0 value
+/// cells in the table's order. Every core-kind key column is integer or `ascii_bin`, so native PK order is used.
 struct Spec {
     tag: u8,
     table: &'static str,
     order: &'static str,
-    order_expr: &'static str,
     keys: usize,
     select: &'static str,
 }
@@ -877,7 +962,6 @@ static SPECS: [Spec; 4] = [
         tag: table::CREDENTIAL,
         table: "credentials",
         order: "id",
-        order_expr: "id",
         keys: 1,
         select: "id, id, key_id, kind, slot, public_id, secret, secret_form, created_at, \
                  updated_at, expires_at, revoked_at, revoke_reason, revision",
@@ -886,7 +970,6 @@ static SPECS: [Spec; 4] = [
         tag: table::REVISION,
         table: "store_sequence",
         order: "id",
-        order_expr: "id",
         keys: 0,
         select: "id, revision",
     },
@@ -894,7 +977,6 @@ static SPECS: [Spec; 4] = [
         tag: table::DENY,
         table: "denylist",
         order: "sub",
-        order_expr: "sub",
         keys: 1,
         select: "sub, sub, reason, revoked_at",
     },
@@ -902,7 +984,6 @@ static SPECS: [Spec; 4] = [
         tag: table::AUDIT,
         table: "audit_log",
         order: "seq",
-        order_expr: "seq",
         keys: 1,
         select: "seq, seq, ts, action, resource, outcome, principal, prev_hash, hash",
     },
@@ -929,27 +1010,7 @@ pub(crate) fn legacy_names() -> impl Iterator<Item = &'static str> {
 }
 
 /// One legacy table as the server's catalog describes it: its name, its columns in table order and its primary
-/// key, each as a quoted identifier.
-/// One primary-key column in native index order: bare column identifier and its cursor placeholder.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct KeyCol {
-    expr: String,
-    placeholder: String,
-}
-
-impl KeyCol {
-    fn bare(expr: impl Into<String>) -> Self {
-        Self {
-            expr: expr.into(),
-            placeholder: "?".to_owned(),
-        }
-    }
-}
-
-fn valid_sql_ident(s: &str) -> bool {
-    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-}
-
+/// key, each as a quoted identifier, plus collation-aware cursor and lookup parameter expressions.
 struct Legacy {
     name: &'static str,
     /// The retired tag the table's records held in 1.5.5 (its `R0_HEAD` role).
@@ -957,12 +1018,14 @@ struct Legacy {
     /// The column names, unquoted, in table order: the 1.5.5 reference names (this store's columns carry them).
     names: Vec<String>,
     key_columns: usize,
-    key_cols: Vec<KeyCol>,
     order: String,
+    order_cols: Vec<String>,
+    cursor_rhs: Vec<String>,
+    lookup_rhs: Vec<String>,
+    exact: Option<String>,
     select: String,
     /// The SQL sum of one `select` row's byte lengths (the page probe's one column).
     lengths: String,
-    lookup: String,
 }
 
 /// The role of each legacy table (DESIGN-REFINE R2): the retired R0 tag its records held in 1.5.5. The store states
@@ -1034,7 +1097,7 @@ async fn legacy(c: &mut Conn, prefix: &str) -> Result<Vec<Legacy>, String> {
         let names = columns.iter().map(|(col, _, _)| col.clone()).collect();
         out.push(Legacy::with_collations(
             name, role, names, &primary, &columns,
-        ));
+        )?);
     }
     Ok(out)
 }
@@ -1042,7 +1105,7 @@ async fn legacy(c: &mut Conn, prefix: &str) -> Result<Vec<Legacy>, String> {
 impl Legacy {
     #[cfg(test)]
     fn new(name: &'static str, role: u8, names: Vec<String>, primary: &[String]) -> Self {
-        Self::with_collations(name, role, names, primary, &[])
+        Self::with_collations(name, role, names, primary, &[]).expect("empty collations are valid")
     }
 
     fn with_collations(
@@ -1051,65 +1114,74 @@ impl Legacy {
         names: Vec<String>,
         primary: &[String],
         collations: &[(String, Option<String>, Option<String>)],
-    ) -> Self {
-        let key_cols: Vec<KeyCol> = primary
-            .iter()
-            .map(|p| {
-                let expr = quote_identifier(p);
-                let placeholder = collations
-                    .iter()
-                    .find(|(col, _, _)| col == p)
-                    .and_then(|(_, charset, coll)| {
-                        let coll = coll.as_deref()?;
-                        if coll.ends_with("_bin") {
-                            return None;
-                        }
-                        let cs = charset
-                            .as_deref()
-                            .filter(|s| valid_sql_ident(s))
-                            .or_else(|| coll.split('_').next().filter(|s| valid_sql_ident(s)))?;
-                        valid_sql_ident(coll)
-                            .then(|| format!("CONVERT(? USING {cs}) COLLATE {coll}"))
-                    })
-                    .unwrap_or_else(|| "?".to_owned());
-                KeyCol { expr, placeholder }
-            })
-            .collect();
-        let key_select = key_cols
-            .iter()
-            .map(|k| k.expr.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let order = key_select.clone();
+    ) -> Result<Self, String> {
+        let order_cols: Vec<String> = primary.iter().map(|p| quote_identifier(p)).collect();
+        let order = order_cols.join(", ");
+        let mut cursor_rhs = Vec::with_capacity(primary.len());
+        let mut lookup_rhs = Vec::with_capacity(primary.len());
+        let mut exact_exprs = Vec::with_capacity(primary.len());
+        let mut needs_exact = false;
+        for (p, quoted) in primary.iter().zip(&order_cols) {
+            let meta = collations
+                .iter()
+                .find(|(col, _, _)| col == p)
+                .map(|(_, cs, coll)| (cs.as_deref(), coll.as_deref()));
+            let (charset, collation) = meta.unwrap_or((None, None));
+            let non_binary_text = match (charset, collation) {
+                (cs_opt, Some(coll)) if cs_opt != Some("binary") && coll != "binary" => {
+                    let cs = cs_opt.or_else(|| coll.split('_').next()).unwrap_or("");
+                    if !is_sql_ident(cs) || !is_sql_ident(coll) {
+                        return Err(format!(
+                            "UNKNOWN: the 1.5.5 table `{name}` has an unrecognized column collation; \
+                             nothing was written"
+                        ));
+                    }
+                    Some((cs, coll))
+                }
+                _ => None,
+            };
+            if let Some((cs, coll)) = non_binary_text {
+                lookup_rhs.push(format!("CONVERT(? USING {cs}) COLLATE {coll}"));
+                if !coll.ends_with("_bin") {
+                    needs_exact = true;
+                    cursor_rhs.push(format!("CONVERT(? USING {cs}) COLLATE {coll}"));
+                    exact_exprs.push(format!("CAST(CONVERT({quoted} USING utf8mb4) AS BINARY)"));
+                } else {
+                    cursor_rhs.push("?".to_owned());
+                    exact_exprs.push(quoted.clone());
+                }
+            } else {
+                cursor_rhs.push("?".to_owned());
+                lookup_rhs.push("?".to_owned());
+                exact_exprs.push(quoted.clone());
+            }
+        }
+        let exact = needs_exact.then(|| exact_exprs.join(", "));
         let columns = names
             .iter()
             .map(|n| quote_identifier(n))
             .collect::<Vec<_>>()
             .join(", ");
-        let select = format!("{key_select}, {columns}");
+        let select = format!("{order}, {columns}");
         let selected: Vec<String> = primary
             .iter()
             .chain(&names)
             .map(|n| quote_identifier(n))
             .collect();
         let lengths = lengths_expr(selected.iter().map(String::as_str));
-        let filter = key_cols
-            .iter()
-            .map(|k| format!("{} = {}", k.expr, k.placeholder))
-            .collect::<Vec<_>>()
-            .join(" AND ");
-        let lookup = format!("SELECT {select} FROM {SAVED}{name} WHERE {filter}");
-        Self {
+        Ok(Self {
             name,
             role,
             names,
             key_columns: primary.len(),
-            key_cols,
             order,
+            order_cols,
+            cursor_rhs,
+            lookup_rhs,
+            exact,
             select,
             lengths,
-            lookup,
-        }
+        })
     }
 
     /// This table's `R0_HEAD` row.
@@ -1237,7 +1309,11 @@ struct PageSpec<'a> {
     /// The SQL sum of one `select` row's byte lengths, and how many columns `select` names.
     lengths: &'a str,
     columns: usize,
-    key_cols: &'a [KeyCol],
+    order_cols: &'a [&'a str],
+    cursor_rhs: &'a [&'a str],
+    key_count: usize,
+    /// For preflighting a 1-key VERIFY lookup against `max_allowed_packet`: `(columns, col_rhs, exact)`.
+    lookup: Option<(&'a str, &'a [&'a str], Option<&'a str>)>,
 }
 
 /// The most reply bytes one migration page may carry, counted at its worst case from a length probe before any of
@@ -1360,86 +1436,108 @@ fn validate_sql_fragment(fragment: &str) -> Result<&str, String> {
     Ok(fragment)
 }
 
-fn validate_placeholder(placeholder: &str) -> Result<&str, String> {
-    if placeholder == "?" {
-        return Ok(placeholder);
+fn is_sql_ident(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn validate_cursor_rhs(rhs: &str) -> Result<&str, String> {
+    if rhs == "?" {
+        return Ok(rhs);
     }
-    let rest = placeholder
-        .strip_prefix("CONVERT(? USING ")
-        .ok_or_else(|| "invalid migration placeholder".to_owned())?;
-    let (charset, collation) = rest
-        .split_once(") COLLATE ")
-        .ok_or_else(|| "invalid migration placeholder".to_owned())?;
-    if valid_sql_ident(charset) && valid_sql_ident(collation) {
-        Ok(placeholder)
+    if let Some(rest) = rhs.strip_prefix("CONVERT(? USING ") {
+        if let Some((cs, coll)) = rest.split_once(") COLLATE ") {
+            if is_sql_ident(cs) && is_sql_ident(coll) {
+                return Ok(rhs);
+            }
+        }
+    }
+    Err("invalid migration SQL fragment".to_owned())
+}
+
+fn packet_limit_config(limit: usize, preflight: bool) -> String {
+    let tail = if preflight {
+        "Nothing was written"
     } else {
-        Err("invalid migration placeholder".to_owned())
-    }
+        "The 1.5.5 tables are already saved as busbar155_*"
+    };
+    format!(
+        "CONFIG: a 1.5.5 row's migration statement exceeds the URL's max_allowed_packet ({limit} \
+         bytes); raise or omit max_allowed_packet in the URL. {tail}"
+    )
 }
 
-/// Expands a multi-column keyset cursor to match `(c0 > p0) OR (c0 = p0 AND c1 > p1) OR ...`.
-fn cursor_params(last: &[Value]) -> Vec<Value> {
-    let mut out = Vec::with_capacity(last.len() * (last.len() + 1) / 2);
-    for i in 0..last.len() {
-        out.extend_from_slice(&last[..=i]);
-    }
-    out
+fn one_row_insert_len(key_len: usize, value_len: usize) -> usize {
+    PUT_ROWS
+        .len()
+        .saturating_add(116)
+        .saturating_add(key_len.saturating_add(value_len).saturating_mul(2))
 }
 
-/// Writes a validated keyset-paginated `SELECT` statement in native PK index order into `query`.
+fn expanded_cursor_params(last: &[Value]) -> Params {
+    if last.is_empty() {
+        return Params::Empty;
+    }
+    let mut out = Vec::with_capacity(last.len() * 2 - 1);
+    for (i, val) in last.iter().enumerate() {
+        out.push(val.clone());
+        if i + 1 < last.len() {
+            out.push(val.clone());
+        }
+    }
+    Params::Positional(out)
+}
+
+/// Writes a validated keyset-paginated `SELECT` statement into `query`, expanding multi-column cursors to
+/// `a > rhs_0 OR (a = rhs_0 AND b > rhs_1)` so MySQL uses primary-key range access.
 fn write_page_query(
     query: &mut String,
     projection: &str,
     prefix: &str,
     table: &str,
-    key_cols: &[KeyCol],
-    after: bool,
+    order_cols: &[&str],
+    cursor_rhs: Option<&[&str]>,
     limit: usize,
 ) -> Result<(), String> {
     let (prefix, table) = allowed_table(prefix, table)?;
     let projection = validate_sql_fragment(projection)?;
-    if key_cols.is_empty() {
+    if order_cols.is_empty() {
         return Err("invalid migration SQL fragment".to_owned());
     }
-    for k in key_cols {
-        validate_sql_fragment(&k.expr)?;
-        validate_placeholder(&k.placeholder)?;
+    for col in order_cols {
+        validate_sql_fragment(col)?;
     }
     query.clear();
     for part in ["SELECT ", projection, " FROM ", prefix, table] {
         query.push_str(part);
     }
-    if after {
+    if let Some(rhs) = cursor_rhs {
+        if rhs.len() != order_cols.len() {
+            return Err("invalid migration SQL fragment".to_owned());
+        }
         query.push_str(" WHERE ");
-        if key_cols.len() == 1 {
-            query.push_str(&key_cols[0].expr);
-            query.push_str(" > ");
-            query.push_str(&key_cols[0].placeholder);
-        } else {
-            for (i, cur) in key_cols.iter().enumerate() {
-                if i > 0 {
-                    query.push_str(" OR ");
-                }
-                query.push('(');
-                for prev in &key_cols[..i] {
-                    query.push_str(&prev.expr);
-                    query.push_str(" = ");
-                    query.push_str(&prev.placeholder);
-                    query.push_str(" AND ");
-                }
-                query.push_str(&cur.expr);
-                query.push_str(" > ");
-                query.push_str(&cur.placeholder);
+        let k = order_cols.len();
+        for (i, (&col, &r)) in order_cols.iter().zip(rhs).enumerate() {
+            validate_cursor_rhs(r)?;
+            if i + 2 < k {
+                let _ = write!(query, "{col} > {r} OR ({col} = {r} AND (");
+            } else if i + 2 == k {
+                let _ = write!(query, "{col} > {r} OR ({col} = {r} AND ");
+            } else {
+                let _ = write!(query, "{col} > {r}");
+            }
+        }
+        if k >= 2 {
+            for _ in 0..(2 * k - 3) {
                 query.push(')');
             }
         }
     }
     query.push_str(" ORDER BY ");
-    for (i, k) in key_cols.iter().enumerate() {
+    for (i, col) in order_cols.iter().enumerate() {
         if i > 0 {
             query.push_str(", ");
         }
-        query.push_str(&k.expr);
+        query.push_str(col);
     }
     let _ = write!(query, " LIMIT {limit}");
     Ok(())
@@ -1514,6 +1612,11 @@ impl Pass<'_> {
                 "UNKNOWN: a 1.5.5 row exceeds the scan reply limit; {suffix}"
             ));
         }
+        if let Some(limit) = c.request_limit() {
+            if one_row_insert_len(key.len(), value.len()) >= limit {
+                return Err(packet_limit_config(limit, !self.write));
+            }
+        }
         // A head is no record of its own: SUMMARY counts tags 1..=LAST, never heads.
         match self.emitted.get_mut(usize::from(key[0])) {
             Some(n) => *n += 1,
@@ -1576,10 +1679,10 @@ impl Pass<'_> {
         let mut query = String::new();
         loop {
             let sent = after.take();
-            let has_cursor = sent.is_some();
+            let cursor_rhs = sent.as_ref().map(|_| spec.cursor_rhs);
             let params = || match &sent {
                 None => Params::Empty,
-                Some(last) => Params::Positional(cursor_params(&last.0)),
+                Some(last) => expanded_cursor_params(&last.0),
             };
             // The page's row sizes first: a reply over the client's limit would end the connection.
             write_page_query(
@@ -1587,10 +1690,19 @@ impl Pass<'_> {
                 spec.lengths,
                 prefix,
                 spec.table_name,
-                spec.key_cols,
-                has_cursor,
+                spec.order_cols,
+                cursor_rhs,
                 PAGE,
             )?;
+            if !self.write {
+                if let Some(limit) = c.request_limit() {
+                    let rendered =
+                        crate::wire::render_statement(query.as_str(), params()).map_err(lost)?;
+                    if rendered.len() >= limit {
+                        return Err(packet_limit_config(limit, true));
+                    }
+                }
+            }
             let lengths: Vec<u64> = c.exec(query.as_str(), params()).await.map_err(lost)?;
             let fetch = page_fetch(&lengths, spec.columns)?;
             if fetch == 0 {
@@ -1602,10 +1714,19 @@ impl Pass<'_> {
                 spec.select,
                 prefix,
                 spec.table_name,
-                spec.key_cols,
-                has_cursor,
+                spec.order_cols,
+                cursor_rhs,
                 fetch,
             )?;
+            if !self.write {
+                if let Some(limit) = c.request_limit() {
+                    let rendered =
+                        crate::wire::render_statement(query.as_str(), params()).map_err(lost)?;
+                    if rendered.len() >= limit {
+                        return Err(packet_limit_config(limit, true));
+                    }
+                }
+            }
             let rows: Vec<Row> = c.exec(query.as_str(), params()).await.map_err(lost)?;
             let mut rows = RawRows(rows);
             if rows.0.len() != fetch {
@@ -1616,12 +1737,32 @@ impl Pass<'_> {
             while let Some(row) = rows.0.pop() {
                 let values = row_values(row)?;
                 let (key, value) = on_row(self, &values.0)?;
+                if !self.write {
+                    if let (Some(limit), Some((columns, col_rhs, exact))) =
+                        (c.request_limit(), spec.lookup)
+                    {
+                        let one_key = [&values.0[..spec.key_count]];
+                        let (sql, lparams) = lookup_statement(
+                            spec.select,
+                            spec.table_name,
+                            columns,
+                            col_rhs,
+                            exact,
+                            &one_key,
+                        )?;
+                        let rendered =
+                            crate::wire::render_statement(&sql, lparams).map_err(lost)?;
+                        if rendered.len() >= limit {
+                            return Err(packet_limit_config(limit, true));
+                        }
+                    }
+                }
                 if more && index + 1 == fetch {
                     after = Some(next_page_checked(
                         self.crypto,
                         &mut seen,
                         sent.as_ref(),
-                        &values.0[..spec.key_cols.len()],
+                        &values.0[..spec.key_count],
                     )?);
                 }
                 self.emit(c, key, value).await?;
@@ -1635,12 +1776,13 @@ impl Pass<'_> {
 
     /// Every row of one core-kind table, in keyset pages.
     async fn table(&mut self, c: &mut Conn, prefix: &str, spec: &Spec) -> Result<(), String> {
-        let key_cols: Vec<KeyCol> = spec
-            .order_expr
-            .split(',')
-            .map(|col| KeyCol::bare(col.trim()))
-            .collect();
         let lengths = lengths_expr(spec.select.split(','));
+        let order_cols: Vec<&str> = spec.order.split(',').map(str::trim).collect();
+        let key_count = order_cols.len();
+        let cursor_rhs = vec!["?"; key_count];
+        let lookup = spec
+            .keyed()
+            .then_some((spec.order, cursor_rhs.as_slice(), None));
         self.paginate(
             c,
             prefix,
@@ -1649,7 +1791,10 @@ impl Pass<'_> {
                 select: spec.select,
                 lengths: &lengths,
                 columns: spec.select.split(',').count(),
-                key_cols: &key_cols,
+                order_cols: &order_cols,
+                cursor_rhs: &cursor_rhs,
+                key_count,
+                lookup,
             },
             |_, values| encode(spec, values),
         )
@@ -1667,6 +1812,9 @@ impl Pass<'_> {
         let (key, value) = table.head();
         self.emit(c, SecureVec::from(key), SecureVec::from(value))
             .await?;
+        let order_cols: Vec<&str> = table.order_cols.iter().map(String::as_str).collect();
+        let cursor_rhs: Vec<&str> = table.cursor_rhs.iter().map(String::as_str).collect();
+        let lookup_rhs: Vec<&str> = table.lookup_rhs.iter().map(String::as_str).collect();
         self.paginate(
             c,
             prefix,
@@ -1675,7 +1823,10 @@ impl Pass<'_> {
                 select: &table.select,
                 lengths: &table.lengths,
                 columns: table.key_columns + table.names.len(),
-                key_cols: &table.key_cols,
+                order_cols: &order_cols,
+                cursor_rhs: &cursor_rhs,
+                key_count: table.key_columns,
+                lookup: Some((&table.order, &lookup_rhs, table.exact.as_deref())),
             },
             |pass, values| {
                 pass.per_table[at] += 1;
@@ -1953,14 +2104,18 @@ async fn derive(c: &mut Conn, key: &[u8], tables: &[Legacy]) -> Result<Option<Se
         if primary.len() != table.key_columns {
             return Ok(None);
         }
-        let row: Option<Row> = c
-            .exec_first(
-                &table.lookup,
-                Params::Positional(primary.iter().map(|p| param(*p)).collect()),
-            )
-            .await
-            .map_err(lost)?;
-        return match row {
+        let lookup_rhs: Vec<&str> = table.lookup_rhs.iter().map(String::as_str).collect();
+        let mut rows = lookup(
+            c,
+            &table.select,
+            table.name,
+            &table.order,
+            &lookup_rhs,
+            table.exact.as_deref(),
+            &[primary],
+        )
+        .await?;
+        return match rows.0.pop() {
             Some(row) => {
                 let values = row_values(row)?;
                 let (_key, val) = table.encode(&values.0)?;
@@ -1978,21 +2133,10 @@ async fn derive(c: &mut Conn, key: &[u8], tables: &[Legacy]) -> Result<Option<Se
     let n = spec.order_len();
     let (filter, params) = if spec.keys == 0 {
         (String::new(), Params::Empty)
-    } else if spec.order == spec.order_expr {
+    } else {
         (
             format!(" WHERE ({}) = ({})", spec.order, placeholders(n)),
             Params::Positional(primary.iter().map(|p| param(*p)).collect()),
-        )
-    } else {
-        let ph = placeholders(n);
-        let mut values: Vec<Value> = primary.iter().map(|p| param(*p)).collect();
-        values.extend(primary.iter().map(|p| param(*p)));
-        (
-            format!(
-                " WHERE ({}) = ({ph}) AND ({}) = ({ph})",
-                spec.order, spec.order_expr
-            ),
-            Params::Positional(values),
         )
     };
     let row: Option<Row> = c
@@ -2040,8 +2184,17 @@ async fn derive_page(
             .filter(|&at| decoded[at].0 == spec.tag && decoded[at].1.len() == spec.keys)
             .collect();
         let keys: Vec<&[Cell<'_>]> = members.iter().map(|&at| decoded[at].1.as_slice()).collect();
-        let exact = (spec.order != spec.order_expr).then_some(spec.order_expr);
-        let mut rows = lookup(c, spec.select, spec.table, spec.order, exact, &keys).await?;
+        let col_rhs = vec!["?"; spec.order_len()];
+        let mut rows = lookup(
+            c,
+            spec.select,
+            spec.table,
+            spec.order,
+            &col_rhs,
+            None,
+            &keys,
+        )
+        .await?;
         while let Some(row) = rows.0.pop() {
             let values = row_values(row)?;
             let (key, value) = encode(spec, &values.0)?;
@@ -2062,7 +2215,17 @@ async fn derive_page(
             })
             .collect();
         let keys: Vec<&[Cell<'_>]> = members.iter().map(|&at| &decoded[at].1[1..]).collect();
-        let mut rows = lookup(c, &legacy.select, legacy.name, &legacy.order, None, &keys).await?;
+        let col_rhs: Vec<&str> = legacy.lookup_rhs.iter().map(String::as_str).collect();
+        let mut rows = lookup(
+            c,
+            &legacy.select,
+            legacy.name,
+            &legacy.order,
+            &col_rhs,
+            legacy.exact.as_deref(),
+            &keys,
+        )
+        .await?;
         while let Some(row) = rows.0.pop() {
             let values = row_values(row)?;
             let (key, value) = legacy.encode(&values.0)?;
@@ -2077,40 +2240,124 @@ async fn derive_page(
     Ok(out)
 }
 
+struct KeyRows(Vec<Vec<Value>>);
+impl Drop for KeyRows {
+    fn drop(&mut self) {
+        for row in &mut self.0 {
+            for value in row {
+                wipe_value(value);
+            }
+        }
+    }
+}
+
+fn lookup_statement(
+    select: &str,
+    table: &str,
+    columns: &str,
+    col_rhs: &[&str],
+    exact: Option<&str>,
+    keys: &[&[Value]],
+) -> Result<(String, Params), String> {
+    let width = col_rhs.len();
+    if width == 0 || keys.is_empty() {
+        return Err("invalid migration lookup".to_owned());
+    }
+    let (prefix, table) = allowed_table(SAVED, table)?;
+    let select = validate_sql_fragment(select)?;
+    let columns = validate_sql_fragment(columns)?;
+    for &rhs in col_rhs {
+        validate_cursor_rhs(rhs)?;
+    }
+    let tuple = format!("({})", col_rhs.join(", "));
+    let tuples = vec![tuple.as_str(); keys.len()].join(", ");
+    let mut sql = format!("SELECT {select} FROM {prefix}{table} WHERE ({columns}) IN ({tuples})");
+    let mut params: Vec<Value> = keys.iter().flat_map(|key| key.iter().cloned()).collect();
+    if let Some(exact) = exact {
+        let exact = validate_sql_fragment(exact)?;
+        let exact_tuple = format!("({})", placeholders(width));
+        let exact_tuples = vec![exact_tuple.as_str(); keys.len()].join(", ");
+        let _ = write!(sql, " AND ({exact}) IN ({exact_tuples})");
+        params.extend(keys.iter().flat_map(|key| key.iter().cloned()));
+    }
+    Ok((sql, Params::Positional(params)))
+}
+
 /// One batched VERIFY lookup: every `select` row of the saved `table` whose key `columns` are one of `keys`'s
 /// tuples (and, when given, whose byte-exact `exact` key expressions are too: a non-binary collation's equality
-/// is not byte equality). No keys, no statement.
+/// is not byte equality). Splits batches to fit `c.request_limit()`. No keys, no statement.
 async fn lookup(
     c: &mut Conn,
     select: &str,
     table: &str,
     columns: &str,
+    col_rhs: &[&str],
     exact: Option<&str>,
     keys: &[&[Cell<'_>]],
 ) -> Result<RawRows, String> {
-    let Some(width) = keys.first().map(|k| k.len()) else {
+    if keys.is_empty() {
         return Ok(RawRows(Vec::new()));
-    };
-    let (prefix, table) = allowed_table(SAVED, table)?;
-    let select = validate_sql_fragment(select)?;
-    let columns = validate_sql_fragment(columns)?;
-    let tuple = format!("({})", placeholders(width));
-    let tuples = vec![tuple.as_str(); keys.len()].join(", ");
-    let mut sql = format!("SELECT {select} FROM {prefix}{table} WHERE ({columns}) IN ({tuples})");
-    let mut params: Vec<Value> = keys
-        .iter()
-        .flat_map(|key| key.iter().map(|p| param(*p)))
-        .collect();
-    if let Some(exact) = exact {
-        let exact = validate_sql_fragment(exact)?;
-        let _ = write!(sql, " AND ({exact}) IN ({tuples})");
-        params.extend(keys.iter().flat_map(|key| key.iter().map(|p| param(*p))));
     }
-    let rows: Vec<Row> = c
-        .exec(sql, Params::Positional(params))
-        .await
-        .map_err(lost)?;
-    Ok(RawRows(rows))
+    let key_rows = KeyRows(
+        keys.iter()
+            .map(|key| key.iter().map(|p| param(*p)).collect())
+            .collect(),
+    );
+    let key_refs: Vec<&[Value]> = key_rows.0.iter().map(Vec::as_slice).collect();
+    let mut all_rows = RawRows(Vec::new());
+    let mut start = 0;
+    while start < key_refs.len() {
+        let end = match c.request_limit() {
+            None => key_refs.len(),
+            Some(limit) => {
+                let (one_sql, one_params) = lookup_statement(
+                    select,
+                    table,
+                    columns,
+                    col_rhs,
+                    exact,
+                    &key_refs[start..start + 1],
+                )?;
+                let one_rendered =
+                    crate::wire::render_statement(&one_sql, one_params).map_err(lost)?;
+                if one_rendered.len() >= limit {
+                    return Err(packet_limit_config(limit, false));
+                }
+                let mut lo = 1usize;
+                let mut hi = key_refs.len() - start;
+                while lo < hi {
+                    let mid = (lo + hi).div_ceil(2);
+                    let (sql, params) = lookup_statement(
+                        select,
+                        table,
+                        columns,
+                        col_rhs,
+                        exact,
+                        &key_refs[start..start + mid],
+                    )?;
+                    let rendered = crate::wire::render_statement(&sql, params).map_err(lost)?;
+                    if rendered.len() < limit {
+                        lo = mid;
+                    } else {
+                        hi = mid - 1;
+                    }
+                }
+                start + lo
+            }
+        };
+        let (sql, params) = lookup_statement(
+            select,
+            table,
+            columns,
+            col_rhs,
+            exact,
+            &key_refs[start..end],
+        )?;
+        let mut chunk_rows = RawRows(c.exec(sql, params).await.map_err(lost)?);
+        all_rows.0.append(&mut chunk_rows.0);
+        start = end;
+    }
+    Ok(all_rows)
 }
 
 /// The digest the step folds its rows into could not be computed (the host refused the hash).
