@@ -11,7 +11,7 @@
 use super::{data, verdict, Arm, Done, POISON, SKIP, STOP, TAMPER};
 use crate::opts::Opts;
 use crate::schema::{self, Facts};
-use crate::wire::Conn;
+use crate::wire::{Conn, Value};
 use mysql::prelude::Queryable;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
