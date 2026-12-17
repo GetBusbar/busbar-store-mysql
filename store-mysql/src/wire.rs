@@ -1563,6 +1563,7 @@ impl Transaction<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mock_mysql::{greeting, packet, read_packet, OK};
 
     #[test]
     fn result_accounting_bounds_metadata_and_retained_row_structures() {
@@ -1869,61 +1870,6 @@ mod tests {
         );
     }
 
-    fn server_packet(seq: u8, payload: &[u8]) -> Vec<u8> {
-        let len = u32::try_from(payload.len())
-            .expect("small packet")
-            .to_le_bytes();
-        let mut out = Vec::with_capacity(4 + payload.len());
-        out.extend_from_slice(&[len[0], len[1], len[2], seq]);
-        out.extend_from_slice(payload);
-        out
-    }
-
-    fn greeting_payload(protocol: u8, caps: CapabilityFlags, plugin: &[u8]) -> Vec<u8> {
-        let bits = caps.bits();
-        let lower = (bits as u16).to_le_bytes();
-        let upper = ((bits >> 16) as u16).to_le_bytes();
-        let mut out = Vec::new();
-        out.push(protocol);
-        out.extend_from_slice(b"8.0.36\0");
-        out.extend_from_slice(&1u32.to_le_bytes());
-        out.extend_from_slice(&[1u8; 8]);
-        out.push(0);
-        out.extend_from_slice(&lower);
-        out.push(45);
-        out.extend_from_slice(&2u16.to_le_bytes());
-        out.extend_from_slice(&upper);
-        out.push(if caps.contains(CapabilityFlags::CLIENT_PLUGIN_AUTH) {
-            21
-        } else {
-            0
-        });
-        out.extend_from_slice(&[0u8; 10]);
-        if caps.contains(CapabilityFlags::CLIENT_SECURE_CONNECTION) {
-            out.extend_from_slice(&[2u8; 12]);
-            out.push(0);
-        }
-        if caps.contains(CapabilityFlags::CLIENT_PLUGIN_AUTH) {
-            out.extend_from_slice(plugin);
-            out.push(0);
-        }
-        out
-    }
-
-    fn read_client_packet(stream: &mut std::net::TcpStream) -> Option<(u8, Vec<u8>)> {
-        use std::io::Read;
-        let mut hdr = [0u8; 4];
-        if stream.read_exact(&mut hdr).is_err() {
-            return None;
-        }
-        let len = usize::from(hdr[0]) | usize::from(hdr[1]) << 8 | usize::from(hdr[2]) << 16;
-        let mut body = vec![0u8; len];
-        if stream.read_exact(&mut body).is_err() {
-            return None;
-        }
-        Some((hdr[3], body))
-    }
-
     #[test]
     fn handshake_refuses_bad_protocol_and_missing_required_caps() {
         use std::io::Write;
@@ -1945,10 +1891,7 @@ mod tests {
         ] {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
-            let greeting = server_packet(
-                0,
-                &greeting_payload(protocol, caps, b"mysql_native_password"),
-            );
+            let greeting = packet(0, &greeting(protocol, caps, b"mysql_native_password"));
             let server = std::thread::spawn(move || {
                 let (mut socket, _) = listener.accept().unwrap();
                 let _ = socket.write_all(&greeting);
@@ -1981,20 +1924,16 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let caps = CapabilityFlags::CLIENT_PROTOCOL_41 | CapabilityFlags::CLIENT_SECURE_CONNECTION;
-        let greeting = server_packet(0, &greeting_payload(10, caps, b""));
+        let greeting = packet(0, &greeting(10, caps, b""));
         let server = std::thread::spawn(move || {
             let (mut socket, _) = listener.accept().unwrap();
             socket.write_all(&greeting).unwrap();
-            let (seq, body) = read_client_packet(&mut socket).unwrap();
+            let (seq, body) = read_packet(&mut socket).unwrap();
             assert_eq!(seq, 1);
-            socket
-                .write_all(&server_packet(2, &[0x00, 0, 0, 0x02, 0x00, 0, 0]))
-                .unwrap();
-            let (qseq, _) = read_client_packet(&mut socket).unwrap();
+            socket.write_all(&packet(2, &OK)).unwrap();
+            let (qseq, _) = read_packet(&mut socket).unwrap();
             assert_eq!(qseq, 0);
-            socket
-                .write_all(&server_packet(1, &[0x00, 0, 0, 0x02, 0x00, 0, 0]))
-                .unwrap();
+            socket.write_all(&packet(1, &OK)).unwrap();
             body
         });
         let opts = Opts::parse(&format!(
@@ -2030,15 +1969,12 @@ mod tests {
                 let addr = listener.local_addr().unwrap();
                 let server = std::thread::spawn(move || {
                     let (mut socket, _) = listener.accept().unwrap();
-                    socket
-                        .write_all(&server_packet(0, &switch_payload))
-                        .unwrap();
+                    socket.write_all(&packet(0, &switch_payload)).unwrap();
                     let mut got = Vec::new();
                     if reply_ok {
-                        if let Some((_, body)) = read_client_packet(&mut socket) {
+                        if let Some((_, body)) = read_packet(&mut socket) {
                             got = body;
-                            let _ = socket
-                                .write_all(&server_packet(2, &[0x00, 0, 0, 0x02, 0x00, 0, 0]));
+                            let _ = socket.write_all(&packet(2, &OK));
                         }
                     }
                     got
@@ -2109,29 +2045,25 @@ mod tests {
         let caps = CapabilityFlags::CLIENT_PROTOCOL_41
             | CapabilityFlags::CLIENT_SECURE_CONNECTION
             | CapabilityFlags::CLIENT_PLUGIN_AUTH;
-        let greeting = server_packet(0, &greeting_payload(10, caps, b"mysql_native_password"));
+        let greeting = packet(0, &greeting(10, caps, b"mysql_native_password"));
         let server = std::thread::spawn(move || {
             let (mut socket, _) = listener.accept().unwrap();
             socket.write_all(&greeting).unwrap();
-            let _ = read_client_packet(&mut socket).unwrap();
-            socket
-                .write_all(&server_packet(2, &[0x00, 0, 0, 0x02, 0x00, 0, 0]))
-                .unwrap();
+            let _ = read_packet(&mut socket).unwrap();
+            socket.write_all(&packet(2, &OK)).unwrap();
             // Reject INIT_BATCH with ER_PARSE_ERROR (1064 = 0x0428).
-            let (_, batch) = read_client_packet(&mut socket).unwrap();
+            let (_, batch) = read_packet(&mut socket).unwrap();
             assert_eq!(batch[0], COM_QUERY);
             assert_eq!(&batch[1..], INIT_BATCH.as_bytes());
             socket
-                .write_all(&server_packet(1, b"\xff\x28\x04#42000unsupported batch"))
+                .write_all(&packet(1, b"\xff\x28\x04#42000unsupported batch"))
                 .unwrap();
             let mut seen = Vec::new();
             for _ in 0..INIT.len() {
-                let (_, stmt) = read_client_packet(&mut socket).unwrap();
+                let (_, stmt) = read_packet(&mut socket).unwrap();
                 assert_eq!(stmt[0], COM_QUERY);
                 seen.push(String::from_utf8(stmt[1..].to_vec()).unwrap());
-                socket
-                    .write_all(&server_packet(1, &[0x00, 0, 0, 0x02, 0x00, 0, 0]))
-                    .unwrap();
+                socket.write_all(&packet(1, &OK)).unwrap();
             }
             seen
         });
@@ -2169,8 +2101,8 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
             let (mut socket, _) = listener.accept().unwrap();
-            let _ = read_client_packet(&mut socket).unwrap();
-            socket.write_all(&server_packet(1, &[0xfb, b'x'])).unwrap();
+            let _ = read_packet(&mut socket).unwrap();
+            socket.write_all(&packet(1, &[0xfb, b'x'])).unwrap();
         });
         let opts = Opts::parse("mysql://u@127.0.0.1/d?ssl-mode=DISABLED").unwrap();
         let runtime = tokio::runtime::Builder::new_current_thread()

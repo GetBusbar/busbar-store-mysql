@@ -485,13 +485,12 @@ pub(crate) fn decode_dataset(req: &[u8], budget: usize) -> Result<[u8; 16]> {
 mod scripted {
     use super::{Crypto, SecureVec};
     use busbar_plugin_sdk::host::Hash;
-    use std::io::{Read, Write};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    pub(super) const BLOB: u8 = 0xfc;
-    pub(super) const LONGLONG: u8 = 0x08;
-    /// An OK packet answering a command.
-    pub(super) const OK: [u8; 7] = [0x00, 0, 0, 0x02, 0x00, 0, 0];
+    pub(super) use crate::mock_mysql::{accept, packet, read_packet, text_row, OK};
+
+    pub(super) const BLOB: (u8, u16) = (0xfc, 0);
+    pub(super) const LONGLONG: (u8, u16) = (0x08, 0);
 
     /// The host's crypto as the engine sees it, counting SHA-256 digests.
     pub(super) struct CountingCrypto {
@@ -517,87 +516,12 @@ mod scripted {
         }
     }
 
-    pub(super) fn pkt(seq: u8, payload: &[u8]) -> Vec<u8> {
-        let len = u32::try_from(payload.len()).unwrap().to_le_bytes();
-        let mut out = Vec::with_capacity(4 + payload.len());
-        out.extend_from_slice(&[len[0], len[1], len[2], seq]);
-        out.extend_from_slice(payload);
-        out
-    }
-
-    pub(super) fn read_pkt(stream: &mut std::net::TcpStream) -> Option<(u8, Vec<u8>)> {
-        let mut hdr = [0u8; 4];
-        stream.read_exact(&mut hdr).ok()?;
-        let len = usize::from(hdr[0]) | usize::from(hdr[1]) << 8 | usize::from(hdr[2]) << 16;
-        let mut body = vec![0u8; len];
-        stream.read_exact(&mut body).ok()?;
-        Some((hdr[3], body))
-    }
-
-    fn col_def(col_type: u8) -> Vec<u8> {
-        vec![
-            3, b'd', b'e', b'f', 0, 0, 0, 0, 0, 0x0c, 63, 0, 0, 0, 0, 0, col_type, 0, 0, 0, 0, 0,
-        ]
-    }
-
-    pub(super) fn text_row(fields: &[Option<&[u8]>]) -> Vec<u8> {
-        let mut out = Vec::new();
-        for f in fields {
-            match f {
-                None => out.push(0xfb),
-                Some(b) => {
-                    assert!(b.len() < 251);
-                    out.push(b.len() as u8);
-                    out.extend_from_slice(b);
-                }
-            }
-        }
-        out
-    }
-
-    pub(super) fn send_result(sock: &mut std::net::TcpStream, cols: &[u8], rows: &[Vec<u8>]) {
-        let mut seq = 1u8;
-        sock.write_all(&pkt(seq, &[cols.len() as u8])).unwrap();
-        seq += 1;
-        for &c in cols {
-            sock.write_all(&pkt(seq, &col_def(c))).unwrap();
-            seq += 1;
-        }
-        sock.write_all(&pkt(seq, &[0xfe, 0, 0, 0x02, 0])).unwrap();
-        seq += 1;
-        for r in rows {
-            sock.write_all(&pkt(seq, r)).unwrap();
-            seq += 1;
-        }
-        sock.write_all(&pkt(seq, &[0xfe, 0, 0, 0x02, 0])).unwrap();
-    }
-
-    /// Accept one client: greet it, admit its login, and answer its session setup.
-    pub(super) fn accept(listener: &std::net::TcpListener) -> std::net::TcpStream {
-        let (mut sock, _) = listener.accept().unwrap();
-        let caps: u32 = 0x0000_0200 | 0x0000_8000 | 0x0008_0000;
-        let mut greet = Vec::new();
-        greet.push(10);
-        greet.extend_from_slice(b"8.0.36\0");
-        greet.extend_from_slice(&1u32.to_le_bytes());
-        greet.extend_from_slice(&[1u8; 8]);
-        greet.push(0);
-        greet.extend_from_slice(&(caps as u16).to_le_bytes());
-        greet.push(45);
-        greet.extend_from_slice(&2u16.to_le_bytes());
-        greet.extend_from_slice(&((caps >> 16) as u16).to_le_bytes());
-        greet.push(21);
-        greet.extend_from_slice(&[0u8; 10]);
-        greet.extend_from_slice(&[2u8; 12]);
-        greet.push(0);
-        greet.extend_from_slice(b"mysql_native_password\0");
-        sock.write_all(&pkt(0, &greet)).unwrap();
-        let _ = read_pkt(&mut sock).unwrap();
-        sock.write_all(&pkt(2, &OK)).unwrap();
-        // INIT_BATCH
-        let _ = read_pkt(&mut sock).unwrap();
-        sock.write_all(&pkt(1, &OK)).unwrap();
-        sock
+    pub(super) fn send_result(
+        sock: &mut std::net::TcpStream,
+        cols: &[(u8, u16)],
+        rows: &[Vec<u8>],
+    ) {
+        crate::mock_mysql::write_result(sock, cols, rows).unwrap();
     }
 }
 
@@ -606,6 +530,8 @@ fn scan_reuses_verified_address_hashes_when_fetching_values() {
     use self::scripted::*;
     use std::io::Write;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    pub(super) use crate::mock_mysql::{accept, packet, read_packet, text_row, OK};
 
     let ns = [2u8; 16];
     let mut entries = vec![
@@ -630,14 +556,14 @@ fn scan_reuses_verified_address_hashes_when_fetching_values() {
         let mut sock = accept(&listener);
         // SET ISOLATION, START TRANSACTION
         for _ in 0..2 {
-            let _ = read_pkt(&mut sock).unwrap();
-            sock.write_all(&pkt(1, &OK)).unwrap();
+            let _ = read_packet(&mut sock).unwrap();
+            sock.write_all(&packet(1, &OK)).unwrap();
         }
         // generation lookup -> 0 rows
-        let _ = read_pkt(&mut sock).unwrap();
+        let _ = read_packet(&mut sock).unwrap();
         send_result(&mut sock, &[BLOB, BLOB], &[]);
         // scan_key_batch 1 lengths
-        let _ = read_pkt(&mut sock).unwrap();
+        let _ = read_packet(&mut sock).unwrap();
         let len_rows: Vec<Vec<u8>> = server_rows
             .iter()
             .map(|(h, k, v)| {
@@ -648,25 +574,25 @@ fn scan_reuses_verified_address_hashes_when_fetching_values() {
             .collect();
         send_result(&mut sock, &[BLOB, LONGLONG, LONGLONG], &len_rows);
         // scan_key_batch 1 keys
-        let _ = read_pkt(&mut sock).unwrap();
+        let _ = read_packet(&mut sock).unwrap();
         let key_rows: Vec<Vec<u8>> = server_rows
             .iter()
             .map(|(h, k, _)| text_row(&[Some(h.as_slice()), Some(k.as_slice())]))
             .collect();
         send_result(&mut sock, &[BLOB, BLOB], &key_rows);
         // scan_key_batch 2 lengths -> 0 rows
-        let _ = read_pkt(&mut sock).unwrap();
+        let _ = read_packet(&mut sock).unwrap();
         send_result(&mut sock, &[BLOB, LONGLONG, LONGLONG], &[]);
         // value fetch
-        let _ = read_pkt(&mut sock).unwrap();
+        let _ = read_packet(&mut sock).unwrap();
         let val_rows: Vec<Vec<u8>> = server_rows
             .iter()
             .map(|(_, k, v)| text_row(&[Some(k.as_slice()), Some(v.as_slice())]))
             .collect();
         send_result(&mut sock, &[BLOB, BLOB], &val_rows);
         // COMMIT
-        let _ = read_pkt(&mut sock).unwrap();
-        sock.write_all(&pkt(1, &OK)).unwrap();
+        let _ = read_packet(&mut sock).unwrap();
+        sock.write_all(&packet(1, &OK)).unwrap();
     });
 
     let opts = crate::opts::Opts::parse(&format!(
@@ -762,7 +688,7 @@ fn a_range_delete_sends_one_delete_per_key_batch() {
     let server = std::thread::spawn(move || {
         let mut sock = accept(&listener);
         // key batch 1: lengths, then keys
-        let _ = read_pkt(&mut sock).unwrap();
+        let _ = read_packet(&mut sock).unwrap();
         let len_rows: Vec<Vec<u8>> = server_rows
             .iter()
             .map(|(h, k)| {
@@ -771,7 +697,7 @@ fn a_range_delete_sends_one_delete_per_key_batch() {
             })
             .collect();
         send_result(&mut sock, &[BLOB, LONGLONG], &len_rows);
-        let _ = read_pkt(&mut sock).unwrap();
+        let _ = read_packet(&mut sock).unwrap();
         let key_rows: Vec<Vec<u8>> = server_rows
             .iter()
             .map(|(h, k)| text_row(&[Some(h.as_slice()), Some(k.as_slice())]))
@@ -780,14 +706,14 @@ fn a_range_delete_sends_one_delete_per_key_batch() {
         // every DELETE until key batch 2's lengths, which answer no rows
         let mut deletes = Vec::new();
         loop {
-            let (_, body) = read_pkt(&mut sock).unwrap();
+            let (_, body) = read_packet(&mut sock).unwrap();
             let text = String::from_utf8_lossy(&body[1..]).into_owned();
             if !text.starts_with("DELETE") {
                 send_result(&mut sock, &[BLOB, LONGLONG], &[]);
                 return deletes;
             }
             deletes.push(text);
-            sock.write_all(&pkt(1, &OK)).unwrap();
+            sock.write_all(&packet(1, &OK)).unwrap();
         }
     });
 

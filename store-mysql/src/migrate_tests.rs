@@ -658,11 +658,6 @@ fn verify_refuses_an_invented_or_a_dropped_row_and_rolls_back() {
 fn recreated_1_5_5_tables_are_quarantined_and_dropped_only_when_seed_only() {
     let Some(url) = server() else { return };
     let ddl = schema_fixtures::V1_0_6_SCHEMA;
-    // The later pre-release shapes are not this case's; the module is shared.
-    let _ = (
-        schema_fixtures::V6_PLANE_TABLES,
-        schema_fixtures::V10_SCHEMA,
-    );
     for (case, row, refused) in [
         ("seed", "INSERT INTO store_sequence (id, revision) VALUES (1, 0)", false),
         (
@@ -1308,55 +1303,14 @@ fn a_listed_session_escapes_the_servers_text() {
 
 #[test]
 fn pass_emit_refuses_oversized_row_exceeding_scan_reply_with_continuation() {
+    use crate::mock_mysql::{accept, read_packet};
     use busbar_plugin_sdk::secure::SecureVec;
     use busbar_plugin_sdk::typed::store::{self as wire, room};
-    use std::io::{Read, Write};
-
-    fn packet(seq: u8, payload: &[u8]) -> Vec<u8> {
-        let len = u32::try_from(payload.len()).unwrap().to_le_bytes();
-        let mut out = Vec::with_capacity(4 + payload.len());
-        out.extend_from_slice(&[len[0], len[1], len[2], seq]);
-        out.extend_from_slice(payload);
-        out
-    }
-
-    fn read_packet(stream: &mut std::net::TcpStream) -> Option<(u8, Vec<u8>)> {
-        let mut hdr = [0u8; 4];
-        stream.read_exact(&mut hdr).ok()?;
-        let len = usize::from(hdr[0]) | usize::from(hdr[1]) << 8 | usize::from(hdr[2]) << 16;
-        let mut body = vec![0u8; len];
-        stream.read_exact(&mut body).ok()?;
-        Some((hdr[3], body))
-    }
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let server = std::thread::spawn(move || {
-        let (mut sock, _) = listener.accept().unwrap();
-        let caps: u32 = 0x0000_0200 | 0x0000_8000 | 0x0008_0000;
-        let mut greet = Vec::new();
-        greet.push(10);
-        greet.extend_from_slice(b"8.0.36\0");
-        greet.extend_from_slice(&1u32.to_le_bytes());
-        greet.extend_from_slice(&[1u8; 8]);
-        greet.push(0);
-        greet.extend_from_slice(&(caps as u16).to_le_bytes());
-        greet.push(45);
-        greet.extend_from_slice(&2u16.to_le_bytes());
-        greet.extend_from_slice(&((caps >> 16) as u16).to_le_bytes());
-        greet.push(21);
-        greet.extend_from_slice(&[0u8; 10]);
-        greet.extend_from_slice(&[2u8; 12]);
-        greet.push(0);
-        greet.extend_from_slice(b"mysql_native_password\0");
-        sock.write_all(&packet(0, &greet)).unwrap();
-        let _ = read_packet(&mut sock).unwrap();
-        sock.write_all(&packet(2, &[0x00, 0, 0, 0x02, 0x00, 0, 0]))
-            .unwrap();
-        // INIT_BATCH
-        let _ = read_packet(&mut sock).unwrap();
-        sock.write_all(&packet(1, &[0x00, 0, 0, 0x02, 0x00, 0, 0]))
-            .unwrap();
+        let mut sock = accept(&listener);
         // No INSERT should arrive after write-pass refusal.
         assert!(
             read_packet(&mut sock).is_none(),
@@ -1439,66 +1393,13 @@ type Answer = (Vec<ReplyColumn>, Vec<Vec<Field>>);
 fn page_server(
     answer: impl Fn(&str) -> Answer + Send + 'static,
 ) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
-    use std::io::{Read, Write};
+    use crate::mock_mysql::{handshake, read_packet, text_row, write_result};
 
-    fn packet(seq: u8, payload: &[u8]) -> Vec<u8> {
-        let len = u32::try_from(payload.len()).unwrap().to_le_bytes();
-        let mut out = Vec::with_capacity(4 + payload.len());
-        out.extend_from_slice(&[len[0], len[1], len[2], seq]);
-        out.extend_from_slice(payload);
-        out
-    }
-    fn read_packet(stream: &mut std::net::TcpStream) -> Option<Vec<u8>> {
-        let mut hdr = [0u8; 4];
-        stream.read_exact(&mut hdr).ok()?;
-        let len = usize::from(hdr[0]) | usize::from(hdr[1]) << 8 | usize::from(hdr[2]) << 16;
-        let mut body = vec![0u8; len];
-        stream.read_exact(&mut body).ok()?;
-        Some(body)
-    }
-    fn field(out: &mut Vec<u8>, value: &Field) {
-        let Some(bytes) = value else {
-            out.push(0xfb);
-            return;
-        };
-        let n = bytes.len();
-        if n < 251 {
-            out.push(u8::try_from(n).unwrap());
-        } else if n < 1 << 16 {
-            out.push(0xfc);
-            out.extend_from_slice(&u16::try_from(n).unwrap().to_le_bytes());
-        } else {
-            out.push(0xfd);
-            out.extend_from_slice(&u32::try_from(n).unwrap().to_le_bytes()[..3]);
-        }
-        out.extend_from_slice(bytes);
-    }
-    fn column((ty, flags): ReplyColumn) -> Vec<u8> {
-        let [lo, hi] = flags.to_le_bytes();
-        vec![
-            3, b'd', b'e', b'f', 0, 0, 0, 0, 0, 0x0c, 63, 0, 0, 0, 0, 0, ty, lo, hi, 0, 0, 0,
-        ]
-    }
-    fn reply(sock: &mut std::net::TcpStream, (types, rows): Answer) -> std::io::Result<()> {
-        let mut seq = 1u8;
-        let mut send = |sock: &mut std::net::TcpStream, payload: &[u8]| {
-            let out = packet(seq, payload);
-            seq = seq.wrapping_add(1);
-            sock.write_all(&out)
-        };
-        send(sock, &[u8::try_from(types.len()).unwrap()])?;
-        for &ty in &types {
-            send(sock, &column(ty))?;
-        }
-        send(sock, &[0xfe, 0, 0, 0x02, 0])?;
-        for row in rows {
-            let mut out = Vec::new();
-            for value in &row {
-                field(&mut out, value);
-            }
-            send(sock, &out)?;
-        }
-        send(sock, &[0xfe, 0, 0, 0x02, 0])
+    fn reply(sock: &mut std::net::TcpStream, (columns, rows): Answer) -> std::io::Result<()> {
+        let rows = rows
+            .into_iter()
+            .map(|row| text_row(&row.iter().map(Option::as_deref).collect::<Vec<_>>()));
+        write_result(sock, &columns, rows)
     }
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1507,31 +1408,8 @@ fn page_server(
         let (mut sock, _) = listener.accept().unwrap();
         sock.set_read_timeout(Some(SOCKET_DEADLINE)).unwrap();
         sock.set_write_timeout(Some(SOCKET_DEADLINE)).unwrap();
-        let caps: u32 = 0x0000_0200 | 0x0000_8000 | 0x0008_0000;
-        let mut greet = Vec::new();
-        greet.push(10);
-        greet.extend_from_slice(b"8.0.36\0");
-        greet.extend_from_slice(&1u32.to_le_bytes());
-        greet.extend_from_slice(&[1u8; 8]);
-        greet.push(0);
-        greet.extend_from_slice(&(caps as u16).to_le_bytes());
-        greet.push(45);
-        greet.extend_from_slice(&2u16.to_le_bytes());
-        greet.extend_from_slice(&((caps >> 16) as u16).to_le_bytes());
-        greet.push(21);
-        greet.extend_from_slice(&[0u8; 10]);
-        greet.extend_from_slice(&[2u8; 12]);
-        greet.push(0);
-        greet.extend_from_slice(b"mysql_native_password\0");
-        sock.write_all(&packet(0, &greet)).unwrap();
-        let _ = read_packet(&mut sock).unwrap();
-        sock.write_all(&packet(2, &[0x00, 0, 0, 0x02, 0x00, 0, 0]))
-            .unwrap();
-        // INIT_BATCH
-        let _ = read_packet(&mut sock).unwrap();
-        sock.write_all(&packet(1, &[0x00, 0, 0, 0x02, 0x00, 0, 0]))
-            .unwrap();
-        while let Some(command) = read_packet(&mut sock) {
+        handshake(&mut sock);
+        while let Some((_, command)) = read_packet(&mut sock) {
             if command.first() != Some(&0x03) {
                 return;
             }
