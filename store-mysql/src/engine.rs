@@ -15,7 +15,7 @@
 //! `GENERATION_NS`, written only here and never by a mutation. A `scan` is one consistent-snapshot read-only
 //! transaction, so its generation and its rows agree.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use busbar_plugin_sdk::fail::{failed, refused, Fail};
 use busbar_plugin_sdk::secure::SecureVec;
@@ -58,12 +58,17 @@ const READ_VALUES: &str =
 const SCAN_VALUES: &str =
     "SELECT raw_key,value FROM busbar_v4_records WHERE namespace=? AND address_hash IN (";
 const PUT: &str = "INSERT INTO busbar_v4_records(namespace,address_hash,raw_key,value) VALUES(?,?,?,?) ON DUPLICATE KEY UPDATE value=VALUES(value)";
+const PUT_ROWS_HEAD: &str =
+    "INSERT INTO busbar_v4_records(namespace,address_hash,raw_key,value) VALUES";
+const PUT_ROWS_TAIL: &str = " ON DUPLICATE KEY UPDATE value=VALUES(value)";
 const DELETE: &str = "DELETE FROM busbar_v4_records WHERE namespace=? AND address_hash=?";
 const DELETE_IN: &str = "DELETE FROM busbar_v4_records WHERE namespace=? AND address_hash IN (";
 const SLOT_FIRST_USE: &str =
     "INSERT INTO busbar_v4_slots VALUES(?,?,0,REPEAT(0x00,32),0,0) ON DUPLICATE KEY UPDATE seq=seq";
 const SLOT_LOCK: &str =
     "SELECT seq,fp,verdict,observed FROM busbar_v4_slots WHERE writer=? AND slot=? FOR UPDATE";
+const SLOT_READ: &str =
+    "SELECT seq,fp,verdict,observed FROM busbar_v4_slots WHERE writer=? AND slot=? LOCK IN SHARE MODE";
 const SLOT_RECORD: &str =
     "UPDATE busbar_v4_slots SET seq=?,fp=?,verdict=?,observed=CAST(? AS CHAR CHARACTER SET ascii) WHERE writer=? AND slot=?";
 const SLOT_CLOSE: &str = "DELETE FROM busbar_v4_slots WHERE writer=?";
@@ -370,7 +375,7 @@ fn advance(cursor: &mut Option<Vec<u8>>, digest: Vec<u8>) -> Result<()> {
 }
 
 /// M1 step 0: take each namespace's lock row, in the order given (byte order, each once).
-async fn lock_namespaces(conn: &mut Conn, order: &[([u8; 16], bool)]) -> Result<()> {
+async fn lock_namespaces(conn: &mut Conn, order: &[([u8; 16], bool)], cut: &mut Cut) -> Result<()> {
     for (ns, exclusive) in order {
         let taken = if *exclusive {
             false
@@ -382,6 +387,7 @@ async fn lock_namespaces(conn: &mut Conn, order: &[([u8; 16], bool)]) -> Result<
             held.is_some()
         };
         if !taken {
+            cut.at()?;
             conn.exec_drop(LOCK_X, (ns.as_slice(),)).await.map_err(db)?;
         }
     }
@@ -489,36 +495,65 @@ fn delete_range_params(
     Params::Positional(values)
 }
 
-fn scan_statement(cols: &str, has_after: bool, has_cursor: bool, rows: usize) -> String {
+fn prefix_upper(prefix: &[u8]) -> Option<Vec<u8>> {
+    let pos = prefix.iter().rposition(|&b| b < u8::MAX)?;
+    let mut upper = prefix[..=pos].to_vec();
+    upper[pos] += 1;
+    Some(upper)
+}
+
+fn head_statement(cols: &str, op: &str, has_upper: bool, rows: usize) -> String {
     use std::fmt::Write as _;
-    let mut sql =
-        format!("SELECT {cols} FROM busbar_v4_records WHERE namespace=? AND LEFT(raw_key,?)=?");
-    if has_after {
-        sql.push_str(" AND raw_key>?");
+    let mut sql = format!(
+        "SELECT {cols} FROM busbar_v4_records FORCE INDEX (idx_key_head) WHERE namespace=? AND key_head{op}?"
+    );
+    if has_upper {
+        sql.push_str(" AND key_head<?");
     }
-    if has_cursor {
-        sql.push_str(" AND address_hash>?");
-    }
-    let _ = write!(sql, " ORDER BY address_hash LIMIT {rows:03}");
+    let _ = write!(sql, " ORDER BY key_head,address_hash LIMIT {rows:03}");
     sql
 }
 
-fn scan_batch_params(
+fn head_batch_params(namespace: &[u8; 16], head_bound: &[u8], upper_head: Option<&[u8]>) -> Params {
+    let mut values = Vec::with_capacity(2 + usize::from(upper_head.is_some()));
+    values.push(Value::Bytes(namespace.to_vec()));
+    values.push(Value::Bytes(head_bound.to_vec()));
+    if let Some(upper) = upper_head {
+        values.push(Value::Bytes(upper.to_vec()));
+    }
+    Params::Positional(values)
+}
+
+fn bucket_statement(cols: &str, op: Option<&str>, has_upper: bool, rows: usize) -> String {
+    use std::fmt::Write as _;
+    let mut sql = format!(
+        "SELECT {cols} FROM busbar_v4_records FORCE INDEX (idx_key_head) WHERE namespace=? AND key_head=?"
+    );
+    if let Some(op) = op {
+        let _ = write!(sql, " AND raw_key{op}?");
+    }
+    if has_upper {
+        sql.push_str(" AND raw_key<?");
+    }
+    let _ = write!(sql, " ORDER BY raw_key LIMIT {rows:03}");
+    sql
+}
+
+fn bucket_params(
     namespace: &[u8; 16],
-    prefix: &[u8],
-    after: Option<&[u8]>,
-    cursor: Option<&[u8]>,
+    bucket_head: &[u8],
+    lower_raw: Option<&[u8]>,
+    upper_raw: Option<&[u8]>,
 ) -> Params {
     let mut values =
-        Vec::with_capacity(3 + usize::from(after.is_some()) + usize::from(cursor.is_some()));
+        Vec::with_capacity(2 + usize::from(lower_raw.is_some()) + usize::from(upper_raw.is_some()));
     values.push(Value::Bytes(namespace.to_vec()));
-    values.push(Value::UInt(prefix.len() as u64));
-    values.push(Value::Bytes(prefix.to_vec()));
-    if let Some(after) = after {
-        values.push(Value::Bytes(after.to_vec()));
+    values.push(Value::Bytes(bucket_head.to_vec()));
+    if let Some(lower) = lower_raw {
+        values.push(Value::Bytes(lower.to_vec()));
     }
-    if let Some(cursor) = cursor {
-        values.push(Value::Bytes(cursor.to_vec()));
+    if let Some(upper) = upper_raw {
+        values.push(Value::Bytes(upper.to_vec()));
     }
     Params::Positional(values)
 }
@@ -629,7 +664,8 @@ pub(crate) async fn read(
     .map_err(|_| limit())?;
     conn.query_drop(READ_COMMITTED).await.map_err(db)?;
     let mut tx = conn.start_transaction().await.map_err(db)?;
-    lock_namespaces(&mut tx, &order).await?;
+    let mut cut = Cut::none();
+    lock_namespaces(&mut tx, &order, &mut cut).await?;
     // The answer's size is accounted as the ABI frames it, READ_DONE included.
     let mut values = Some(Retained {
         used: room(std::mem::size_of::<wire::ReadDone>()),
@@ -739,7 +775,7 @@ async fn verify_stored_keys(
     ns: &[u8; 16],
     hashes: &[[u8; 32]],
     key_lengths: &[usize],
-    check: impl Fn(&[u8], &[u8]) -> Result<()>,
+    mut check: impl FnMut(&[u8], &[u8]) -> Result<()>,
     expected_lengths: Option<&[(Vec<u8>, u64, u64)]>,
 ) -> Result<()> {
     let max_hashes = hash_batch_rows(READ_KEYS, VALUE_BATCH, conn.request_limit())?;
@@ -747,6 +783,7 @@ async fn verify_stored_keys(
     while at < hashes.len() {
         let end = value_batch_end_iter(key_lengths[at..].iter().map(|&kl| (kl, 0)), at, max_hashes);
         let chunk = &hashes[at..end];
+        let chunk_start = at;
         at = end;
         let mut params = Vec::with_capacity(1 + chunk.len());
         params.push(Value::Bytes(ns.to_vec()));
@@ -758,18 +795,27 @@ async fn verify_stored_keys(
             )
             .await
             .map_err(db)?;
+        let mut seen = vec![false; chunk.len()];
         for (hash, stored) in rows {
             let stored: SecureVec = stored.into();
+            let pos = chunk
+                .iter()
+                .position(|h| h.as_slice() == hash.as_slice())
+                .ok_or_else(corrupt)?;
+            if seen[pos] {
+                return Err(corrupt());
+            }
+            seen[pos] = true;
             if let Some(lengths) = expected_lengths {
-                let (_, exp_key_len, _) = lengths
-                    .iter()
-                    .find(|(h, ..)| h.as_slice() == hash.as_slice())
-                    .ok_or_else(corrupt)?;
+                let (_, exp_key_len, _) = lengths.get(chunk_start + pos).ok_or_else(corrupt)?;
                 if stored.len() as u64 != *exp_key_len {
                     return Err(corrupt());
                 }
             }
             check(&hash, stored.as_slice())?;
+        }
+        if expected_lengths.is_some() && seen.into_iter().any(|ok| !ok) {
+            return Err(corrupt());
         }
     }
     Ok(())
@@ -789,30 +835,37 @@ async fn read_batch(
     }
     struct NsGroup {
         ns: [u8; 16],
-        members: Vec<usize>,
-        unique_hashes: Vec<[u8; 32]>,
+        by_hash: BTreeMap<[u8; 32], Vec<usize>>,
         lengths: Vec<(Vec<u8>, u64, u64)>,
     }
-    let mut groups: Vec<NsGroup> = Vec::new();
+    let mut by_ns: BTreeMap<[u8; 16], BTreeMap<[u8; 32], Vec<usize>>> = BTreeMap::new();
     for (idx, (ns, _)) in addresses.iter().enumerate() {
-        let group = if let Some(g) = groups.iter_mut().find(|g| g.ns == *ns) {
-            g
-        } else {
-            groups.push(NsGroup {
-                ns: *ns,
-                members: Vec::new(),
-                unique_hashes: Vec::new(),
-                lengths: Vec::new(),
-            });
-            groups.last_mut().ok_or_else(corrupt)?
-        };
-        group.members.push(idx);
-        if !group.unique_hashes.contains(&hashes[idx]) {
-            group.unique_hashes.push(hashes[idx]);
-        }
+        by_ns
+            .entry(*ns)
+            .or_default()
+            .entry(hashes[idx])
+            .or_default()
+            .push(idx);
     }
-    for group in &mut groups {
-        group.lengths = fetch_read_lengths(conn, &group.ns, &group.unique_hashes).await?;
+    let mut groups = Vec::with_capacity(by_ns.len());
+    for (ns, by_hash) in by_ns {
+        let unique_hashes: Vec<[u8; 32]> = by_hash.keys().copied().collect();
+        let lengths = fetch_read_lengths(conn, &ns, &unique_hashes).await?;
+        let mut seen_lengths = vec![false; unique_hashes.len()];
+        for (h, ..) in &lengths {
+            let pos = unique_hashes
+                .binary_search_by(|cand| cand.as_slice().cmp(h.as_slice()))
+                .map_err(|_| corrupt())?;
+            if seen_lengths[pos] {
+                return Err(corrupt());
+            }
+            seen_lengths[pos] = true;
+        }
+        groups.push(NsGroup {
+            ns,
+            by_hash,
+            lengths,
+        });
     }
     // Account probed reply sizes in request order (counting duplicates) before fetching any value.
     if let Some(state) = retained.as_mut() {
@@ -863,10 +916,10 @@ async fn read_batch(
                 &present_hashes,
                 &key_lens,
                 |hash, stored| {
-                    for &member in &group.members {
-                        if hashes[member].as_slice() == hash
-                            && stored != addresses[member].1.as_slice()
-                        {
+                    let hash_arr: [u8; 32] = hash.try_into().map_err(|_| corrupt())?;
+                    let members = group.by_hash.get(&hash_arr).ok_or_else(corrupt)?;
+                    for &member in members {
+                        if stored != addresses[member].1.as_slice() {
                             return Err(corrupt());
                         }
                     }
@@ -907,20 +960,25 @@ async fn read_batch(
                 )
                 .await
                 .map_err(db)?;
+            let mut seen = vec![false; chunk.len()];
             for (hash, stored, value) in rows {
                 let (stored, value) = adopt_row(stored, value);
-                let (_, exp_key_len, exp_val_len) = chunk
+                let pos = chunk
                     .iter()
-                    .find(|(h, ..)| h.as_slice() == hash.as_slice())
+                    .position(|(h, ..)| h.as_slice() == hash.as_slice())
                     .ok_or_else(corrupt)?;
+                if seen[pos] {
+                    return Err(corrupt());
+                }
+                seen[pos] = true;
+                let (_, exp_key_len, exp_val_len) = &chunk[pos];
                 if stored.len() as u64 != *exp_key_len || value.len() as u64 != *exp_val_len {
                     return Err(corrupt());
                 }
+                let hash_arr: [u8; 32] = hash.as_slice().try_into().map_err(|_| corrupt())?;
+                let members = group.by_hash.get(&hash_arr).ok_or_else(corrupt)?;
                 let mut last_member = None;
-                for &member in &group.members {
-                    if hashes[member].as_slice() != hash.as_slice() {
-                        continue;
-                    }
+                for &member in members {
                     if stored.as_slice() != addresses[member].1.as_slice() {
                         return Err(corrupt());
                     }
@@ -931,6 +989,9 @@ async fn read_batch(
                 if let Some(last) = last_member {
                     found[last] = Some(value);
                 }
+            }
+            if seen.into_iter().any(|ok| !ok) {
+                return Err(corrupt());
             }
         }
     }
@@ -1005,6 +1066,7 @@ impl PartialEq<Vec<u8>> for Key {
     }
 }
 
+#[cfg(test)]
 struct Selection {
     keys: BTreeMap<Key, ([u8; 32], u64)>,
     bytes: u64,
@@ -1013,6 +1075,7 @@ struct Selection {
     cutoff: Option<Key>,
 }
 
+#[cfg(test)]
 impl Selection {
     fn new() -> Self {
         Self {
@@ -1023,7 +1086,6 @@ impl Selection {
             cutoff: None,
         }
     }
-    #[cfg(test)]
     fn insert(&mut self, key: impl Into<SecureVec>, value_len: u64, req: &ScanReq) -> Result<()> {
         self.insert_verified(key, [0; 32], value_len, req)
     }
@@ -1122,55 +1184,6 @@ pub(crate) fn scan_row_fits(key_len: usize, value_len: usize) -> bool {
     scan_reply_fits(done, row_size(payload), next as u64, REPLY_BYTES as u64)
 }
 
-/// Fetch key lengths and value lengths before asking the driver to retain any large cells.
-async fn scan_key_batch(
-    conn: &mut Conn,
-    namespace: &[u8; 16],
-    prefix: &[u8],
-    after: Option<&[u8]>,
-    cursor: Option<&[u8]>,
-) -> Result<Vec<(Vec<u8>, SecureVec, u64)>> {
-    let has_after = after.is_some();
-    let has_cursor = cursor.is_some();
-    let lengths: Vec<(Vec<u8>, u64, u64)> = conn
-        .exec(
-            scan_statement(
-                "address_hash,OCTET_LENGTH(raw_key),OCTET_LENGTH(value)",
-                has_after,
-                has_cursor,
-                FETCH_ROWS,
-            ),
-            scan_batch_params(namespace, prefix, after, cursor),
-        )
-        .await
-        .map_err(db)?;
-    for (_, key_len, value_len) in &lengths {
-        check_blob_length(*key_len)?;
-        check_blob_length(*value_len)?;
-    }
-    let fetch = batch_fetch_count(&lengths);
-    if fetch == 0 {
-        return Ok(Vec::new());
-    }
-    let rows: Vec<(Vec<u8>, SecureBytes)> = conn
-        .exec(
-            scan_statement("address_hash,raw_key", has_after, has_cursor, fetch),
-            scan_batch_params(namespace, prefix, after, cursor),
-        )
-        .await
-        .map_err(db)?;
-    let rows: Vec<(Vec<u8>, SecureVec)> = rows
-        .into_iter()
-        .map(|(digest, key)| (digest, key.into()))
-        .collect();
-    keys_answer_lengths(&rows, &lengths, fetch)?;
-    Ok(rows
-        .into_iter()
-        .zip(lengths)
-        .map(|((digest, key), (_, _, value_len))| (digest, key, value_len))
-        .collect())
-}
-
 fn value_batch_end_iter(
     entries: impl Iterator<Item = (usize, u64)>,
     start: usize,
@@ -1201,10 +1214,262 @@ fn value_batch_end<K: AsRef<[u8]>>(keys: &[(K, u64)], start: usize) -> usize {
     )
 }
 
+/// Whether a single `(key, value)` row fits in a single-row `read` reply.
+pub(crate) fn read_entry_fits(value_len: usize) -> bool {
+    let done = room(std::mem::size_of::<wire::ReadDone>());
+    read_entry_framed_size(Some(value_len as u64))
+        .and_then(|entry| done.checked_add(entry))
+        .is_some_and(|total| total <= REPLY_BYTES)
+}
+
+/// Whether a single `(key, value)` row is readable by both `read` and `scan` within `REPLY_BYTES`.
+pub(crate) fn record_fits(key_len: usize, value_len: usize) -> bool {
+    scan_row_fits(key_len, value_len) && read_entry_fits(value_len)
+}
+
+struct PageCollector {
+    keys: Vec<(Key, ([u8; 32], u64))>,
+    bytes: u64,
+    encoded: u64,
+    more: bool,
+    done_size: u64,
+}
+
+impl PageCollector {
+    fn new() -> Self {
+        Self {
+            keys: Vec::new(),
+            bytes: 0,
+            encoded: 0,
+            more: false,
+            done_size: room(std::mem::size_of::<wire::ScanDone>()) as u64,
+        }
+    }
+
+    /// Push one key in strict binary lexicographic order. Returns `Ok(false)` once a spillover
+    /// row establishes `more = true` so the caller can stop scanning immediately.
+    fn push(
+        &mut self,
+        key: SecureVec,
+        hash: [u8; 32],
+        value_len: u64,
+        req: &ScanReq,
+    ) -> Result<bool> {
+        check_blob_length(key.len() as u64)?;
+        check_blob_length(value_len)?;
+        if !key.starts_with(&req.prefix)
+            || req
+                .after
+                .as_deref()
+                .is_some_and(|after| key.as_slice() <= after)
+        {
+            return Err(corrupt());
+        }
+        if self
+            .keys
+            .last()
+            .is_some_and(|(prev, _)| prev.0.as_slice() >= key.as_slice())
+        {
+            return Err(corrupt());
+        }
+        let payload = (key.len() as u64)
+            .checked_add(value_len)
+            .ok_or_else(limit)?;
+        let row_enc = row_size(payload);
+        if self.keys.is_empty() {
+            if payload > req.max_bytes as u64 {
+                return Err(invalid(
+                    "one row is larger than the scan's max_bytes, so no page can hold it",
+                ));
+            }
+            if req.max_rows == 0 {
+                self.more = true;
+                return Ok(false);
+            }
+            if !scan_reply_fits(self.done_size, row_enc, 0, REPLY_BYTES as u64) {
+                return Err(limit());
+            }
+            self.keys.push((Key(key), (hash, value_len)));
+            self.bytes = payload;
+            self.encoded = row_enc;
+            return Ok(true);
+        }
+        let next_bytes = self.bytes.checked_add(payload).ok_or_else(limit)?;
+        let next_encoded = self.encoded.checked_add(row_enc).ok_or_else(limit)?;
+        if self.keys.len() < req.max_rows
+            && next_bytes <= req.max_bytes as u64
+            && scan_reply_fits(self.done_size, next_encoded, 0, REPLY_BYTES as u64)
+        {
+            self.keys.push((Key(key), (hash, value_len)));
+            self.bytes = next_bytes;
+            self.encoded = next_encoded;
+            return Ok(true);
+        }
+        self.more = true;
+        while let Some((last_key, (_, last_vlen))) = self.keys.last() {
+            let next_rec = room(last_key.len()) as u64;
+            if scan_reply_fits(self.done_size, self.encoded, next_rec, REPLY_BYTES as u64) {
+                break;
+            }
+            if self.keys.len() == 1 {
+                return Err(limit());
+            }
+            let last_payload = (last_key.len() as u64)
+                .checked_add(*last_vlen)
+                .ok_or_else(corrupt)?;
+            self.bytes = self.bytes.checked_sub(last_payload).ok_or_else(corrupt)?;
+            self.encoded = self
+                .encoded
+                .checked_sub(row_size(last_payload))
+                .ok_or_else(corrupt)?;
+            self.keys.pop();
+        }
+        Ok(false)
+    }
+}
+
+/// Fetch and hash-verify raw keys for a chunk of `idx_key_head` rows whose `key_head.len() < KEY_HEAD_LEN`.
+async fn fetch_short_head_keys(
+    conn: &mut Conn,
+    crypto: &dyn Crypto,
+    namespace: &[u8; 16],
+    entries: &[([u8; 32], Vec<u8>, u64, u64)],
+) -> Result<Vec<([u8; 32], SecureVec, u64)>> {
+    let max_hashes = hash_batch_rows(READ_KEYS, VALUE_BATCH, conn.request_limit())?;
+    let mut out = Vec::with_capacity(entries.len());
+    let mut at = 0;
+    while at < entries.len() {
+        let end = value_batch_end_iter(
+            entries[at..]
+                .iter()
+                .map(|(_, _, kl, _)| (usize::try_from(*kl).unwrap_or(usize::MAX), 0)),
+            at,
+            max_hashes,
+        );
+        let chunk = &entries[at..end];
+        at = end;
+        let mut params = Vec::with_capacity(1 + chunk.len());
+        params.push(Value::Bytes(namespace.to_vec()));
+        params.extend(chunk.iter().map(|(h, ..)| Value::Bytes(h.to_vec())));
+        let rows: Vec<(Vec<u8>, SecureBytes)> = conn
+            .exec(
+                in_statement(READ_KEYS, chunk.len()),
+                Params::Positional(params),
+            )
+            .await
+            .map_err(db)?;
+        let mut ordered: Vec<Option<SecureVec>> = Vec::with_capacity(chunk.len());
+        ordered.resize_with(chunk.len(), || None);
+        for (hash, stored) in rows {
+            let stored: SecureVec = stored.into();
+            let pos = chunk
+                .iter()
+                .position(|(h, ..)| h.as_slice() == hash.as_slice())
+                .ok_or_else(corrupt)?;
+            if ordered[pos].is_some() {
+                return Err(corrupt());
+            }
+            let (exp_hash, exp_head, exp_key_len, _) = &chunk[pos];
+            if stored.len() as u64 != *exp_key_len
+                || stored.as_slice() != exp_head.as_slice()
+                || check_key(crypto, namespace, exp_hash, &stored)? != *exp_hash
+            {
+                return Err(corrupt());
+            }
+            ordered[pos] = Some(stored);
+        }
+        for ((digest, _, _, value_len), maybe_key) in chunk.iter().zip(ordered) {
+            let key = maybe_key.ok_or_else(corrupt)?;
+            out.push((*digest, key, *value_len));
+        }
+    }
+    Ok(out)
+}
+
+struct BucketBounds<'a> {
+    head: &'a [u8],
+    initial_lower: Option<(&'a [u8], bool)>,
+    upper_raw: Option<&'a [u8]>,
+}
+
+/// Drain a single `key_head` bucket (`len == KEY_HEAD_LEN`) in exact `ORDER BY raw_key`.
+async fn scan_bucket(
+    conn: &mut Conn,
+    crypto: &dyn Crypto,
+    req: &ScanReq,
+    bounds: BucketBounds<'_>,
+    page: &mut PageCollector,
+) -> Result<bool> {
+    let mut lower = bounds.initial_lower.map(|(k, strict)| (k.to_vec(), strict));
+    loop {
+        let op = lower
+            .as_ref()
+            .map(|(_, strict)| if *strict { ">" } else { ">=" });
+        let lower_bytes = lower.as_ref().map(|(k, _)| k.as_slice());
+        let lengths: Vec<(Vec<u8>, u64, u64)> = conn
+            .exec(
+                bucket_statement(
+                    "address_hash,OCTET_LENGTH(raw_key),OCTET_LENGTH(value)",
+                    op,
+                    bounds.upper_raw.is_some(),
+                    FETCH_ROWS,
+                ),
+                bucket_params(&req.namespace, bounds.head, lower_bytes, bounds.upper_raw),
+            )
+            .await
+            .map_err(db)?;
+        for (_, key_len, value_len) in &lengths {
+            check_blob_length(*key_len)?;
+            check_blob_length(*value_len)?;
+        }
+        let fetch = batch_fetch_count(&lengths);
+        if fetch == 0 {
+            return Ok(true);
+        }
+        let rows: Vec<(Vec<u8>, SecureBytes)> = conn
+            .exec(
+                bucket_statement(
+                    "address_hash,raw_key",
+                    op,
+                    bounds.upper_raw.is_some(),
+                    fetch,
+                ),
+                bucket_params(&req.namespace, bounds.head, lower_bytes, bounds.upper_raw),
+            )
+            .await
+            .map_err(db)?;
+        let rows: Vec<(Vec<u8>, SecureVec)> = rows
+            .into_iter()
+            .map(|(digest, key)| (digest, key.into()))
+            .collect();
+        keys_answer_lengths(&rows, &lengths, fetch)?;
+        let mut last_key: Option<Vec<u8>> = None;
+        for ((digest, key), (_, _, value_len)) in rows.into_iter().zip(&lengths[..fetch]) {
+            let hash = check_key(crypto, &req.namespace, &digest, &key)?;
+            if crate::schema::key_head(&key) != bounds.head {
+                return Err(corrupt());
+            }
+            if let Some(prev) = &last_key {
+                if key.as_slice() <= prev.as_slice() {
+                    return Err(corrupt());
+                }
+            }
+            last_key = Some(key.as_slice().to_vec());
+            if !page.push(key, hash, *value_len, req)? {
+                return Ok(false);
+            }
+        }
+        if lengths.len() < FETCH_ROWS && fetch == lengths.len() {
+            return Ok(true);
+        }
+        lower = last_key.map(|k| (k, true));
+    }
+}
+
 /// `scan`: SCAN_DONE, ROW* (at most `max_rows`, at most `max_bytes` of key plus value), NEXT when more remain.
 ///
-/// The hash index is independent of raw-key order: the page is chosen by visiting the whole namespace in one
-/// snapshot and retaining the lowest prefix bounded by both page bytes and ABI record bytes.
+/// Uses the `idx_key_head (namespace, key_head, address_hash)` index for `O(page_size)` indexed pagination in
+/// exact binary lexicographic order while verifying each row's raw-key SHA-256 hash.
 pub(crate) async fn scan(
     conn: &mut Conn,
     crypto: &dyn Crypto,
@@ -1224,54 +1489,136 @@ pub(crate) async fn scan(
         })?;
         return Ok(());
     }
-    let mut selected = Selection::new();
-    let mut cursor: Option<Vec<u8>> = None;
-    loop {
-        let batch = scan_key_batch(
-            &mut tx,
-            &req.namespace,
-            &req.prefix,
-            req.after.as_deref(),
-            cursor.as_deref(),
-        )
-        .await?;
-        if batch.is_empty() {
-            break;
+    let mut page_sel = PageCollector::new();
+    let upper_raw = prefix_upper(&req.prefix);
+    let after_past_prefix = req
+        .after
+        .as_deref()
+        .is_some_and(|a| upper_raw.as_deref().is_some_and(|u| a >= u));
+    if !after_past_prefix {
+        let (start_raw, start_strict) = match req.after.as_deref() {
+            Some(a) if a >= req.prefix.as_slice() => (a, true),
+            _ => (req.prefix.as_slice(), false),
+        };
+        let upper_head = prefix_upper(crate::schema::key_head(&req.prefix));
+        let mut head_cursor: (Vec<u8>, bool);
+        let mut keep_going = true;
+        if start_raw.len() >= crate::schema::KEY_HEAD_LEN {
+            let bucket_head = crate::schema::key_head(start_raw);
+            keep_going = scan_bucket(
+                &mut tx,
+                crypto,
+                req,
+                BucketBounds {
+                    head: bucket_head,
+                    initial_lower: Some((start_raw, start_strict)),
+                    upper_raw: upper_raw.as_deref(),
+                },
+                &mut page_sel,
+            )
+            .await?;
+            head_cursor = (bucket_head.to_vec(), true);
+        } else {
+            head_cursor = (start_raw.to_vec(), start_strict);
         }
-        for (digest, key, value_len) in batch {
-            let hash = check_key(crypto, &req.namespace, &digest, &key)?;
-            selected.insert_verified(key, hash, value_len, req)?;
-            advance(&mut cursor, digest)?;
+        'scan: loop {
+            if !keep_going {
+                break;
+            }
+            let op = if head_cursor.1 { ">" } else { ">=" };
+            let raw_rows: Vec<(Vec<u8>, Vec<u8>, u64, u64)> = tx
+                .exec(
+                    head_statement(
+                        "address_hash,key_head,OCTET_LENGTH(raw_key),OCTET_LENGTH(value)",
+                        op,
+                        upper_head.is_some(),
+                        FETCH_ROWS,
+                    ),
+                    head_batch_params(&req.namespace, &head_cursor.0, upper_head.as_deref()),
+                )
+                .await
+                .map_err(db)?;
+            if raw_rows.is_empty() {
+                break;
+            }
+            let raw_len = raw_rows.len();
+            let mut entries = Vec::with_capacity(raw_len);
+            for (digest, head, key_len, value_len) in raw_rows {
+                check_blob_length(key_len)?;
+                check_blob_length(value_len)?;
+                let digest_arr: [u8; 32] = digest.as_slice().try_into().map_err(|_| corrupt())?;
+                if head.len() > crate::schema::KEY_HEAD_LEN
+                    || (head_cursor.1 && head.as_slice() <= head_cursor.0.as_slice())
+                    || (!head_cursor.1 && head.as_slice() < head_cursor.0.as_slice())
+                {
+                    return Err(corrupt());
+                }
+                entries.push((digest_arr, head, key_len, value_len));
+            }
+            let mut idx = 0;
+            while idx < entries.len() {
+                if entries[idx].1.len() < crate::schema::KEY_HEAD_LEN {
+                    let start = idx;
+                    while idx < entries.len() && entries[idx].1.len() < crate::schema::KEY_HEAD_LEN
+                    {
+                        if idx > start && entries[idx].1 <= entries[idx - 1].1 {
+                            return Err(corrupt());
+                        }
+                        idx += 1;
+                    }
+                    // Fetch and verify only up to remaining page slots + 1 overflow witness.
+                    let mut sub_at = start;
+                    while sub_at < idx {
+                        let remain = req
+                            .max_rows
+                            .saturating_sub(page_sel.keys.len())
+                            .saturating_add(1);
+                        let sub_end = (sub_at + remain.min(VALUE_BATCH)).min(idx);
+                        let checked = fetch_short_head_keys(
+                            &mut tx,
+                            crypto,
+                            &req.namespace,
+                            &entries[sub_at..sub_end],
+                        )
+                        .await?;
+                        for (digest, key, value_len) in checked {
+                            if !page_sel.push(key, digest, value_len, req)? {
+                                break 'scan;
+                            }
+                        }
+                        sub_at = sub_end;
+                    }
+                    head_cursor = (entries[idx - 1].1.clone(), true);
+                } else {
+                    let bucket_head = entries[idx].1.clone();
+                    if !scan_bucket(
+                        &mut tx,
+                        crypto,
+                        req,
+                        BucketBounds {
+                            head: &bucket_head,
+                            initial_lower: None,
+                            upper_raw: upper_raw.as_deref(),
+                        },
+                        &mut page_sel,
+                    )
+                    .await?
+                    {
+                        break 'scan;
+                    }
+                    head_cursor = (bucket_head.clone(), true);
+                    while idx < entries.len() && entries[idx].1 == bucket_head {
+                        idx += 1;
+                    }
+                }
+            }
+            if raw_len < FETCH_ROWS {
+                break;
+            }
         }
     }
-    let mut more = selected.more;
-    let mut keys: Vec<(Key, ([u8; 32], u64))> = selected.keys.into_iter().collect();
-    if keys.first().is_some_and(|(key, (_, value_len))| {
-        (key.len() as u64)
-            .checked_add(*value_len)
-            .is_none_or(|size| size > req.max_bytes as u64)
-    }) {
-        return Err(invalid(
-            "one row is larger than the scan's max_bytes, so no page can hold it",
-        ));
-    }
-    let done_size = room(std::mem::size_of::<wire::ScanDone>()) as u64;
-    let mut encoded = selected.encoded;
-    while let Some((key, (_, value_len))) = keys.last() {
-        let next = if more { room(key.len()) as u64 } else { 0 };
-        if scan_reply_fits(done_size, encoded, next, REPLY_BYTES as u64) {
-            break;
-        }
-        if keys.len() == 1 {
-            return Err(limit());
-        }
-        let payload = (key.len() as u64)
-            .checked_add(*value_len)
-            .ok_or_else(corrupt)?;
-        encoded = encoded.checked_sub(row_size(payload)).ok_or_else(corrupt)?;
-        keys.pop();
-        more = true;
-    }
+    let mut more = page_sel.more;
+    let keys = page_sel.keys;
     let fetch = keys.len();
     let mut page: Vec<(SecureVec, SecureVec)> = Vec::new();
     page.try_reserve_exact(fetch).map_err(|_| limit())?;
@@ -1335,11 +1682,7 @@ pub(crate) async fn scan(
     Ok(())
 }
 
-async fn lock_slot(conn: &mut Conn, writer: &[u8; 16], index: u32) -> Result<Option<SlotRow>> {
-    let row: Option<(u64, Vec<u8>, u8, i64)> = conn
-        .exec_first(SLOT_LOCK, (writer.as_slice(), index))
-        .await
-        .map_err(db)?;
+fn parse_slot_row(row: Option<(u64, Vec<u8>, u8, i64)>) -> Result<Option<SlotRow>> {
     // A seq-0 first-use placeholder has no verdict and reads as a never-used slot; a corrupt row is never
     // treated as absent.
     row.map(|(seq, fp, verdict, observed)| {
@@ -1355,6 +1698,26 @@ async fn lock_slot(conn: &mut Conn, writer: &[u8; 16], index: u32) -> Result<Opt
     })
     .transpose()
     .map(Option::flatten)
+}
+
+async fn lock_slot(conn: &mut Conn, writer: &[u8; 16], index: u32) -> Result<Option<SlotRow>> {
+    let row: Option<(u64, Vec<u8>, u8, i64)> = conn
+        .exec_first(SLOT_LOCK, (writer.as_slice(), index))
+        .await
+        .map_err(db)?;
+    parse_slot_row(row)
+}
+
+async fn read_slot_serialized(
+    conn: &mut Conn,
+    writer: &[u8; 16],
+    index: u32,
+) -> Result<Option<SlotRow>> {
+    let row: Option<(u64, Vec<u8>, u8, i64)> = conn
+        .exec_first(SLOT_READ, (writer.as_slice(), index))
+        .await
+        .map_err(db)?;
+    parse_slot_row(row)
 }
 
 async fn record_slot(
@@ -1537,6 +1900,10 @@ fn candidate_fits(req: &CommitReq, bound: usize) -> Result<bool> {
 pub(crate) struct Cut(Option<usize>);
 
 impl Cut {
+    fn none() -> Self {
+        Self(None)
+    }
+
     /// The cut armed for this dataset's next commit; taking it disarms it.
     pub(crate) fn take(dataset: [u8; 16]) -> Self {
         #[cfg(test)]
@@ -1628,24 +1995,44 @@ pub(crate) async fn commit(
         observed_at,
         authority: facts.clock_authority,
     };
-    if conn
+    let put_records_fit = req
+        .mutations
+        .iter()
+        .all(|m| m.tag != wire::MUTATION_PUT || record_fits(m.key.len(), m.value.len()));
+    let packet_fits = conn
         .request_limit()
         .map(|bound| candidate_fits(req, bound))
         .transpose()?
-        == Some(false)
-    {
+        != Some(false);
+    if !put_records_fit || !packet_fits {
+        if let CommitSlot::Slotted { slot: index, seq } = req.slot {
+            conn.query_drop(READ_COMMITTED).await.map_err(db)?;
+            let row = read_slot_serialized(conn, &req.writer, index).await?;
+            let early = match slot::judge(row.as_ref(), seq, &req.fp) {
+                Judgement::Fresh => None,
+                Judgement::Stale => Some(answer(wire::COMMIT_STALE, clock_now(conn).await?)),
+                Judgement::OpIdConflict => {
+                    Some(answer(wire::COMMIT_OPID_CONFLICT, clock_now(conn).await?))
+                }
+                Judgement::Replay => Some(row.ok_or_else(corrupt)?.replay(facts.clock_authority)),
+            };
+            if let Some(committed) = early {
+                return Ok(committed);
+            }
+        }
         let now = clock_now(conn).await?;
         return Ok(answer(wire::COMMIT_CAPACITY_REFUSED, now));
     }
     conn.query_drop(READ_COMMITTED).await.map_err(db)?;
     let mut tx = conn.start_transaction().await.map_err(db)?;
     // Step 0: the lock set, then the slot record if slotted.
-    lock_namespaces(&mut tx, &req.namespace_plan).await?;
+    lock_namespaces(&mut tx, &req.namespace_plan, &mut cut).await?;
     let slotted = match req.slot {
         CommitSlot::Slotted { slot: index, seq } => Some((index, seq)),
         CommitSlot::SelfFenced => None,
     };
     if let Some((index, seq)) = slotted {
+        cut.at()?;
         tx.exec_drop(SLOT_FIRST_USE, (req.writer.as_slice(), index))
             .await
             .map_err(db)?;
@@ -1694,40 +2081,108 @@ pub(crate) async fn commit(
     // collisions, then apply the mutations in order (a SLOT_NS DeleteRange is G1's per-writer delete), bump each
     // mutated namespace's generation, write the slot record.
     let mut_hashes = check_mutation_keys(&mut tx, crypto, &req.mutations).await?;
+    let put_packet_limit = tx.request_limit().unwrap_or(BATCH_BYTES as usize);
+    let del_rows_max = delete_rows(tx.request_limit())?;
+    let mut pending_puts: Vec<(&[u8; 32], &Mutn)> = Vec::new();
+    let mut put_seen: BTreeSet<([u8; 16], [u8; 32])> = BTreeSet::new();
+    let mut put_bytes = 0usize;
+    let mut pending_deletes: Option<([u8; 16], Vec<[u8; 32]>)> = None;
+
     for (m, hash) in req.mutations.iter().zip(&mut_hashes) {
-        cut.at()?;
         match m.tag {
             wire::MUTATION_PUT => {
-                put(
-                    &mut tx,
-                    hash.as_ref().ok_or_else(corrupt)?,
-                    &m.ns,
-                    &m.key,
-                    &m.value,
-                )
-                .await?
+                flush_deletes(&mut tx, &mut cut, &mut pending_deletes).await?;
+                let hash = hash.as_ref().ok_or_else(corrupt)?;
+                let row_len = 114usize
+                    .saturating_add(m.key.len().saturating_add(m.value.len()).saturating_mul(2));
+                let next_bytes = if pending_puts.is_empty() {
+                    PUT_ROWS_HEAD.len() + PUT_ROWS_TAIL.len() + row_len
+                } else {
+                    put_bytes.saturating_add(row_len)
+                };
+                if !pending_puts.is_empty()
+                    && (put_seen.contains(&(m.ns, *hash))
+                        || pending_puts.len() >= FETCH_ROWS
+                        || slot::capacity_exceeded([1, next_bytes], put_packet_limit))
+                {
+                    flush_puts(
+                        &mut tx,
+                        &mut cut,
+                        &mut pending_puts,
+                        &mut put_seen,
+                        &mut put_bytes,
+                    )
+                    .await?;
+                }
+                if pending_puts.is_empty() {
+                    put_bytes = PUT_ROWS_HEAD.len() + PUT_ROWS_TAIL.len() + row_len;
+                } else {
+                    put_bytes = put_bytes.saturating_add(row_len);
+                }
+                put_seen.insert((m.ns, *hash));
+                pending_puts.push((hash, m));
             }
-            wire::MUTATION_DELETE => tx
-                .exec_drop(
-                    DELETE,
-                    (
-                        m.ns.as_slice(),
-                        hash.as_ref().ok_or_else(corrupt)?.as_slice(),
-                    ),
+            wire::MUTATION_DELETE => {
+                flush_puts(
+                    &mut tx,
+                    &mut cut,
+                    &mut pending_puts,
+                    &mut put_seen,
+                    &mut put_bytes,
                 )
-                .await
-                .map_err(db)?,
+                .await?;
+                let hash = *hash.as_ref().ok_or_else(corrupt)?;
+                let must_flush = pending_deletes.as_ref().is_some_and(|(ns, list)| {
+                    *ns != m.ns || list.len() >= del_rows_max || list.contains(&hash)
+                });
+                if must_flush {
+                    flush_deletes(&mut tx, &mut cut, &mut pending_deletes).await?;
+                }
+                let (_, list) = pending_deletes.get_or_insert_with(|| (m.ns, Vec::new()));
+                list.push(hash);
+            }
             wire::MUTATION_DELETE_RANGE if m.ns == wire::SLOT_NS => {
+                flush_puts(
+                    &mut tx,
+                    &mut cut,
+                    &mut pending_puts,
+                    &mut put_seen,
+                    &mut put_bytes,
+                )
+                .await?;
+                flush_deletes(&mut tx, &mut cut, &mut pending_deletes).await?;
+                cut.at()?;
                 // The decode guarantees a 16-byte writer prefix (G2).
                 let writer: [u8; 16] = m.key.as_slice().try_into().map_err(|_| corrupt())?;
                 tx.exec_drop(SLOT_CLOSE, (writer.as_slice(),))
                     .await
                     .map_err(db)?;
             }
-            wire::MUTATION_DELETE_RANGE => delete_range(&mut tx, crypto, m).await?,
+            wire::MUTATION_DELETE_RANGE => {
+                flush_puts(
+                    &mut tx,
+                    &mut cut,
+                    &mut pending_puts,
+                    &mut put_seen,
+                    &mut put_bytes,
+                )
+                .await?;
+                flush_deletes(&mut tx, &mut cut, &mut pending_deletes).await?;
+                cut.at()?;
+                delete_range(&mut tx, crypto, m).await?;
+            }
             _ => return Err(corrupt()),
         }
     }
+    flush_puts(
+        &mut tx,
+        &mut cut,
+        &mut pending_puts,
+        &mut put_seen,
+        &mut put_bytes,
+    )
+    .await?;
+    flush_deletes(&mut tx, &mut cut, &mut pending_deletes).await?;
     for ns in req
         .namespace_plan
         .iter()
@@ -1767,7 +2222,75 @@ pub(crate) async fn commit(
     Ok(answer(wire::COMMIT_APPLIED, now))
 }
 
+async fn flush_puts(
+    tx: &mut crate::wire::Transaction<'_>,
+    cut: &mut Cut,
+    puts: &mut Vec<(&[u8; 32], &Mutn)>,
+    seen: &mut BTreeSet<([u8; 16], [u8; 32])>,
+    bytes: &mut usize,
+) -> Result<()> {
+    if puts.is_empty() {
+        return Ok(());
+    }
+    cut.at()?;
+    if puts.len() == 1 {
+        let (hash, m) = puts[0];
+        put(tx, hash, &m.ns, &m.key, &m.value).await?;
+    } else {
+        let mut sql =
+            String::with_capacity(PUT_ROWS_HEAD.len() + PUT_ROWS_TAIL.len() + puts.len() * 10);
+        sql.push_str(PUT_ROWS_HEAD);
+        let mut params = Vec::with_capacity(puts.len() * 4);
+        for (i, &(hash, m)) in puts.iter().enumerate() {
+            sql.push_str(if i == 0 { "(?,?,?,?)" } else { ",(?,?,?,?)" });
+            params.extend([
+                Value::Bytes(m.ns.to_vec()),
+                Value::Bytes(hash.as_slice().to_vec()),
+                Value::Bytes(m.key.as_slice().to_vec()),
+                Value::Bytes(m.value.as_slice().to_vec()),
+            ]);
+        }
+        sql.push_str(PUT_ROWS_TAIL);
+        tx.exec_drop(sql, Params::Positional(params))
+            .await
+            .map_err(db)?;
+    }
+    puts.clear();
+    seen.clear();
+    *bytes = 0;
+    Ok(())
+}
+
+async fn flush_deletes(
+    tx: &mut crate::wire::Transaction<'_>,
+    cut: &mut Cut,
+    dels: &mut Option<([u8; 16], Vec<[u8; 32]>)>,
+) -> Result<()> {
+    let Some((ns, hashes)) = dels.take() else {
+        return Ok(());
+    };
+    if hashes.is_empty() {
+        return Ok(());
+    }
+    cut.at()?;
+    if hashes.len() == 1 {
+        tx.exec_drop(DELETE, (ns.as_slice(), hashes[0].as_slice()))
+            .await
+            .map_err(db)?;
+    } else {
+        let mut params = Vec::with_capacity(1 + hashes.len());
+        params.push(Value::Bytes(ns.to_vec()));
+        params.extend(hashes.iter().map(|h| Value::Bytes(h.to_vec())));
+        tx.exec_drop(delete_statement(hashes.len()), Params::Positional(params))
+            .await
+            .map_err(db)?;
+    }
+    Ok(())
+}
+
 /// Batch-evaluate fences or predicates in order, returning `false` on the first condition that does not hold.
+/// Absence predicates (`PREDICATE_ABSENT`) query keys only (`READ_KEYS`) while preserving raw-key collision checks;
+/// value predicates evaluate each row immediately as it arrives and drop the fetched value without retaining the batch.
 async fn conditions_hold(conn: &mut Conn, crypto: &dyn Crypto, conds: &[Cond]) -> Result<bool> {
     if conds.is_empty() {
         return Ok(true);
@@ -1778,84 +2301,148 @@ async fn conditions_hold(conn: &mut Conn, crypto: &dyn Crypto, conds: &[Cond]) -
         for c in batch {
             hashes.push(hash_parts(crypto, &c.ns, &c.key)?);
         }
-        struct NsGroup {
-            ns: [u8; 16],
+        struct CondHashGroup {
             members: Vec<usize>,
-            unique_hashes: Vec<[u8; 32]>,
+            needs_value: bool,
         }
-        let mut groups: Vec<NsGroup> = Vec::new();
+        let mut by_ns: BTreeMap<[u8; 16], BTreeMap<[u8; 32], CondHashGroup>> = BTreeMap::new();
         for (idx, c) in batch.iter().enumerate() {
-            let group = if let Some(g) = groups.iter_mut().find(|g| g.ns == c.ns) {
-                g
-            } else {
-                groups.push(NsGroup {
-                    ns: c.ns,
+            let group = by_ns
+                .entry(c.ns)
+                .or_default()
+                .entry(hashes[idx])
+                .or_insert_with(|| CondHashGroup {
                     members: Vec::new(),
-                    unique_hashes: Vec::new(),
+                    needs_value: false,
                 });
-                groups.last_mut().ok_or_else(corrupt)?
-            };
             group.members.push(idx);
-            if !group.unique_hashes.contains(&hashes[idx]) {
-                group.unique_hashes.push(hashes[idx]);
+            if c.tag != wire::PREDICATE_ABSENT {
+                group.needs_value = true;
             }
         }
-        let mut found: Vec<Option<SecureVec>> = Vec::with_capacity(batch.len());
-        found.resize_with(batch.len(), || None);
-        for group in &groups {
-            let lengths = fetch_read_lengths(conn, &group.ns, &group.unique_hashes).await?;
-            let mut at = 0;
-            while at < lengths.len() {
-                let end = value_batch_end_iter(
-                    lengths.iter().skip(at).map(|(_, key_len, value_len)| {
-                        (usize::try_from(*key_len).unwrap_or(usize::MAX), *value_len)
-                    }),
-                    at,
-                    max_val_hashes,
-                );
-                let chunk = &lengths[at..end];
-                at = end;
-                let mut params = Vec::with_capacity(1 + chunk.len());
-                params.push(Value::Bytes(group.ns.to_vec()));
-                params.extend(chunk.iter().map(|(hash, ..)| Value::Bytes(hash.clone())));
-                let rows: Vec<(Vec<u8>, SecureBytes, SecureBytes)> = conn
-                    .exec(
-                        in_statement(READ_VALUES, chunk.len()),
-                        Params::Positional(params),
-                    )
-                    .await
-                    .map_err(db)?;
-                for (hash, stored, value) in rows {
-                    let (stored, value) = adopt_row(stored, value);
-                    let (_, exp_key_len, exp_val_len) = chunk
-                        .iter()
-                        .find(|(h, ..)| h.as_slice() == hash.as_slice())
-                        .ok_or_else(corrupt)?;
-                    if stored.len() as u64 != *exp_key_len || value.len() as u64 != *exp_val_len {
-                        return Err(corrupt());
+        let mut results: Vec<bool> = vec![false; batch.len()];
+        for (ns, by_hash) in &by_ns {
+            let mut key_only_hashes: Vec<[u8; 32]> = Vec::new();
+            let mut key_only_lens: Vec<usize> = Vec::new();
+            let mut value_hashes: Vec<[u8; 32]> = Vec::new();
+            for (&hash, hgroup) in by_hash {
+                if hgroup.needs_value {
+                    value_hashes.push(hash);
+                } else {
+                    let first = hgroup.members[0];
+                    for &m in &hgroup.members {
+                        results[m] = slot::holds(batch[m].tag, &batch[m].expected, None);
                     }
-                    let mut last_member = None;
-                    for &member in &group.members {
-                        if hashes[member].as_slice() != hash.as_slice() {
-                            continue;
-                        }
-                        if stored.as_slice() != batch[member].key.as_slice() {
+                    key_only_hashes.push(hash);
+                    key_only_lens.push(batch[first].key.len());
+                }
+            }
+            if !key_only_hashes.is_empty() {
+                let mut present_keys: BTreeMap<[u8; 32], ()> = BTreeMap::new();
+                verify_stored_keys(
+                    conn,
+                    ns,
+                    &key_only_hashes,
+                    &key_only_lens,
+                    |hash, stored| {
+                        let hash_arr: [u8; 32] = hash.try_into().map_err(|_| corrupt())?;
+                        let hgroup = by_hash.get(&hash_arr).ok_or_else(corrupt)?;
+                        if present_keys.insert(hash_arr, ()).is_some() {
                             return Err(corrupt());
                         }
-                        if let Some(prev) = last_member.replace(member) {
-                            found[prev] = Some(value.clone());
+                        for &member in &hgroup.members {
+                            if stored != batch[member].key.as_slice() {
+                                return Err(corrupt());
+                            }
+                            results[member] =
+                                slot::holds(batch[member].tag, &batch[member].expected, Some(&[]));
+                        }
+                        Ok(())
+                    },
+                    None,
+                )
+                .await?;
+            }
+            if !value_hashes.is_empty() {
+                let lengths = fetch_read_lengths(conn, ns, &value_hashes).await?;
+                let mut seen_lengths = vec![false; value_hashes.len()];
+                for (h, ..) in &lengths {
+                    let pos = value_hashes
+                        .binary_search_by(|cand| cand.as_slice().cmp(h.as_slice()))
+                        .map_err(|_| corrupt())?;
+                    if seen_lengths[pos] {
+                        return Err(corrupt());
+                    }
+                    seen_lengths[pos] = true;
+                }
+                for (hash, present) in value_hashes.iter().zip(seen_lengths) {
+                    if !present {
+                        let hgroup = by_hash.get(hash).ok_or_else(corrupt)?;
+                        for &member in &hgroup.members {
+                            results[member] =
+                                slot::holds(batch[member].tag, &batch[member].expected, None);
                         }
                     }
-                    if let Some(last) = last_member {
-                        found[last] = Some(value);
+                }
+                let mut at = 0;
+                while at < lengths.len() {
+                    let end = value_batch_end_iter(
+                        lengths.iter().skip(at).map(|(_, key_len, value_len)| {
+                            (usize::try_from(*key_len).unwrap_or(usize::MAX), *value_len)
+                        }),
+                        at,
+                        max_val_hashes,
+                    );
+                    let chunk = &lengths[at..end];
+                    at = end;
+                    let mut params = Vec::with_capacity(1 + chunk.len());
+                    params.push(Value::Bytes(ns.to_vec()));
+                    params.extend(chunk.iter().map(|(hash, ..)| Value::Bytes(hash.clone())));
+                    let rows: Vec<(Vec<u8>, SecureBytes, SecureBytes)> = conn
+                        .exec(
+                            in_statement(READ_VALUES, chunk.len()),
+                            Params::Positional(params),
+                        )
+                        .await
+                        .map_err(db)?;
+                    let mut seen = vec![false; chunk.len()];
+                    for (hash, stored, value) in rows {
+                        let (stored, value) = adopt_row(stored, value);
+                        let pos = chunk
+                            .iter()
+                            .position(|(h, ..)| h.as_slice() == hash.as_slice())
+                            .ok_or_else(corrupt)?;
+                        if seen[pos] {
+                            return Err(corrupt());
+                        }
+                        seen[pos] = true;
+                        let (_, exp_key_len, exp_val_len) = &chunk[pos];
+                        if stored.len() as u64 != *exp_key_len || value.len() as u64 != *exp_val_len
+                        {
+                            return Err(corrupt());
+                        }
+                        let hash_arr: [u8; 32] =
+                            hash.as_slice().try_into().map_err(|_| corrupt())?;
+                        let hgroup = by_hash.get(&hash_arr).ok_or_else(corrupt)?;
+                        for &member in &hgroup.members {
+                            if stored.as_slice() != batch[member].key.as_slice() {
+                                return Err(corrupt());
+                            }
+                            results[member] = slot::holds(
+                                batch[member].tag,
+                                &batch[member].expected,
+                                Some(value.as_slice()),
+                            );
+                        }
+                    }
+                    if seen.into_iter().any(|ok| !ok) {
+                        return Err(corrupt());
                     }
                 }
             }
         }
-        for (cond, current) in batch.iter().zip(&found) {
-            if !slot::holds(cond.tag, &cond.expected, current.as_deref()) {
-                return Ok(false);
-            }
+        if results.iter().any(|&ok| !ok) {
+            return Ok(false);
         }
     }
     Ok(true)
@@ -1877,47 +2464,35 @@ async fn check_mutation_keys(
         };
         hashes.push(hash);
     }
-    struct NsGroup {
-        ns: [u8; 16],
-        members: Vec<usize>,
-        unique_hashes: Vec<[u8; 32]>,
-        key_lens: Vec<usize>,
-    }
-    let mut groups: Vec<NsGroup> = Vec::new();
+    let mut by_ns: BTreeMap<[u8; 16], BTreeMap<[u8; 32], Vec<usize>>> = BTreeMap::new();
     for (idx, (m, hash)) in mutations.iter().zip(&hashes).enumerate() {
         let Some(hash) = hash else {
             continue;
         };
-        let group = if let Some(g) = groups.iter_mut().find(|g| g.ns == m.ns) {
-            g
-        } else {
-            groups.push(NsGroup {
-                ns: m.ns,
-                members: Vec::new(),
-                unique_hashes: Vec::new(),
-                key_lens: Vec::new(),
-            });
-            groups.last_mut().ok_or_else(corrupt)?
-        };
-        group.members.push(idx);
-        if !group.unique_hashes.contains(hash) {
-            group.unique_hashes.push(*hash);
-            group.key_lens.push(m.key.len());
-        }
+        by_ns
+            .entry(m.ns)
+            .or_default()
+            .entry(*hash)
+            .or_default()
+            .push(idx);
     }
-    for group in &groups {
+    for (ns, by_hash) in &by_ns {
+        let mut unique_hashes = Vec::with_capacity(by_hash.len());
+        let mut key_lens = Vec::with_capacity(by_hash.len());
+        for (&hash, members) in by_hash {
+            unique_hashes.push(hash);
+            key_lens.push(mutations[members[0]].key.len());
+        }
         verify_stored_keys(
             conn,
-            &group.ns,
-            &group.unique_hashes,
-            &group.key_lens,
+            ns,
+            &unique_hashes,
+            &key_lens,
             |hash, stored| {
-                for &member in &group.members {
-                    if hashes[member]
-                        .as_ref()
-                        .is_some_and(|h| h.as_slice() == hash)
-                        && stored != mutations[member].key.as_slice()
-                    {
+                let hash_arr: [u8; 32] = hash.try_into().map_err(|_| corrupt())?;
+                let members = by_hash.get(&hash_arr).ok_or_else(corrupt)?;
+                for &member in members {
+                    if stored != mutations[member].key.as_slice() {
                         return Err(corrupt());
                     }
                 }

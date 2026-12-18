@@ -161,20 +161,34 @@ fn exact_rendered_client_boundary_and_late_hex_expansion_leave_all_native_rows_u
     });
 }
 
-/// m3 (designer 1A 22:06, STORE-ATOMIC-K1): live at the bound. A commit of exactly max_out worst-case bytes (one put
-/// whose key and value fill max_out, every byte 0xff) sends a packet of exactly the floor `open` checks, and the live
-/// server, whose packet is at least the floor (else `open` refuses it), applies it.
+/// m3 (designer 1A 22:06, STORE-ATOMIC-K1) + H2: live at the readable bound. A record filling
+/// `REPLY_BYTES` without leaving room for READ_DONE/VALUE/SCAN_DONE/ROW/NEXT framing is refused before
+/// storage, while the maximum readable `(key, value)` record applies at the floor and round-trips through
+/// both `read` and `scan`.
 #[test]
 fn a_commit_of_max_out_worst_case_bytes_applies_live_at_the_packet_floor() {
     let Some(url) = server() else { return };
     let db = empty_database(&url, "packet_floor");
     let floor = engine::commit_packet_floor(engine::REPLY_BYTES).unwrap();
-    let value = vec![0xff; engine::REPLY_BYTES - b"large".len()];
+    let oversized = vec![0xff; engine::REPLY_BYTES - b"large".len()];
     assert_eq!(
-        rendered_put_len(&value) as u64,
+        rendered_put_len(&oversized) as u64,
         floor,
         "a max_out commit's largest packet is the floor"
     );
+    let (mut lo, mut hi) = (0usize, oversized.len());
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if engine::record_fits(b"large".len(), mid) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let value = vec![0xff; lo];
+    assert!(engine::record_fits(b"large".len(), value.len()));
+    assert!(!engine::record_fits(b"large".len(), value.len() + 1));
+
     run(async {
         let mut conn = connection(&db, None).await;
         let packet: u64 = conn
@@ -188,11 +202,87 @@ fn a_commit_of_max_out_worst_case_bytes_applies_live_at_the_packet_floor() {
         );
         let before = image(&db);
         assert_eq!(
+            answer(&mut conn, &candidate(&oversized, false, 1))
+                .await
+                .code,
+            wire::COMMIT_CAPACITY_REFUSED,
+            "an unreadable record leaving no room for response framing must be refused"
+        );
+        assert_eq!(
+            image(&db),
+            before,
+            "refusing an unreadable record leaves native rows unchanged"
+        );
+        assert_eq!(
             answer(&mut conn, &candidate(&value, false, 1)).await.code,
             wire::COMMIT_APPLIED,
-            "a commit of max_out worst-case bytes applies"
+            "the maximum readable record applies"
         );
-        assert_ne!(image(&db), before, "the max_out commit wrote its row");
+        assert_ne!(image(&db), before, "the max readable commit wrote its row");
+
+        let mut out = Values::new();
+        engine::read(
+            &mut conn,
+            &LocalCrypto,
+            &facts(),
+            &read_req_for(&[([4; 16], b"large")]),
+            &mut out,
+        )
+        .await
+        .expect("maximum readable record reads back");
+        assert_eq!(decode_read_values(&out), vec![Some(value.clone())]);
+
+        let mut scan_req = Reply::new();
+        scan_req
+            .put_pod(
+                wire::tag::SCAN_HEAD,
+                &wire::ScanHead {
+                    dataset: facts().dataset,
+                    namespace: [4; 16],
+                    flags: 0,
+                    max_rows: 10,
+                    max_bytes: u64::MAX,
+                    generation: 0,
+                },
+            )
+            .unwrap();
+        scan_req.put(wire::tag::SCAN_PREFIX, b"").unwrap();
+        let scan_req = engine::ScanReq::decode(scan_req.as_bytes(), usize::MAX).unwrap();
+        let mut rows = Rows::new();
+        engine::scan(&mut conn, &LocalCrypto, &facts(), &scan_req, &mut rows)
+            .await
+            .expect("maximum readable record scans back");
+        let mut recs = Records::new(rows.bytes());
+        let done = recs.next_rec().unwrap().unwrap();
+        assert_eq!(done.tag, wire::tag::SCAN_DONE);
+        let done = done.pod::<wire::ScanDone>().unwrap();
+        assert_eq!(done.code, wire::SCAN_PAGE);
+        assert_eq!(done.continuation, wire::SCAN_EXHAUSTED);
+        let row = recs.next_rec().unwrap().unwrap();
+        assert_eq!(row.tag, wire::tag::ROW);
+        let (hdr, body) = row.pod_tail::<wire::RowRec>().unwrap();
+        let key_len = usize::try_from(hdr.key_len).unwrap();
+        assert_eq!(&body[..key_len], b"large");
+        assert_eq!(&body[key_len..], value.as_slice());
+        assert!(recs.next_rec().is_none());
+    });
+}
+
+#[test]
+fn committed_slotted_candidate_replays_live_under_smaller_client_limit() {
+    let Some(url) = server() else { return };
+    let db = empty_database(&url, "replay_small_limit");
+    let value = vec![0xCD; 2048];
+    let req = candidate(&value, false, 1);
+    run(async {
+        let mut full = connection(&db, None).await;
+        let first = answer(&mut full, &req).await;
+        assert_eq!(first.code, wire::COMMIT_APPLIED);
+
+        let mut small = connection(&db, Some(512)).await;
+        let replay = answer(&mut small, &req).await;
+        assert_eq!(replay.code, wire::COMMIT_APPLIED);
+        assert_eq!(replay.observed_at, first.observed_at);
     });
 }
 
@@ -214,15 +304,73 @@ fn unqualified_native_server_packet_failure_remains_unknown() {
         // settings do not establish an exact preflight ceiling; a server-side error stays unknown.
         let value = vec![0xff; server / 2 + 4096];
         assert!(rendered_put_len(&value) > server);
-        assert!(
-            engine::commit(
+        let req = if engine::record_fits(b"large".len(), value.len()) {
+            candidate(&value, true, 1)
+        } else {
+            // When the server packet limit exceeds twice REPLY_BYTES, a single PUT above REPLY_BYTES
+            // is refused before storage as COMMIT_CAPACITY_REFUSED; use an oversized DELETE_RANGE
+            // prefix to still overshoot the live server's packet limit.
+            let cap = engine::commit(
                 &mut conn,
                 &LocalCrypto,
                 &facts(),
-                &candidate(&value, true, 1)
+                &candidate(&value, true, 1),
             )
             .await
-            .is_err(),
+            .unwrap();
+            assert_eq!(cap.code, wire::COMMIT_CAPACITY_REFUSED);
+            let mut head = Reply::new();
+            head.put_pod(
+                wire::tag::CAND_HEAD,
+                &wire::CandHead {
+                    id: wire::AttemptId {
+                        dataset: facts().dataset,
+                        writer: [7; 16],
+                        operation: [8; 16],
+                        writer_epoch: 1,
+                        execution_epoch: 1,
+                    },
+                    codec: wire::CODEC_VERSION,
+                    slot: 0,
+                    seq: 1,
+                    guard: wire::TimeGuard {
+                        flags: 0,
+                        _r: 0,
+                        not_before: 0,
+                        before: 0,
+                    },
+                },
+            )
+            .unwrap();
+            let mut request = head.as_bytes().to_vec();
+            let mut rec = Reply::new();
+            rec.put_pod_tail(
+                wire::tag::MUTATION,
+                &wire::MutationRec {
+                    namespace: [4; 16],
+                    tag: wire::MUTATION_DELETE_RANGE,
+                    key_len: u32::try_from(value.len()).unwrap(),
+                    exact_length: u64::try_from(value.len()).unwrap(),
+                },
+                &[],
+            )
+            .unwrap();
+            let prefix_len = 8 + std::mem::size_of::<wire::MutationRec>();
+            let mut encoded = rec.as_bytes()[..prefix_len].to_vec();
+            let body_len = u32::try_from(prefix_len - 8 + value.len()).unwrap();
+            encoded[4..8].copy_from_slice(&body_len.to_le_bytes());
+            encoded.extend_from_slice(&value);
+            encoded.resize((encoded.len() + 7) & !7, 0);
+            request.extend_from_slice(&encoded);
+            let mut tail = Reply::new();
+            tail.put(wire::tag::RESULT, b"result").unwrap();
+            request.extend_from_slice(tail.as_bytes());
+            CommitReq::decode(&request, [10; 32], usize::MAX).unwrap()
+        };
+        assert!(
+            engine::commit(&mut conn, &LocalCrypto, &facts(), &req)
+                .await
+                .is_err(),
             "a native packet failure is never a typed COMMITTED verdict"
         );
     });

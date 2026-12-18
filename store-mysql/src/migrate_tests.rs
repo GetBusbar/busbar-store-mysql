@@ -2282,3 +2282,277 @@ fn migration_without_process_privilege_is_refused_and_leaves_database_unchanged(
     );
     assert_eq!(image(&db), before);
 }
+
+#[test]
+fn marker_rejects_non_01_key_before_writes() {
+    use crate::mock_mysql::{handshake, packet, read_packet, text_row, write_result};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        sock.set_read_timeout(Some(SOCKET_DEADLINE)).unwrap();
+        sock.set_write_timeout(Some(SOCKET_DEADLINE)).unwrap();
+        handshake(&mut sock);
+        let (_, command) = read_packet(&mut sock).unwrap();
+        let sql = std::str::from_utf8(&command[1..]).unwrap();
+        if sql.contains("WHERE k = X'01'") {
+            write_result(&mut sock, &[BLOB, BLOB], std::iter::empty::<Vec<u8>>()).unwrap();
+        } else {
+            let f = facts(schema::PHYSICAL_VERSION);
+            let rows = [text_row(&[
+                Some(b"\x02".as_slice()),
+                Some(f.as_slice()),
+                Some(b"\x01".as_slice()),
+            ])];
+            write_result(&mut sock, &[BLOB, BLOB, BLOB], rows).unwrap();
+        }
+        let _ = packet(0, &[]);
+    });
+    run_bounded(async {
+        let (opts, stream) = page_connect(addr);
+        let mut conn = Conn::open_socket(&LocalCrypto, &opts, stream)
+            .await
+            .unwrap();
+        let err = super::marker(&mut conn)
+            .await
+            .expect_err("non-0x01 marker row must be refused before writes");
+        assert!(err.starts_with("UNKNOWN: "), "{err}");
+    });
+    server.join().unwrap();
+}
+
+#[test]
+fn preflight_rejects_limit_below_summary_packet() {
+    use crate::mock_mysql::{handshake, packet, read_packet, text_row, write_result, OK};
+    use std::io::Write as _;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        sock.set_read_timeout(Some(SOCKET_DEADLINE)).unwrap();
+        sock.set_write_timeout(Some(SOCKET_DEADLINE)).unwrap();
+        handshake(&mut sock);
+        while let Some((_, command)) = read_packet(&mut sock) {
+            if command.first() != Some(&0x03) {
+                return;
+            }
+            let sql = std::str::from_utf8(&command[1..]).unwrap();
+            if sql.starts_with("SET TRANSACTION")
+                || sql.starts_with("START TRANSACTION")
+                || sql == "COMMIT"
+                || sql == "ROLLBACK"
+            {
+                sock.write_all(&packet(1, &OK)).unwrap();
+                if sql == "COMMIT" || sql == "ROLLBACK" {
+                    return;
+                }
+            } else if sql.contains("information_schema.COLUMNS") {
+                let row = text_row(&[
+                    Some(b"id".as_slice()),
+                    Some(b"ascii".as_slice()),
+                    Some(b"ascii_bin".as_slice()),
+                ]);
+                write_result(&mut sock, &[VAR_STRING, VAR_STRING, VAR_STRING], [row]).unwrap();
+            } else if sql.contains("information_schema.KEY_COLUMN_USAGE") {
+                let row = text_row(&[Some(b"id".as_slice())]);
+                write_result(&mut sock, &[VAR_STRING], [row]).unwrap();
+            } else if sql.contains("COUNT(*)") {
+                let row = text_row(&[Some(b"0".as_slice())]);
+                write_result(&mut sock, &[LONGLONG], [row]).unwrap();
+            } else {
+                write_result(&mut sock, &[LONGLONG], std::iter::empty::<Vec<u8>>()).unwrap();
+            }
+        }
+    });
+    run_bounded(async {
+        let opts = Opts::parse(&format!(
+            "mysql://u@127.0.0.1:{}/d?ssl-mode=DISABLED&max_allowed_packet=1500",
+            addr.port()
+        ))
+        .unwrap();
+        let stream = std::net::TcpStream::connect(addr).unwrap();
+        let mut conn = Conn::open_socket(&LocalCrypto, &opts, stream)
+            .await
+            .unwrap();
+        let err = super::preflight(&mut conn, &LocalCrypto, &|_, _| Ok(()))
+            .await
+            .expect_err("1500-byte packet limit cannot write SUMMARY");
+        assert!(err.starts_with("CONFIG:"), "{err}");
+        assert_eq!(
+            super::fail_of(err).code(),
+            busbar_plugin_sdk::fail::refused::R_CONFIG
+        );
+    });
+    server.join().unwrap();
+}
+
+#[test]
+fn verify_rejects_import_row_with_mismatched_address_hash() {
+    let labels = big_labels();
+    let source = api_keys_table();
+    let (head_key, head_val) = source.head();
+    let (row_key, row_val) = api_key_import(&source, 0, &labels);
+    let real_head_hash = super::import_hash(&LocalCrypto, &head_key).unwrap();
+
+    let (addr, server) = page_server(move |sql| {
+        if sql.contains("COUNT(*)") {
+            let n = if sql.contains("busbar155_api_keys") {
+                "1"
+            } else {
+                "0"
+            };
+            return (vec![LONGLONG], vec![vec![Some(n.as_bytes().into())]]);
+        }
+        if sql.contains("FROM busbar155_api_keys WHERE") {
+            return (api_key_types(), vec![api_key_row(0, &labels)]);
+        }
+        assert!(sql.contains("busbar_v4_records"), "{sql}");
+        let entries = [
+            (real_head_hash.as_slice().to_vec(), None),
+            (vec![0xFF; 32], Some(())),
+        ];
+        if is_probe(sql) {
+            let rows = entries
+                .iter()
+                .map(|(h, kind)| {
+                    let len = match kind {
+                        None => h.len() + head_key.len() + head_val.len(),
+                        Some(()) => h.len() + row_key.len() + row_val.len(),
+                    };
+                    vec![Some(len.to_string().into_bytes().into())]
+                })
+                .collect();
+            (vec![LONGLONG], rows)
+        } else {
+            let rows = entries
+                .iter()
+                .map(|(h, kind)| match kind {
+                    None => vec![
+                        Some(Bytes::from(h.as_slice())),
+                        Some(Bytes::from(head_key.as_slice())),
+                        Some(Bytes::from(head_val.as_slice())),
+                    ],
+                    Some(()) => vec![
+                        Some(Bytes::from(h.as_slice())),
+                        Some(Bytes::from(row_key.as_slice())),
+                        Some(Bytes::from(row_val.as_slice())),
+                    ],
+                })
+                .collect();
+            (vec![BLOB, BLOB, BLOB], rows)
+        }
+    });
+    run_bounded(async {
+        let (opts, stream) = page_connect(addr);
+        let mut conn = Conn::open_socket(&LocalCrypto, &opts, stream)
+            .await
+            .unwrap();
+        let table = api_keys_table();
+        let mut pass = super::Pass::new(&LocalCrypto, true, 1);
+        pass.per_table[0] = 1;
+        pass.emitted[usize::from(super::table::ROW)] = 1;
+        pass.heads = 1;
+        let err = super::verify(&mut conn, &pass, std::slice::from_ref(&table))
+            .await
+            .expect_err("wrong address_hash in IMPORT must fail verify");
+        assert_eq!(
+            super::fail_of(err).code(),
+            busbar_plugin_sdk::fail::refused::R_VERSION
+        );
+    });
+    server.join().unwrap();
+}
+
+#[test]
+fn preflight_and_native_preserve_permission_and_transient_errors() {
+    use crate::mock_mysql::{handshake, packet, read_packet, write_result, OK};
+    use busbar_plugin_sdk::fail::{failed, refused};
+    use std::io::Write as _;
+
+    fn mysql_err(code: u16, msg: &str) -> Vec<u8> {
+        let [lo, hi] = code.to_le_bytes();
+        let mut payload = vec![0xff, lo, hi, b'#'];
+        payload.extend_from_slice(b"HY000");
+        payload.extend_from_slice(msg.as_bytes());
+        packet(1, &payload)
+    }
+
+    // 1) preflight: 1044 permission error in check_source_counts stays R_CONFIG (not wrapped as VERIFY R_VERSION).
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        sock.set_read_timeout(Some(SOCKET_DEADLINE)).unwrap();
+        sock.set_write_timeout(Some(SOCKET_DEADLINE)).unwrap();
+        handshake(&mut sock);
+        while let Some((_, command)) = read_packet(&mut sock) {
+            if command.first() != Some(&0x03) {
+                return;
+            }
+            let sql = std::str::from_utf8(&command[1..]).unwrap();
+            if sql.starts_with("SET TRANSACTION") || sql.starts_with("START TRANSACTION") {
+                sock.write_all(&packet(1, &OK)).unwrap();
+            } else if sql.contains("information_schema.COLUMNS") {
+                let row = crate::mock_mysql::text_row(&[
+                    Some(b"id".as_slice()),
+                    Some(b"ascii".as_slice()),
+                    Some(b"ascii_bin".as_slice()),
+                ]);
+                write_result(&mut sock, &[VAR_STRING, VAR_STRING, VAR_STRING], [row]).unwrap();
+            } else if sql.contains("information_schema.KEY_COLUMN_USAGE") {
+                let row = crate::mock_mysql::text_row(&[Some(b"id".as_slice())]);
+                write_result(&mut sock, &[VAR_STRING], [row]).unwrap();
+            } else if sql.contains("COUNT(*)") {
+                sock.write_all(&mysql_err(1044, "access denied")).unwrap();
+                return;
+            } else if sql.starts_with("SELECT ") {
+                write_result(&mut sock, &[LONGLONG], std::iter::empty::<Vec<u8>>()).unwrap();
+            } else {
+                sock.write_all(&packet(1, &OK)).unwrap();
+            }
+        }
+    });
+    run_bounded(async {
+        let (opts, stream) = page_connect(addr);
+        let mut conn = Conn::open_socket(&LocalCrypto, &opts, stream)
+            .await
+            .unwrap();
+        let err = super::preflight(&mut conn, &LocalCrypto, &|_, _| Ok(()))
+            .await
+            .unwrap_err();
+        assert_eq!(super::fail_of(err).code(), refused::R_CONFIG);
+    });
+    server.join().unwrap();
+
+    // 2) native: transient 1213 deadlock during schema::inspect_tables stays F_UNAVAILABLE (not R_CONFIG).
+    let listener2 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    let server2 = std::thread::spawn(move || {
+        let (mut sock, _) = listener2.accept().unwrap();
+        sock.set_read_timeout(Some(SOCKET_DEADLINE)).unwrap();
+        sock.set_write_timeout(Some(SOCKET_DEADLINE)).unwrap();
+        handshake(&mut sock);
+        while let Some((_, command)) = read_packet(&mut sock) {
+            if command.first() != Some(&0x03) {
+                return;
+            }
+            let sql = std::str::from_utf8(&command[1..]).unwrap();
+            if sql.starts_with("CREATE TABLE") {
+                sock.write_all(&packet(1, &OK)).unwrap();
+            } else {
+                sock.write_all(&mysql_err(1213, "deadlock")).unwrap();
+                return;
+            }
+        }
+    });
+    run_bounded(async {
+        let (opts, stream) = page_connect(addr2);
+        let mut conn = Conn::open_socket(&LocalCrypto, &opts, stream)
+            .await
+            .unwrap();
+        let err = super::native(&mut conn).await.unwrap_err();
+        assert_eq!(super::fail_of(err).code(), failed::F_UNAVAILABLE);
+    });
+    server2.join().unwrap();
+}

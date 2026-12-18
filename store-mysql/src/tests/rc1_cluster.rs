@@ -229,6 +229,7 @@ fn a_commit_cut_after_any_native_write_is_all_or_nothing() {
             );
             engine::cut::arm(facts.dataset, writes);
             let answer = engine::commit(&mut conn, &LocalCrypto, &facts, &request).await;
+            let mut slot_count_before_read = None;
             if let Err(err) = &answer {
                 assert_eq!(err.code(), failed::F_UNAVAILABLE, "{err:?}");
                 assert_eq!(
@@ -236,6 +237,27 @@ fn a_commit_cut_after_any_native_write_is_all_or_nothing() {
                     "the commit was cut by the test's crash injection",
                     "{err:?}"
                 );
+                // Check rolled-back locks/slots BEFORE read() runs (read() populates missing lock rows).
+                let mut check = raw(&db);
+                if writes == 0 {
+                    let lock_count: u64 = check
+                        .exec_first(
+                            "SELECT COUNT(*) FROM busbar_v4_locks WHERE ns IN (?, ?)",
+                            (NS_A.as_slice(), NS_B.as_slice()),
+                        )
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(lock_count, 0, "rolled-back commit left lock rows");
+                }
+                let slot_count: u64 = check
+                    .exec_first(
+                        "SELECT COUNT(*) FROM busbar_v4_slots WHERE writer = ? AND slot = 0",
+                        ([0xc3_u8; 16].as_slice(),),
+                    )
+                    .unwrap()
+                    .unwrap();
+                slot_count_before_read = Some(slot_count);
+                drop(check);
                 // The cut is a lost connection: the server rolls back whatever it had not committed.
                 conn.discard().await;
                 let (fresh, reopened) = node(&db).await;
@@ -252,6 +274,13 @@ fn a_commit_cut_after_any_native_write_is_all_or_nothing() {
                 b.is_some(),
                 "a commit cut after {writes} native writes is all or nothing"
             );
+            if let Some(slot_count) = slot_count_before_read {
+                let expected_slots = u64::from(a.is_some());
+                assert_eq!(
+                    slot_count, expected_slots,
+                    "slot row visibility must match commit outcome at cut {writes}"
+                );
+            }
             if a.is_some() {
                 gen_count += 1;
                 assert_eq!(a.as_deref(), Some(b"value a".as_slice()));
@@ -318,14 +347,49 @@ fn a_commit_cut_after_any_native_write_is_all_or_nothing() {
             whole,
             "a cut armed past every native write lets the commit run whole"
         );
-        // The two mutations, the slot row and COMMIT each come after a cut point that leaves nothing.
-        assert!(
-            nothing >= 4,
-            "every cut before COMMIT leaves nothing ({nothing})"
+        // 2 LOCK_X + 1 SLOT_FIRST_USE + 1 batched PUT + 2 GEN PUTs + 1 record_slot + 1 COMMIT = 8 pre-commit cuts.
+        assert_eq!(
+            nothing, 8,
+            "every native write and COMMIT must precede a cut boundary ({nothing})"
         );
         assert_eq!(
             everything, 1,
             "only the cut after COMMIT leaves the commit whole"
         );
+
+        // Verify LOCK_X and SLOT_FIRST_USE rollback cleanly on fresh namespaces/writer across cuts 0..=2.
+        const NS_LA: [u8; 16] = [0x71; 16];
+        const NS_LB: [u8; 16] = [0x72; 16];
+        for cut_idx in 0..=2_usize {
+            let req = puts(
+                &facts,
+                0xc4,
+                u64::try_from(cut_idx).unwrap() + 1,
+                &[(NS_LA, b"la", b"va"), (NS_LB, b"lb", b"vb")],
+            );
+            let mut c = node(&db).await.0;
+            engine::cut::arm(facts.dataset, cut_idx);
+            assert!(engine::commit(&mut c, &LocalCrypto, &facts, &req)
+                .await
+                .is_err());
+            c.discard().await;
+            let mut check = raw(&db);
+            let locks: u64 = check
+                .exec_first(
+                    "SELECT COUNT(*) FROM busbar_v4_locks WHERE ns IN (?, ?)",
+                    (NS_LA.as_slice(), NS_LB.as_slice()),
+                )
+                .unwrap()
+                .unwrap();
+            let slots: u64 = check
+                .exec_first(
+                    "SELECT COUNT(*) FROM busbar_v4_slots WHERE writer = ?",
+                    ([0xc4_u8; 16].as_slice(),),
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(locks, 0, "cut {cut_idx} leaked lock rows");
+            assert_eq!(slots, 0, "cut {cut_idx} leaked slot rows");
+        }
     });
 }

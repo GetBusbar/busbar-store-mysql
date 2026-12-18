@@ -244,10 +244,32 @@ fn lock_taken(answer: Option<i64>) -> Result<(), String> {
 /// The marker verdict (§A5): `true` when this build's native marker is present (current).
 async fn marker(c: &mut Conn) -> Result<bool, String> {
     match c
-        .query::<(Vec<u8>, Vec<u8>)>("SELECT facts, ready FROM busbar_v4_meta WHERE k = X'01'")
+        .query::<(Vec<u8>, Vec<u8>, Vec<u8>)>("SELECT k, facts, ready FROM busbar_v4_meta LIMIT 2")
         .await
     {
-        Ok(rows) => verdict(&rows),
+        Ok(rows) => {
+            if rows.len() > 1 {
+                return Err(
+                    "UNKNOWN: the native marker busbar_v4_meta holds more than one row; \
+                     restore the backup taken before the upgrade"
+                        .into(),
+                );
+            }
+            if let Some((k, _, _)) = rows.first() {
+                if k.as_slice() != [1] {
+                    return Err(
+                        "UNKNOWN: the native marker busbar_v4_meta holds an unexpected key; \
+                         restore the backup taken before the upgrade"
+                            .into(),
+                    );
+                }
+            }
+            let pairs: Vec<(Vec<u8>, Vec<u8>)> = rows
+                .into_iter()
+                .map(|(_, facts, ready)| (facts, ready))
+                .collect();
+            verdict(&pairs)
+        }
         // ER_NO_SUCH_TABLE: no marker table, so no marker.
         Err(Wire::MySql(e)) if e.code == 1146 => Ok(false),
         Err(e) => Err(lost(e)),
@@ -634,6 +656,26 @@ async fn count_recoverable(c: &mut Conn, prefix: &str) -> Result<u64, String> {
     .and_then(authoritative)
 }
 
+fn wrap_verify_mismatch(what: String, rolled_back: bool) -> String {
+    const CLASSIFIED: [&str; 8] = [
+        "the mysql store",
+        "UNKNOWN:",
+        "PERMISSION:",
+        "CONFIG:",
+        "LIVE_WRITER",
+        "NEWER:",
+        "UNSUPPORTED:",
+        "VERIFY:",
+    ];
+    if CLASSIFIED.iter().any(|prefix| what.starts_with(prefix)) {
+        what
+    } else if rolled_back {
+        format!("VERIFY: {what}; the upgrade was rolled back, and the next start converts again")
+    } else {
+        format!("VERIFY: {what}; nothing was written")
+    }
+}
+
 /// The preflight (§A5): the whole conversion read-only in one snapshot, so every refusal the
 /// data can cause fires with the source untouched; then the recoverable gate, before any write.
 /// Returns the recoverable count the gate admitted.
@@ -642,15 +684,26 @@ async fn preflight(c: &mut Conn, crypto: &dyn Crypto, gate: Gate<'_>) -> Result<
     let tables = legacy(&mut snapshot, "").await?;
     let mut pass = Pass::new(crypto, false, tables.len());
     pass.all(&mut snapshot, "", &tables).await?;
-    check_source_counts(&mut snapshot, "", &pass, &tables)
+    let source = check_source_counts(&mut snapshot, "", &pass, &tables)
         .await
-        .map_err(|what| {
-            if what.starts_with("the mysql store") || what.starts_with("UNKNOWN:") {
-                what
-            } else {
-                format!("VERIFY: {what}; nothing was written")
-            }
-        })?;
+        .map_err(|what| wrap_verify_mismatch(what, false))?;
+    if let Some(limit) = snapshot.request_limit() {
+        let (s_key, s_val) = summary_row(&source, &pass.emitted, &pass.digest);
+        let rendered = crate::wire::render_statement(
+            PUT,
+            (
+                IMPORT_NS.as_slice(),
+                [0u8; 32].as_slice(),
+                s_key.as_slice(),
+                s_val.as_slice(),
+            )
+                .into(),
+        )
+        .map_err(lost)?;
+        if rendered.len() >= limit {
+            return Err(packet_limit_config(limit, true));
+        }
+    }
     let n0 = count_recoverable(&mut snapshot, "").await?;
     snapshot.commit().await.map_err(lost)?;
     ask(gate, n0, false)?;
@@ -671,9 +724,10 @@ async fn native(c: &mut Conn) -> Result<(), String> {
     for ddl in schema::NATIVE_DDL {
         c.query_drop(ddl).await.map_err(lost)?;
     }
-    schema::inspect_tables(c)
-        .await
-        .map_err(|err| err.into_fail().text().to_owned())
+    schema::inspect_tables(c).await.map_err(|err| match err {
+        Wire::Verdict(fail) => fail.text().to_owned(),
+        other => lost(other),
+    })
 }
 
 /// The stub and its CHECK probe: a server that does not refuse the probe cannot hold the stub.
@@ -1608,7 +1662,7 @@ impl Pass<'_> {
         if self.write && SKIP.with(|s| s.replace(false)) {
             return Ok(());
         }
-        if !crate::engine::scan_row_fits(key.len(), value.len()) {
+        if !crate::engine::record_fits(key.len(), value.len()) {
             let suffix = if self.write {
                 "nothing further was written"
             } else {
@@ -1917,23 +1971,31 @@ async fn convert(
     }
     let source = verify(&mut tx, &pass, &tables).await?;
     let digest = std::mem::take(&mut pass.digest);
-    // SUMMARY: the versions, then per tag 1..=LAST `source_rows`, `emitted`, `consumed` (0); the headless cells
-    // (none: the store groups nothing), `ignored` (0) and the digest.
-    let mut summary = vec![Cell::Int(3), Cell::Int(i64::from(schema::PHYSICAL_VERSION))];
-    let int = |v: u64| Cell::Int(i64::try_from(v).unwrap_or(i64::MAX));
-    let tags = 1..=usize::from(table::LAST);
-    for (&read, &emitted) in source[tags.clone()].iter().zip(&pass.emitted[tags]) {
-        summary.extend([int(read), int(emitted), Cell::Int(0)]);
-    }
-    summary.extend([Cell::Int(0), Cell::Int(0), Cell::Blob(&digest)]);
-    let value = SecureVec::from(cells::value(&summary));
-    drop(summary);
-    let key = SecureVec::from(cells::key(table::SUMMARY, &[]));
+    let (key, value) = summary_row(&source, &pass.emitted, &digest);
     put_import(&mut tx, crypto, key, value).await?;
     tx.exec_drop(MARK, (facts(crypto)?,)).await.map_err(lost)?;
     boundary("commit")?;
     tx.commit().await.map_err(lost)?;
     Ok((pass.emitted, source))
+}
+
+fn summary_row(
+    source: &[u64; TAG_COUNT],
+    emitted: &[u64; TAG_COUNT],
+    digest: &[u8],
+) -> (SecureVec, SecureVec) {
+    // SUMMARY: the versions, then per tag 1..=LAST `source_rows`, `emitted`, `consumed` (0); the headless cells
+    // (none: the store groups nothing), `ignored` (0) and the digest.
+    let mut summary = vec![Cell::Int(3), Cell::Int(i64::from(schema::PHYSICAL_VERSION))];
+    let int = |v: u64| Cell::Int(i64::try_from(v).unwrap_or(i64::MAX));
+    let tags = 1..=usize::from(table::LAST);
+    for (&read, &emitted) in source[tags.clone()].iter().zip(&emitted[tags]) {
+        summary.extend([int(read), int(emitted), Cell::Int(0)]);
+    }
+    summary.extend([Cell::Int(0), Cell::Int(0), Cell::Blob(digest)]);
+    let value = SecureVec::from(cells::value(&summary));
+    let key = SecureVec::from(cells::key(table::SUMMARY, &[]));
+    (key, value)
 }
 
 async fn check_source_counts(
@@ -1988,13 +2050,7 @@ async fn verify(
     };
     let source = check_source_counts(c, SAVED, pass, tables)
         .await
-        .map_err(|what| {
-            if what.starts_with("the mysql store") || what.starts_with("UNKNOWN:") {
-                what
-            } else {
-                refuse(what)
-            }
-        })?;
+        .map_err(|what| wrap_verify_mismatch(what, true))?;
     let mut after: Option<Vec<u8>> = None;
     let mut seen = 0u64;
     loop {
@@ -2054,8 +2110,14 @@ async fn verify(
             last = Some(hash.clone());
         }
         let derived = derive_page(c, &page, tables).await?;
-        for ((_, key, value), derived) in page.iter().zip(derived) {
+        for ((hash, key, value), derived) in page.iter().zip(derived) {
             seen += 1;
+            let expected_hash = import_hash(pass.crypto, key)?;
+            if hash.as_slice() != expected_hash.as_slice() {
+                return Err(refuse(
+                    "an IMPORT row's address_hash does not match its key".to_owned(),
+                ));
+            }
             if derived.as_deref() != Some(value.as_slice()) {
                 let tag = usize::from(key.first().copied().unwrap_or(0));
                 return Err(refuse(format!(
