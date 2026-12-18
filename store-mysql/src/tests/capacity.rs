@@ -350,7 +350,7 @@ fn unqualified_native_server_packet_failure_remains_unknown() {
                     namespace: [4; 16],
                     tag: wire::MUTATION_DELETE_RANGE,
                     key_len: u32::try_from(value.len()).unwrap(),
-                    exact_length: u32::try_from(value.len()).unwrap(),
+                    exact_length: u64::try_from(value.len()).unwrap(),
                 },
                 &[],
             )
