@@ -1521,7 +1521,10 @@ pub(crate) async fn scan(
         } else {
             head_cursor = (start_raw.to_vec(), start_strict);
         }
-        'scan: while keep_going {
+        'scan: loop {
+            if !keep_going {
+                break;
+            }
             let op = if head_cursor.1 { ">" } else { ">=" };
             let raw_rows: Vec<(Vec<u8>, Vec<u8>, u64, u64)> = tx
                 .exec(

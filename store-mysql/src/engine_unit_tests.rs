@@ -1569,7 +1569,7 @@ fn slotted_commit_replays_when_retried_under_smaller_packet_limit() {
             key_len: 1,
             exact_length: 0,
         },
-        &[&[b'k'][..], &payload[..]].concat(),
+        &[b"k".as_slice(), &payload[..]].concat(),
     )
     .unwrap();
     cand.put(wire::tag::RESULT, b"result").unwrap();
