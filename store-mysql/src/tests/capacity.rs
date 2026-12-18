@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::engine::{self, CommitReq};
-use busbar_plugin_sdk::records::{Records, Reply, Writer};
+use busbar_plugin_sdk::records::{Appender, Records, Reply, Writer};
 use busbar_plugin_sdk::store as wire;
 use busbar_plugin_sdk::typed::store::{Rows, Values};
 
@@ -617,9 +617,9 @@ fn read_refuses_mismatched_stored_identity_even_after_reply_limit_overflow() {
                 .code,
             wire::COMMIT_APPLIED
         );
-        // Also store two 9 MiB records so a read naming both overflows REPLY_BYTES (16 MiB).
+        // Frame the 18 MiB request without applying Reply's 16 MiB cap until the read.
         let big = vec![b'b'; 9 * 1024 * 1024];
-        let mut out_cand = Reply::new();
+        let mut out_cand = Appender::adopt(Vec::new());
         out_cand
             .put_pod(
                 wire::tag::CAND_HEAD,
@@ -764,7 +764,7 @@ fn read_interleaved_two_namespaces_over_64_addresses_preserves_exact_order() {
         assert_eq!(answer(&mut conn, &req).await.code, wire::COMMIT_APPLIED);
 
         // 70 addresses (> VALUE_BATCH 64) interleaved across ns_a and ns_b, with duplicates and absent keys.
-        let mut specs: Vec<([u8; 16], Vec<u8>, Option<Vec<u8>>)> = Vec::new();
+        let mut specs = Vec::new();
         for idx in 0..70usize {
             let ns = if idx % 2 == 0 { ns_a } else { ns_b };
             let tag = if idx % 2 == 0 { 'a' } else { 'b' };

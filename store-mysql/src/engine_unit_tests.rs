@@ -1134,10 +1134,7 @@ fn commit_batches_predicate_and_mutation_collision_reads_in_in_clauses() {
     let server = std::thread::spawn(move || {
         let mut sock = accept(&listener);
         let mut queries = Vec::new();
-        loop {
-            let Some((_, body)) = read_packet(&mut sock) else {
-                break;
-            };
+        while let Some((_, body)) = read_packet(&mut sock) {
             let sql = String::from_utf8_lossy(&body[1..]).into_owned();
             queries.push(sql.clone());
             if sql.starts_with("SELECT TIMESTAMPDIFF") {
@@ -1156,11 +1153,10 @@ fn commit_batches_predicate_and_mutation_collision_reads_in_in_clauses() {
             } else if sql.starts_with("SELECT address_hash,OCTET_LENGTH") {
                 // Predicates absent.
                 send_result(&mut sock, &[BLOB, LONGLONG, LONGLONG], &[]);
-            } else if sql.starts_with("SELECT address_hash,raw_key") {
-                // Mutation pre-read keys absent.
-                send_result(&mut sock, &[BLOB, BLOB], &[]);
-            } else if sql.starts_with("SELECT raw_key,value") {
-                // Generation absent.
+            } else if sql.starts_with("SELECT address_hash,raw_key")
+                || sql.starts_with("SELECT raw_key,value")
+            {
+                // Both mutation pre-read keys and the generation are absent.
                 send_result(&mut sock, &[BLOB, BLOB], &[]);
             } else {
                 sock.write_all(&packet(1, &OK)).unwrap();

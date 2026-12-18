@@ -306,10 +306,8 @@ fn auth_switch_refuses_unexpected_scramble_lengths_and_clears_nonce_on_success()
         let server = std::thread::spawn(move || {
             let (mut socket, _) = listener.accept().unwrap();
             let _ = socket.write_all(&packet(0, &switch_payload));
-            if reply_ok {
-                if crate::mock_mysql::read_packet(&mut socket).is_some() {
-                    let _ = socket.write_all(&packet(2, &OK));
-                }
+            if reply_ok && crate::mock_mysql::read_packet(&mut socket).is_some() {
+                let _ = socket.write_all(&packet(2, &OK));
             }
         });
         let runtime = tokio::runtime::Builder::new_current_thread()
