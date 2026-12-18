@@ -546,7 +546,9 @@ fn commit_hashes_each_address_once_per_exclusive_namespace() {
             .await
             .unwrap();
         let digests = crypto.0.load(std::sync::atomic::Ordering::Relaxed);
-        println!("commit digests: {digests} for {N} exclusive namespaces (mutation + generation address each)");
+        println!(
+            "commit digests: {digests} for {N} exclusive namespaces (mutation + generation address each)"
+        );
         assert_eq!(answer.code, wire::COMMIT_APPLIED);
         let generations: Option<u64> = raw(&db)
             .query_first("SELECT COUNT(*) FROM busbar_v4_records WHERE value = X'0100000000000000'")
@@ -593,7 +595,8 @@ fn decode_read_values(out: &Values) -> Vec<Option<Vec<u8>>> {
         wire::READ_VALUES
     );
     let mut values = Vec::new();
-    while let Some(rec) = records.next_rec().unwrap() {
+    while let Some(rec) = records.next_rec() {
+        let rec = rec.unwrap();
         assert_eq!(rec.tag, wire::tag::VALUE);
         let (hdr, body) = rec.pod_tail::<wire::ValueRec>().unwrap();
         values.push((hdr.found == 1).then(|| body.to_vec()));
@@ -777,7 +780,6 @@ fn read_interleaved_two_namespaces_over_64_addresses_preserves_exact_order() {
         }
         let addrs: Vec<([u8; 16], &[u8])> =
             specs.iter().map(|(ns, k, _)| (*ns, k.as_slice())).collect();
-        let expected: Vec<Option<Vec<u8>>> = specs.into_iter().map(|(_, _, v)| v).collect();
         let mut out = Values::new();
         engine::read(
             &mut conn,
@@ -788,6 +790,7 @@ fn read_interleaved_two_namespaces_over_64_addresses_preserves_exact_order() {
         )
         .await
         .unwrap();
+        let expected: Vec<Option<Vec<u8>>> = specs.into_iter().map(|(_, _, v)| v).collect();
         assert_eq!(decode_read_values(&out), expected);
     });
 }

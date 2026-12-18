@@ -880,7 +880,7 @@ fn read_stops_fetching_values_on_probed_overflow_and_refuses_length_mismatch() {
     rt.block_on(async {
         let stream = std::net::TcpStream::connect(addr).unwrap();
         let mut conn = Conn::open_socket(&crypto, &opts, stream).await.unwrap();
-        let mut out = wire::Values::new();
+        let mut out = Values::new();
         let err = read(&mut conn, &crypto, &facts, &req, &mut out)
             .await
             .unwrap_err();
@@ -932,7 +932,7 @@ fn read_stops_fetching_values_on_probed_overflow_and_refuses_length_mismatch() {
     rt.block_on(async {
         let stream = std::net::TcpStream::connect(addr).unwrap();
         let mut conn = Conn::open_socket(&crypto, &opts, stream).await.unwrap();
-        let mut out = wire::Values::new();
+        let mut out = Values::new();
         let err = read(
             &mut conn,
             &crypto,
@@ -1016,7 +1016,7 @@ fn scan_pushes_prefix_and_after_into_server_queries() {
     rt.block_on(async {
         let stream = std::net::TcpStream::connect(addr).unwrap();
         let mut conn = Conn::open_socket(&crypto, &opts, stream).await.unwrap();
-        let mut out = wire::Rows::new();
+        let mut out = Rows::new();
         scan(&mut conn, &crypto, &facts, &req, &mut out)
             .await
             .unwrap();
