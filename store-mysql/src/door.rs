@@ -139,7 +139,9 @@ impl Plugin for MysqlStore {
 
 /// The open's work on its one connection, with the host's crypto, its `migrate_admit` gate and its log.
 async fn start(conn: &mut Conn, cx: Ctx<'static>) -> Result<Facts, Fail> {
-    let gate = |n: u64| migrate_admit(cx, n).map_err(|_| cold::not_admitted(n));
+    let gate = |n: u64, after_rename: bool| {
+        migrate_admit(cx, n).map_err(|_| cold::not_admitted(n, after_rename))
+    };
     open_store(conn, &cx, &gate, &|done: &Done| cold::report(cx, done)).await
 }
 

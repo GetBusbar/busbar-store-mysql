@@ -761,3 +761,452 @@ fn a_read_batch_statement_binds_one_placeholder_per_address() {
     assert!(sql.starts_with(READ_VALUES) && sql.ends_with("?)"), "{sql}");
     assert_eq!(sql.matches('?').count(), 1 + VALUE_BATCH, "{sql}");
 }
+
+#[test]
+fn hash_batch_rows_bounds_read_and_scan_in_statements_to_request_limit() {
+    for template in [READ_LENGTHS, READ_VALUES, READ_KEYS, SCAN_VALUES] {
+        for bound in [1024, 4096] {
+            let rows = hash_batch_rows(template, VALUE_BATCH, Some(bound)).unwrap();
+            assert!((1..VALUE_BATCH).contains(&rows), "{bound}: {rows}");
+            assert!(
+                !slot::capacity_exceeded([1, hash_batch_len(template, rows).unwrap()], bound),
+                "{bound}: {rows}"
+            );
+            assert!(
+                slot::capacity_exceeded([1, hash_batch_len(template, rows + 1).unwrap()], bound),
+                "{bound}: {rows}"
+            );
+        }
+    }
+}
+
+#[test]
+fn read_stops_fetching_values_on_probed_overflow_and_refuses_length_mismatch() {
+    use self::scripted::*;
+    use std::io::Write;
+    use std::sync::atomic::AtomicUsize;
+
+    let ns = [2u8; 16];
+    let hash_of = |k: &[u8]| -> [u8; 32] {
+        let mut cat = ns.to_vec();
+        cat.extend_from_slice(k);
+        crate::local_crypto::sha256(&cat)
+    };
+    let h1 = hash_of(b"k1");
+    let h2 = hash_of(b"k2");
+
+    // Case A: probed sizes > REPLY_BYTES -> client uses READ_KEYS and never READ_VALUES.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let mut sock = accept(&listener);
+        let mut seen = Vec::new();
+        // READ COMMITTED, START TRANSACTION, LOCK_S
+        for _ in 0..3 {
+            let (_, body) = read_packet(&mut sock).unwrap();
+            seen.push(String::from_utf8_lossy(&body[1..]).into_owned());
+            if seen.last().unwrap().starts_with("SELECT ns FROM") {
+                send_result(&mut sock, &[BLOB], &[text_row(&[Some(ns.as_slice())])]);
+            } else {
+                sock.write_all(&packet(1, &OK)).unwrap();
+            }
+        }
+        // READ_LENGTHS -> two 9 MiB rows
+        let (_, body) = read_packet(&mut sock).unwrap();
+        let sql = String::from_utf8_lossy(&body[1..]).into_owned();
+        assert!(sql.contains("OCTET_LENGTH(value)"), "{sql}");
+        seen.push(sql);
+        let len_9m = (9 * 1024 * 1024).to_string();
+        send_result(
+            &mut sock,
+            &[BLOB, LONGLONG, LONGLONG],
+            &[
+                text_row(&[Some(h1.as_slice()), Some(b"2"), Some(len_9m.as_bytes())]),
+                text_row(&[Some(h2.as_slice()), Some(b"2"), Some(len_9m.as_bytes())]),
+            ],
+        );
+        // Must be READ_KEYS, NOT READ_VALUES.
+        let (_, body) = read_packet(&mut sock).unwrap();
+        let sql = String::from_utf8_lossy(&body[1..]).into_owned();
+        assert!(sql.starts_with("SELECT address_hash,raw_key FROM"), "{sql}");
+        seen.push(sql);
+        send_result(
+            &mut sock,
+            &[BLOB, BLOB],
+            &[
+                text_row(&[Some(h1.as_slice()), Some(b"k1")]),
+                text_row(&[Some(h2.as_slice()), Some(b"k2")]),
+            ],
+        );
+        // CLOCK + COMMIT
+        let _ = read_packet(&mut sock).unwrap();
+        send_result(&mut sock, &[LONGLONG], &[text_row(&[Some(b"1700000000")])]);
+        let _ = read_packet(&mut sock).unwrap();
+        sock.write_all(&packet(1, &OK)).unwrap();
+        seen
+    });
+
+    let opts = crate::opts::Opts::parse(&format!(
+        "mysql://u@127.0.0.1:{}/d?ssl-mode=DISABLED",
+        addr.port()
+    ))
+    .unwrap();
+    let crypto = CountingCrypto {
+        sha256: AtomicUsize::new(0),
+    };
+    let facts = Facts {
+        dataset: [1; 16],
+        atomic_domain: [2; 16],
+        clock_authority: [3; 16],
+        physical_version: crate::schema::PHYSICAL_VERSION,
+    };
+    let req = ReadReq {
+        dataset: [1; 16],
+        guard: wire::TimeGuard {
+            flags: 0,
+            _r: 0,
+            not_before: 0,
+            before: 0,
+        },
+        addresses: vec![
+            (ns, SecureVec::from(b"k1".as_slice())),
+            (ns, SecureVec::from(b"k2".as_slice())),
+        ],
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let stream = std::net::TcpStream::connect(addr).unwrap();
+        let mut conn = Conn::open_socket(&crypto, &opts, stream).await.unwrap();
+        let mut out = Values::new();
+        let err = read(&mut conn, &crypto, &facts, &req, &mut out)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), failed::F_LIMIT);
+    });
+    let seen = server.join().unwrap();
+    assert!(!seen
+        .iter()
+        .any(|s| s.contains("address_hash,raw_key,value")));
+
+    // Case B: probed value length differs from fetched value length -> F_INTERNAL.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let mut sock = accept(&listener);
+        for _ in 0..3 {
+            let (_, body) = read_packet(&mut sock).unwrap();
+            let sql = String::from_utf8_lossy(&body[1..]).into_owned();
+            if sql.starts_with("SELECT ns FROM") {
+                send_result(&mut sock, &[BLOB], &[text_row(&[Some(ns.as_slice())])]);
+            } else {
+                sock.write_all(&packet(1, &OK)).unwrap();
+            }
+        }
+        // READ_LENGTHS reports value_len = 5.
+        let _ = read_packet(&mut sock).unwrap();
+        send_result(
+            &mut sock,
+            &[BLOB, LONGLONG, LONGLONG],
+            &[text_row(&[Some(h1.as_slice()), Some(b"2"), Some(b"5")])],
+        );
+        // READ_VALUES returns value of length 6 ("tamper").
+        let _ = read_packet(&mut sock).unwrap();
+        send_result(
+            &mut sock,
+            &[BLOB, BLOB, BLOB],
+            &[text_row(&[
+                Some(h1.as_slice()),
+                Some(b"k1"),
+                Some(b"tamper"),
+            ])],
+        );
+    });
+    let opts = crate::opts::Opts::parse(&format!(
+        "mysql://u@127.0.0.1:{}/d?ssl-mode=DISABLED",
+        addr.port()
+    ))
+    .unwrap();
+    rt.block_on(async {
+        let stream = std::net::TcpStream::connect(addr).unwrap();
+        let mut conn = Conn::open_socket(&crypto, &opts, stream).await.unwrap();
+        let mut out = Values::new();
+        let err = read(
+            &mut conn,
+            &crypto,
+            &facts,
+            &ReadReq {
+                dataset: [1; 16],
+                guard: wire::TimeGuard {
+                    flags: 0,
+                    _r: 0,
+                    not_before: 0,
+                    before: 0,
+                },
+                addresses: vec![(ns, SecureVec::from(b"k1".as_slice()))],
+            },
+            &mut out,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), failed::F_INTERNAL);
+    });
+    server.join().unwrap();
+}
+
+#[test]
+fn scan_pushes_prefix_and_after_into_server_queries() {
+    use self::scripted::*;
+    use std::io::Write;
+    use std::sync::atomic::AtomicUsize;
+
+    let ns = [2u8; 16];
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let mut sock = accept(&listener);
+        // SET ISOLATION, START TRANSACTION
+        for _ in 0..2 {
+            let _ = read_packet(&mut sock).unwrap();
+            sock.write_all(&packet(1, &OK)).unwrap();
+        }
+        // generation lookup -> empty
+        let _ = read_packet(&mut sock).unwrap();
+        send_result(&mut sock, &[BLOB, BLOB], &[]);
+        // scan_key_batch lengths -> empty
+        let (_, body) = read_packet(&mut sock).unwrap();
+        let sql = String::from_utf8_lossy(&body[1..]).into_owned();
+        send_result(&mut sock, &[BLOB, LONGLONG, LONGLONG], &[]);
+        // COMMIT
+        let _ = read_packet(&mut sock).unwrap();
+        sock.write_all(&packet(1, &OK)).unwrap();
+        sql
+    });
+    let opts = crate::opts::Opts::parse(&format!(
+        "mysql://u@127.0.0.1:{}/d?ssl-mode=DISABLED",
+        addr.port()
+    ))
+    .unwrap();
+    let crypto = CountingCrypto {
+        sha256: AtomicUsize::new(0),
+    };
+    let facts = Facts {
+        dataset: [1; 16],
+        atomic_domain: [2; 16],
+        clock_authority: [3; 16],
+        physical_version: crate::schema::PHYSICAL_VERSION,
+    };
+    let req = ScanReq {
+        dataset: [1; 16],
+        namespace: ns,
+        max_rows: 10,
+        max_bytes: 1024,
+        generation: 0,
+        allow_change: true,
+        pinned: false,
+        prefix: SecureVec::from(b"p".as_slice()),
+        after: Some(SecureVec::from(b"pa".as_slice())),
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let stream = std::net::TcpStream::connect(addr).unwrap();
+        let mut conn = Conn::open_socket(&crypto, &opts, stream).await.unwrap();
+        let mut out = Rows::new();
+        scan(&mut conn, &crypto, &facts, &req, &mut out)
+            .await
+            .unwrap();
+    });
+    let sql = server.join().unwrap();
+    assert!(sql.contains("LEFT(raw_key,1)=X'70'"), "{sql}");
+    assert!(sql.contains("raw_key>X'7061'"), "{sql}");
+}
+
+#[test]
+fn delete_range_pushes_length_and_prefix_and_candidate_fits_measures_prefix() {
+    let ns = [2u8; 16];
+    let prefix = vec![b'p'; 512];
+    let mut out = Reply::new();
+    out.put_pod(
+        wire::tag::CAND_HEAD,
+        &wire::CandHead {
+            id: wire::AttemptId {
+                dataset: [1; 16],
+                writer: [7; 16],
+                operation: [8; 16],
+                writer_epoch: 1,
+                execution_epoch: 1,
+            },
+            codec: wire::CODEC_VERSION,
+            slot: 0,
+            seq: 1,
+            guard: wire::TimeGuard {
+                flags: 0,
+                _r: 0,
+                not_before: 0,
+                before: 0,
+            },
+        },
+    )
+    .unwrap();
+    out.put_pod_tail(
+        wire::tag::MUTATION,
+        &wire::MutationRec {
+            namespace: ns,
+            tag: wire::MUTATION_DELETE_RANGE,
+            key_len: prefix.len() as u32,
+            exact_length: 600,
+        },
+        &prefix,
+    )
+    .unwrap();
+    out.put(wire::tag::RESULT, b"result").unwrap();
+    let req = CommitReq::decode(out.as_bytes(), [9; 32], usize::MAX).unwrap();
+    // 512-byte prefix hex-expands to > 1024 bytes in DELETE_KEYS/DELETE_LENGTHS, so bound=1024 must refuse.
+    assert!(!candidate_fits(&req, 1024).unwrap());
+    assert!(candidate_fits(&req, 4096).unwrap());
+}
+
+#[test]
+fn commit_batches_predicate_and_mutation_collision_reads_in_in_clauses() {
+    use self::scripted::*;
+    use std::io::Write;
+    use std::sync::atomic::AtomicUsize;
+
+    let ns = [4u8; 16];
+    let mut out = Reply::new();
+    out.put_pod(
+        wire::tag::CAND_HEAD,
+        &wire::CandHead {
+            id: wire::AttemptId {
+                dataset: [1; 16],
+                writer: [7; 16],
+                operation: [8; 16],
+                writer_epoch: 1,
+                execution_epoch: 1,
+            },
+            codec: wire::CODEC_VERSION,
+            slot: 0,
+            seq: 1,
+            guard: wire::TimeGuard {
+                flags: 0,
+                _r: 0,
+                not_before: 0,
+                before: 0,
+            },
+        },
+    )
+    .unwrap();
+    for k in [b"p1".as_slice(), b"p2"] {
+        out.put_pod_tail(
+            wire::tag::PREDICATE,
+            &wire::PredicateRec {
+                namespace: ns,
+                tag: wire::PREDICATE_ABSENT,
+                key_len: k.len() as u32,
+            },
+            k,
+        )
+        .unwrap();
+    }
+    for (k, v) in [(b"m1".as_slice(), b"v1".as_slice()), (b"m2", b"v2")] {
+        out.put_pod_tail(
+            wire::tag::MUTATION,
+            &wire::MutationRec {
+                namespace: ns,
+                tag: wire::MUTATION_PUT,
+                key_len: k.len() as u32,
+                exact_length: 0,
+            },
+            &[k, v].concat(),
+        )
+        .unwrap();
+    }
+    out.put(wire::tag::RESULT, b"result").unwrap();
+    let req = CommitReq::decode(out.as_bytes(), [9; 32], usize::MAX).unwrap();
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let mut sock = accept(&listener);
+        let mut queries = Vec::new();
+        while let Some((_, body)) = read_packet(&mut sock) {
+            let sql = String::from_utf8_lossy(&body[1..]).into_owned();
+            queries.push(sql.clone());
+            if sql.starts_with("SELECT TIMESTAMPDIFF") {
+                send_result(&mut sock, &[LONGLONG], &[text_row(&[Some(b"1700000000")])]);
+            } else if sql.starts_with("SELECT seq,fp,verdict,observed") {
+                send_result(
+                    &mut sock,
+                    &[LONGLONG, BLOB, LONGLONG, LONGLONG],
+                    &[text_row(&[
+                        Some(b"0"),
+                        Some(&[0u8; 32]),
+                        Some(b"0"),
+                        Some(b"0"),
+                    ])],
+                );
+            } else if sql.starts_with("SELECT address_hash,OCTET_LENGTH") {
+                // Predicates absent.
+                send_result(&mut sock, &[BLOB, LONGLONG, LONGLONG], &[]);
+            } else if sql.starts_with("SELECT address_hash,raw_key")
+                || sql.starts_with("SELECT raw_key,value")
+            {
+                // Both mutation pre-read keys and the generation are absent.
+                send_result(&mut sock, &[BLOB, BLOB], &[]);
+            } else {
+                sock.write_all(&packet(1, &OK)).unwrap();
+                if sql == "COMMIT" {
+                    break;
+                }
+            }
+        }
+        queries
+    });
+
+    let opts = crate::opts::Opts::parse(&format!(
+        "mysql://u@127.0.0.1:{}/d?ssl-mode=DISABLED",
+        addr.port()
+    ))
+    .unwrap();
+    let crypto = CountingCrypto {
+        sha256: AtomicUsize::new(0),
+    };
+    let facts = Facts {
+        dataset: [1; 16],
+        atomic_domain: [2; 16],
+        clock_authority: [3; 16],
+        physical_version: crate::schema::PHYSICAL_VERSION,
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let stream = std::net::TcpStream::connect(addr).unwrap();
+        let mut conn = Conn::open_socket(&crypto, &opts, stream).await.unwrap();
+        let res = commit(&mut conn, &crypto, &facts, &req).await.unwrap();
+        assert_eq!(res.code, wire::COMMIT_APPLIED);
+    });
+    let queries = server.join().unwrap();
+    // 1 batched READ_LENGTHS for 2 predicates (2 hashes in IN) + 1 batched READ_KEYS for 2 PUTs (2 hashes in IN).
+    assert!(
+        queries.iter().any(|q| q
+            .starts_with("SELECT address_hash,OCTET_LENGTH(raw_key),OCTET_LENGTH(value)")
+            && q.contains("address_hash IN (X'")
+            && q.matches("X'").count() == 3),
+        "{queries:?}"
+    );
+    assert!(
+        queries
+            .iter()
+            .any(|q| q.starts_with("SELECT address_hash,raw_key FROM")
+                && q.contains("address_hash IN (X'")
+                && q.matches("X'").count() == 3),
+        "{queries:?}"
+    );
+}

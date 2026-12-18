@@ -202,8 +202,41 @@ fn observer(url: &str) -> mysql::Conn {
     mysql::Conn::new(opts).unwrap()
 }
 
-/// A new empty database beside the dedicated one, granted to the store's user; its URL.
-fn database(url: &str, tag: &str) -> String {
+struct TempDb {
+    url: String,
+    admin_url: String,
+    name: String,
+}
+
+impl std::ops::Deref for TempDb {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        &self.url
+    }
+}
+
+impl AsRef<str> for TempDb {
+    fn as_ref(&self) -> &str {
+        &self.url
+    }
+}
+
+impl Drop for TempDb {
+    fn drop(&mut self) {
+        let password =
+            std::env::var("BUSBAR_TEST_MYSQL_ROOT_PASSWORD").unwrap_or_else(|_| "busbar".into());
+        let opts = mysql::OptsBuilder::from_opts(raw_options(&self.admin_url))
+            .user(Some("root"))
+            .pass(Some(password));
+        if let Ok(mut admin) = mysql::Conn::new(opts) {
+            let _ = admin.query_drop(format!("DROP DATABASE IF EXISTS {}", self.name));
+        }
+    }
+}
+
+/// A new empty database beside the dedicated one, granted to the store's user; dropped when the guard leaves scope.
+fn database(url: &str, tag: &str) -> TempDb {
     let name = format!("busbar_mig_{tag}_{}", std::process::id());
     let user = Opts::parse(url)
         .unwrap_or_else(|_| panic!("invalid plugin fixture configuration"))
@@ -225,14 +258,19 @@ fn database(url: &str, tag: &str) -> String {
         .split_once('?')
         .map_or((url, None), |(b, q)| (b, Some(q)));
     let (server, _) = base.rsplit_once('/').expect("the URL names its database");
-    match query {
+    let db_url = match query {
         Some(query) => format!("{server}/{name}?{query}"),
         None => format!("{server}/{name}"),
+    };
+    TempDb {
+        url: db_url,
+        admin_url: url.to_owned(),
+        name,
     }
 }
 
 /// A database holding the recorded 1.5.5 store, with `extra` statements run after it.
-fn store_1_5_5(url: &str, tag: &str, extra: &[&str]) -> String {
+fn store_1_5_5(url: &str, tag: &str, extra: &[&str]) -> TempDb {
     let db = database(url, tag);
     let password =
         std::env::var("BUSBAR_TEST_MYSQL_ROOT_PASSWORD").unwrap_or_else(|_| "busbar".into());
@@ -283,7 +321,7 @@ fn step(url: &str, gate: &(dyn Fn(u64) -> Result<(), String> + Sync)) -> Result<
     run(async {
         let opened = Conn::open_socket(&LocalCrypto, &opts, stream).await;
         match opened {
-            Ok(mut c) => data(&mut c, &LocalCrypto, gate).await,
+            Ok(mut c) => data(&mut c, &LocalCrypto, &|n, _| gate(n)).await,
             Err(e) => panic!("the test MySQL session handshakes: {e}"),
         }
     })
@@ -1845,54 +1883,43 @@ fn later_boot_quarantine_detects_recreated_tables_and_orphans() {
 #[test]
 fn validated_page_and_count_queries_enforce_table_and_fragment_allowlists() {
     let mut query = String::new();
-    let single = [super::KeyCol::bare("`id`")];
     super::write_page_query(
         &mut query,
         "`id`, `display``name`, COALESCE(OCTET_LENGTH(`a-b`), 0)",
         super::SAVED,
         "api_keys",
-        &single,
-        true,
+        &["`id`", "`model`"],
+        Some(&["?", "CONVERT(? USING utf8mb4) COLLATE utf8mb4_0900_ai_ci"]),
         64,
     )
     .expect("allowlisted table and valid quoted fragments");
     assert_eq!(
         query,
         "SELECT `id`, `display``name`, COALESCE(OCTET_LENGTH(`a-b`), 0) FROM busbar155_api_keys \
-         WHERE `id` > ? ORDER BY `id` LIMIT 64"
-    );
-    let legacy = super::Legacy::with_collations(
-        "usage_metering",
-        busbar_plugin_sdk::typed::store::R0_METERING,
-        vec!["scope".into(), "bucket".into(), "count".into()],
-        &["scope".into(), "bucket".into()],
-        &[
-            (
-                "scope".into(),
-                Some("utf8mb4".into()),
-                Some("utf8mb4_0900_ai_ci".into()),
-            ),
-            ("bucket".into(), None, None),
-        ],
+         WHERE `id` > ? OR (`id` = ? AND `model` > CONVERT(? USING utf8mb4) COLLATE utf8mb4_0900_ai_ci) \
+         ORDER BY `id`, `model` LIMIT 64"
     );
     super::write_page_query(
         &mut query,
-        "`scope`, `bucket`",
+        "`a`, `b`, `c`",
         super::SAVED,
-        "usage_metering",
-        &legacy.key_cols,
-        true,
-        64,
+        "usage_windows",
+        &["`a`", "`b`", "`c`"],
+        Some(&["?", "?", "?"]),
+        16,
     )
-    .expect("composite keyset query in native PK order");
+    .unwrap();
     assert_eq!(
         query,
-        "SELECT `scope`, `bucket` FROM busbar155_usage_metering \
-         WHERE (`scope` > CONVERT(? USING utf8mb4) COLLATE utf8mb4_0900_ai_ci) \
-         OR (`scope` = CONVERT(? USING utf8mb4) COLLATE utf8mb4_0900_ai_ci AND `bucket` > ?) \
-         ORDER BY `scope`, `bucket` LIMIT 64"
+        "SELECT `a`, `b`, `c` FROM busbar155_usage_windows \
+         WHERE `a` > ? OR (`a` = ? AND (`b` > ? OR (`b` = ? AND `c` > ?))) \
+         ORDER BY `a`, `b`, `c` LIMIT 16"
     );
-    let expanded = super::cursor_params(&[Value::Bytes(b"k".to_vec()), Value::Int(7)]);
+    let crate::wire::Params::Positional(expanded) =
+        super::expanded_cursor_params(&[Value::Bytes(b"k".to_vec()), Value::Int(7)])
+    else {
+        panic!("expected positional cursor params");
+    };
     assert_eq!(
         expanded,
         vec![
@@ -1907,19 +1934,351 @@ fn validated_page_and_count_queries_enforce_table_and_fragment_allowlists() {
     );
     assert!(super::count_query("evil_", "api_keys").is_err());
     assert!(super::count_query("", "api_keys; DROP TABLE api_keys").is_err());
-    let bare_id = [super::KeyCol::bare("id")];
     assert!(super::write_page_query(
         &mut query,
         "id; DROP TABLE api_keys",
         "",
         "api_keys",
-        &bare_id,
-        false,
+        &["`id`"],
+        None,
         10
     )
     .is_err());
     assert!(
-        super::write_page_query(&mut query, "`unclosed", "", "api_keys", &bare_id, false, 10)
+        super::write_page_query(&mut query, "`unclosed", "", "api_keys", &["`id`"], None, 10)
             .is_err()
     );
+    assert!(super::write_page_query(
+        &mut query,
+        "`id`",
+        "",
+        "api_keys",
+        &["`id`"],
+        Some(&["1=1; DROP TABLE api_keys"]),
+        10
+    )
+    .is_err());
+}
+
+#[test]
+fn specs_and_legacy_collations_page_in_native_pk_order_and_type_lookup_params() {
+    assert_eq!(super::SPECS[0].order, "id");
+    assert_eq!(super::SPECS[2].order, "sub");
+    let uw = super::Legacy::with_collations(
+        "usage_windows",
+        busbar_plugin_sdk::typed::store::R0_USAGE,
+        vec![
+            "window_start".into(),
+            "bucket_scope".into(),
+            "bucket_id".into(),
+            "model".into(),
+        ],
+        &[
+            "window_start".into(),
+            "bucket_scope".into(),
+            "bucket_id".into(),
+            "model".into(),
+        ],
+        &[
+            ("window_start".into(), None, None),
+            (
+                "bucket_scope".into(),
+                Some("utf8mb4".into()),
+                Some("utf8mb4_0900_ai_ci".into()),
+            ),
+            (
+                "bucket_id".into(),
+                Some("ascii".into()),
+                Some("ascii_bin".into()),
+            ),
+            (
+                "model".into(),
+                Some("utf8mb4".into()),
+                Some("utf8mb4_0900_ai_ci".into()),
+            ),
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        uw.order,
+        "`window_start`, `bucket_scope`, `bucket_id`, `model`"
+    );
+    assert_eq!(
+        uw.cursor_rhs,
+        [
+            "?",
+            "CONVERT(? USING utf8mb4) COLLATE utf8mb4_0900_ai_ci",
+            "?",
+            "CONVERT(? USING utf8mb4) COLLATE utf8mb4_0900_ai_ci",
+        ]
+    );
+    assert_eq!(
+        uw.lookup_rhs,
+        [
+            "?",
+            "CONVERT(? USING utf8mb4) COLLATE utf8mb4_0900_ai_ci",
+            "CONVERT(? USING ascii) COLLATE ascii_bin",
+            "CONVERT(? USING utf8mb4) COLLATE utf8mb4_0900_ai_ci",
+        ]
+    );
+    assert_eq!(
+        uw.exact.as_deref(),
+        Some(
+            "`window_start`, CAST(CONVERT(`bucket_scope` USING utf8mb4) AS BINARY), `bucket_id`, CAST(CONVERT(`model` USING utf8mb4) AS BINARY)"
+        )
+    );
+
+    let ak = super::Legacy::with_collations(
+        "api_keys",
+        busbar_plugin_sdk::typed::store::R0_KEY,
+        vec!["id".into()],
+        &["id".into()],
+        &[("id".into(), Some("ascii".into()), Some("ascii_bin".into()))],
+    )
+    .unwrap();
+    assert_eq!(ak.cursor_rhs, ["?"]);
+    assert_eq!(ak.lookup_rhs, ["CONVERT(? USING ascii) COLLATE ascii_bin"]);
+    assert_eq!(ak.exact, None);
+}
+
+#[test]
+fn verify_lookup_splits_batches_to_fit_request_limit_and_preflight_refuses_oversized_rows() {
+    let table = api_keys_table();
+    let labels: Bytes = b"{}".to_vec().into();
+    let seen_selects = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen_clone = seen_selects.clone();
+    let (addr, server) = page_server(move |sql| {
+        if sql.contains("FROM busbar155_api_keys WHERE") {
+            seen_clone.lock().unwrap().push(sql.to_owned());
+            let ids = hex_literals(sql);
+            let rows = (0..32)
+                .filter(|&i| {
+                    ids.iter()
+                        .any(|id| api_key_id(i).as_bytes() == id.as_slice())
+                })
+                .map(|i| api_key_row(i, &labels))
+                .collect::<Vec<_>>();
+            return (api_key_types(), rows);
+        }
+        panic!("unexpected query: {sql}");
+    });
+    run_bounded(async {
+        let mut opts = Opts::parse(&format!(
+            "mysql://u@127.0.0.1:{}/d?ssl-mode=DISABLED&max_allowed_packet=1024",
+            addr.port()
+        ))
+        .unwrap();
+        opts.max_allowed_packet = Some(1024);
+        let stream = std::net::TcpStream::connect(addr).unwrap();
+        let mut conn = Conn::open_socket(&LocalCrypto, &opts, stream)
+            .await
+            .unwrap();
+        let id_strings: Vec<String> = (0..32).map(api_key_id).collect();
+        let cell_storage: Vec<[super::Cell<'_>; 1]> = id_strings
+            .iter()
+            .map(|id| [super::Cell::Text(id.as_str())])
+            .collect();
+        let key_refs: Vec<&[super::Cell<'_>]> = cell_storage.iter().map(|k| k.as_slice()).collect();
+        let lookup_rhs: Vec<&str> = table.lookup_rhs.iter().map(String::as_str).collect();
+        let rows = super::lookup(
+            &mut conn,
+            &table.select,
+            table.name,
+            &table.order,
+            &lookup_rhs,
+            table.exact.as_deref(),
+            &key_refs,
+        )
+        .await
+        .expect("chunked lookup fits max_allowed_packet=1024");
+        assert_eq!(rows.0.len(), 32);
+        drop(conn);
+    });
+    server.join().unwrap();
+    let batches = seen_selects.lock().unwrap();
+    assert!(
+        batches.len() > 1,
+        "expected split lookup batches: {batches:?}"
+    );
+    for sql in batches.iter() {
+        assert!(sql.len() < 1024, "batch exceeded 1024 bytes: {}", sql.len());
+    }
+
+    // Preflight refuses as CONFIG naming max_allowed_packet when a single row's INSERT exceeds it.
+    let big_labels: Bytes = vec![b'x'; 600].into();
+    let (addr2, server2) = page_server(move |sql| {
+        if sql.contains("FROM api_keys") && is_probe(sql) {
+            return (
+                vec![LONGLONG],
+                vec![probe_row(&api_key_row(0, &big_labels))],
+            );
+        }
+        if sql.contains("FROM api_keys") {
+            return (api_key_types(), vec![api_key_row(0, &big_labels)]);
+        }
+        panic!("unexpected query: {sql}");
+    });
+    run_bounded(async {
+        let opts = Opts::parse(&format!(
+            "mysql://u@127.0.0.1:{}/d?ssl-mode=DISABLED&max_allowed_packet=1024",
+            addr2.port()
+        ))
+        .unwrap();
+        let stream = std::net::TcpStream::connect(addr2).unwrap();
+        let mut conn = Conn::open_socket(&LocalCrypto, &opts, stream)
+            .await
+            .unwrap();
+        let mut pass = super::Pass::new(&CheapCrypto, false, 1);
+        let err = pass.legacy(&mut conn, "", 0, &table).await.unwrap_err();
+        assert!(err.starts_with("CONFIG:"), "{err}");
+        assert!(err.contains("max_allowed_packet"), "{err}");
+        assert_eq!(
+            super::fail_of(err).code(),
+            busbar_plugin_sdk::fail::refused::R_CONFIG
+        );
+        drop(conn);
+    });
+    server2.join().unwrap();
+}
+
+#[test]
+fn rolled_back_database_with_marker_left_in_place_is_refused_without_changes() {
+    let Some(url) = server() else { return };
+    let db = store_1_5_5(&url, "rollback_marker", &[]);
+    step(&db, &never).expect("initial migration succeeds");
+    // Simulate a rollback where the operator ran the recipe except `DROP TABLE busbar_v4_meta`.
+    let mut old = raw(&db);
+    old.query_drop("DROP TABLE busbar_v4_records, busbar_v4_slots, busbar_v4_locks")
+        .unwrap();
+    old.query_drop("DROP TABLE store_meta").unwrap();
+    old.query_drop(
+        "RENAME TABLE busbar155_store_meta TO store_meta, \
+         busbar155_store_sequence TO store_sequence, \
+         busbar155_api_keys TO api_keys, \
+         busbar155_credentials TO credentials, \
+         busbar155_usage_windows TO usage_windows, \
+         busbar155_usage_metering TO usage_metering, \
+         busbar155_audit_log TO audit_log, \
+         busbar155_denylist TO denylist",
+    )
+    .unwrap();
+    drop(old);
+
+    let before = image(&db);
+    let err = step(&db, &never).unwrap_err();
+    assert!(err.starts_with("UNKNOWN:"), "{err}");
+    assert!(err.contains("rolled back"), "{err}");
+    assert!(err.contains("busbar_v4_meta"), "{err}");
+    assert_eq!(
+        image(&db),
+        before,
+        "rolled-back database must remain untouched"
+    );
+}
+
+#[test]
+fn recreated_table_after_marker_is_quarantined_and_advises_recreate_not_import() {
+    let Some(url) = server() else { return };
+    let db = store_1_5_5(&url, "orphan_current", &[]);
+    step(&db, &never).expect("initial migration succeeds");
+    let ddl = schema_fixtures::V1_0_6_SCHEMA
+        .iter()
+        .find(|s| s.contains("CREATE TABLE IF NOT EXISTS denylist"))
+        .unwrap();
+    let mut old = raw(&db);
+    old.query_drop(*ddl).unwrap();
+    old.query_drop(
+        "INSERT INTO denylist (sub, reason, revoked_at, expires_at, revision) \
+         VALUES ('sub_late', 'test', 1, 2, 1)",
+    )
+    .unwrap();
+    drop(old);
+
+    let err = step(&db, &never).unwrap_err();
+    assert!(err.starts_with("LIVE_WRITER: "), "{err}");
+    assert!(err.contains("busbar16_orphan_denylist_"), "{err}");
+    assert!(err.contains("re-create them through 1.6.0"), "{err}");
+    assert!(!err.contains("busbar155_"), "{err}");
+    let names = tables(&mut raw(&db));
+    assert!(names
+        .iter()
+        .any(|t| t.starts_with("busbar16_orphan_denylist_")));
+}
+
+#[test]
+fn migration_pages_over_130_usage_rows_with_mixed_case_and_accents() {
+    let Some(url) = server() else { return };
+    let prefixes = [
+        "alpha", "Beta", "café", "Delta", "Élan", "gamma", "Zeta", "omega",
+    ];
+    let providers = ["Provider-À", "provider-b", "PROVIDER-C", "próvider-d"];
+    let mut statements = Vec::with_capacity(260);
+    for i in 0..130usize {
+        let p = prefixes[i % prefixes.len()];
+        let scope = if i % 2 == 0 { "key" } else { "group" };
+        statements.push(format!(
+            "INSERT INTO usage_windows (window_start, bucket_scope, bucket_id, model, requests) \
+             VALUES (1791936000, '{scope}', 'vk_55cb1808aabb09e6e14e517d91ce0c13', '{p}-{i:03}', 1)"
+        ));
+        let prov = providers[i % providers.len()];
+        let key_id = if i % 2 == 0 {
+            "vk_55cb1808aabb09e6e14e517d91ce0c13"
+        } else {
+            "vk_c178b4fe1d02f68e5583171e0dc5b7c2"
+        };
+        statements.push(format!(
+            "INSERT INTO usage_metering (bucket, key_id, provider, model, requests) \
+             VALUES ('1791936000', '{key_id}', '{prov}-{i:03}', '{p}-m-{i:03}', 1)"
+        ));
+    }
+    let refs: Vec<&str> = statements.iter().map(String::as_str).collect();
+    let db = store_1_5_5(&url, "paged_collation", &refs);
+    let done = step(&db, &never).expect("migration succeeds across multiple non-binary pages");
+    assert_eq!(done.arm, Arm::Migrate);
+    // 12 fixture legacy rows + 130 usage_windows + 130 usage_metering = 272.
+    assert!(
+        done.report().contains("ROW: emitted 272, source 272"),
+        "{}",
+        done.report()
+    );
+    // 1 REVISION + 2 AUDIT + 3 heads + 272 legacy rows + 1 SUMMARY = 279.
+    assert_eq!(imports(&db).len(), 279);
+    assert_eq!(step(&db, &never).unwrap().arm, Arm::Current);
+}
+
+#[test]
+fn migration_without_process_privilege_is_refused_and_leaves_database_unchanged() {
+    let Some(url) = server() else { return };
+    let db = store_1_5_5(&url, "no_process", &[]);
+    let before = image(&db);
+    let mut parsed = url::Url::parse(&db).unwrap();
+    let db_name = parsed.path().trim_start_matches('/').to_owned();
+    let no_proc_user = format!("busbar_noproc_{}", std::process::id());
+
+    let mut admin = observer(&db);
+    admin
+        .query_drop(format!("DROP USER IF EXISTS '{no_proc_user}'@'%'"))
+        .unwrap();
+    admin
+        .query_drop(format!("CREATE USER '{no_proc_user}'@'%'"))
+        .unwrap();
+    admin
+        .query_drop(format!(
+            "GRANT ALL PRIVILEGES ON `{db_name}`.* TO '{no_proc_user}'@'%'"
+        ))
+        .unwrap();
+
+    parsed.set_username(&no_proc_user).unwrap();
+    parsed.set_password(None).unwrap();
+    let res = step(parsed.as_str(), &never);
+    let _ = admin.query_drop(format!("DROP USER IF EXISTS '{no_proc_user}'@'%'"));
+
+    let err = res.unwrap_err();
+    assert!(err.starts_with("PERMISSION: "), "{err}");
+    assert!(err.contains("PROCESS"), "{err}");
+    assert_eq!(
+        super::fail_of(err).code(),
+        busbar_plugin_sdk::fail::refused::R_CONFIG
+    );
+    assert_eq!(image(&db), before);
 }

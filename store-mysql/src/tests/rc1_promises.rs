@@ -296,3 +296,232 @@ fn promise_mysql_fast_auth_of_a_cached_account_nothing_changes() {
     );
     assert!(ran.encrypted.is_empty(), "no RSA step");
 }
+
+#[test]
+fn auth_switch_refuses_unexpected_scramble_lengths_and_clears_nonce_on_success() {
+    let opts = Opts::parse("mysql://u:pw@127.0.0.1/d?ssl-mode=DISABLED").unwrap();
+    let run_case = |switch_payload: Vec<u8>, reply_ok: bool| -> (Result<()>, bool, usize, usize) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let _ = socket.write_all(&packet(0, &switch_payload));
+            if reply_ok && crate::mock_mysql::read_packet(&mut socket).is_some() {
+                let _ = socket.write_all(&packet(2, &OK));
+            }
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (res, broken, nonce_len, nonce_cap) = runtime.block_on(async {
+            let stream = std::net::TcpStream::connect(addr).unwrap();
+            let mut conn = Conn::new(Io::Socket(stream), Session::new(&opts), 0);
+            conn.sess.plugin = Plug::Sha2;
+            conn.sess.nonce = vec![9u8; 20];
+            let res = conn.continue_auth(&Recording::default(), &opts).await;
+            (
+                res,
+                conn.broken,
+                conn.sess.nonce.len(),
+                conn.sess.nonce.capacity(),
+            )
+        });
+        server.join().unwrap();
+        (res, broken, nonce_len, nonce_cap)
+    };
+
+    // Too-long native scramble.
+    let mut bad_native = vec![0xfe];
+    bad_native.extend_from_slice(b"mysql_native_password\0");
+    bad_native.extend_from_slice(&[3u8; 25]);
+    bad_native.push(0);
+    let (res, broken, ..) = run_case(bad_native, false);
+    assert!(matches!(res, Err(Error::Protocol(_))));
+    assert!(broken);
+
+    // Too-short sha2 scramble.
+    let mut bad_sha2 = vec![0xfe];
+    bad_sha2.extend_from_slice(b"caching_sha2_password\0");
+    bad_sha2.extend_from_slice(&[3u8; 10]);
+    bad_sha2.push(0);
+    let (res, broken, ..) = run_case(bad_sha2, false);
+    assert!(matches!(res, Err(Error::Protocol(_))));
+    assert!(broken);
+
+    // Non-empty cleartext switch data.
+    let mut bad_clear = vec![0xfe];
+    bad_clear.extend_from_slice(b"mysql_clear_password\0");
+    bad_clear.extend_from_slice(b"extra\0");
+    let (res, broken, ..) = run_case(bad_clear, false);
+    assert!(matches!(res, Err(Error::Protocol(_))));
+    assert!(broken);
+
+    // Successful auth clears the nonce buffer.
+    let (res, broken, len, cap) = run_case(OK.to_vec(), true);
+    assert!(res.is_ok());
+    assert!(!broken);
+    assert_eq!((len, cap), (0, 0));
+}
+
+#[test]
+fn rejected_init_batch_is_remembered_across_connection_resets() {
+    use crate::mock_mysql::{greeting, read_packet};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let caps = CapabilityFlags::CLIENT_PROTOCOL_41
+        | CapabilityFlags::CLIENT_SECURE_CONNECTION
+        | CapabilityFlags::CLIENT_PLUGIN_AUTH;
+    let greet = packet(0, &greeting(10, caps, b"mysql_native_password"));
+    let server = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket.write_all(&greet).unwrap();
+        let _ = read_packet(&mut socket).unwrap();
+        socket.write_all(&packet(2, &OK)).unwrap();
+        // Initial handshake tries INIT_BATCH and gets ER_UNKNOWN_SYSTEM_VARIABLE (1193 = 0x04a9).
+        let (_, batch) = read_packet(&mut socket).unwrap();
+        assert_eq!(&batch[1..], INIT_BATCH.as_bytes());
+        socket
+            .write_all(&packet(1, b"\xff\xa9\x04#HY000unknown system variable"))
+            .unwrap();
+        for stmt in INIT {
+            let (_, got) = read_packet(&mut socket).unwrap();
+            assert_eq!(&got[1..], stmt.as_bytes());
+            socket.write_all(&packet(1, &OK)).unwrap();
+        }
+        // On reset, client sends COM_RESET_CONNECTION and goes straight to INIT without INIT_BATCH.
+        let (_, reset_pkt) = read_packet(&mut socket).unwrap();
+        assert_eq!(reset_pkt, &[COM_RESET_CONNECTION]);
+        socket.write_all(&packet(1, &OK)).unwrap();
+        for stmt in INIT {
+            let (_, got) = read_packet(&mut socket).unwrap();
+            assert_eq!(&got[1..], stmt.as_bytes());
+            socket.write_all(&packet(1, &OK)).unwrap();
+        }
+    });
+    let opts = Opts::parse(&format!(
+        "mysql://u@127.0.0.1:{}/d?ssl-mode=DISABLED",
+        addr.port()
+    ))
+    .unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let stream = std::net::TcpStream::connect(addr).unwrap();
+        let mut conn = Conn::open_socket(&Recording::default(), &opts, stream)
+            .await
+            .unwrap();
+        assert!(conn.sess.init_batch_unsupported);
+        conn.reset().await.unwrap();
+    });
+    server.join().unwrap();
+}
+
+#[test]
+fn buffered_plaintext_bytes_before_tls_upgrade_are_refused_and_break_connection() {
+    use crate::mock_mysql::greeting;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let caps = CapabilityFlags::CLIENT_PROTOCOL_41
+        | CapabilityFlags::CLIENT_SECURE_CONNECTION
+        | CapabilityFlags::CLIENT_PLUGIN_AUTH
+        | CapabilityFlags::CLIENT_SSL;
+    let mut bytes = packet(0, &greeting(10, caps, b"mysql_native_password"));
+    bytes.extend_from_slice(&packet(1, b"injected-plaintext"));
+    let server = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket.write_all(&bytes).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut sink = Vec::new();
+        let _ = socket.read_to_end(&mut sink);
+    });
+    let opts = Opts::parse(&format!("mysql://u:p@127.0.0.1:{}/d", addr.port())).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let stream = std::net::TcpStream::connect(addr).unwrap();
+        let mut conn = Conn::new(Io::Socket(stream), Session::new(&opts), 0);
+        let _ = conn.read_packet().await.unwrap();
+        assert!(!conn.inbuf.is_empty());
+        match conn.secure(&opts, caps).await {
+            Err(Error::Protocol(text)) => {
+                assert!(
+                    text.contains("unencrypted data before the TLS upgrade"),
+                    "{text}"
+                );
+            }
+            other => panic!("expected unencrypted data protocol error, got {other:?}"),
+        }
+        assert!(conn.broken, "connection must be marked broken");
+    });
+    server.join().unwrap();
+}
+
+#[test]
+fn streaming_more_than_max_result_rows_returns_limit_and_breaks_connection() {
+    use crate::mock_mysql::handshake;
+    use std::io::BufWriter;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let mut sock = {
+            let (mut s, _) = listener.accept().unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+            s.set_write_timeout(Some(Duration::from_secs(30))).unwrap();
+            handshake(&mut s);
+            s
+        };
+        let _ = crate::mock_mysql::read_packet(&mut sock).unwrap();
+        let mut writer = BufWriter::with_capacity(64 * 1024, sock);
+        // Column count = 1, 1 column def, EOF.
+        let mut seq = 1u8;
+        let _ = writer.write_all(&packet(seq, &[1]));
+        seq = seq.wrapping_add(1);
+        let col = [
+            3, b'd', b'e', b'f', 0, 0, 0, 0, 0, 0x0c, 63, 0, 0, 0, 0, 0, 0xfd, 0, 0, 0, 0, 0,
+        ];
+        let _ = writer.write_all(&packet(seq, &col));
+        seq = seq.wrapping_add(1);
+        let _ = writer.write_all(&packet(seq, &[0xfe, 0, 0, 0x02, 0]));
+        for _ in 0..=MAX_RESULT_ROWS {
+            seq = seq.wrapping_add(1);
+            if writer.write_all(&[1, 0, 0, seq, 0]).is_err() {
+                break;
+            }
+        }
+        let _ = writer.flush();
+    });
+    let opts = Opts::parse(&format!(
+        "mysql://u@127.0.0.1:{}/d?ssl-mode=DISABLED",
+        addr.port()
+    ))
+    .unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let stream = std::net::TcpStream::connect(addr).unwrap();
+        let mut conn = Conn::open_socket(&Recording::default(), &opts, stream)
+            .await
+            .unwrap();
+        let err = conn.query_drop("SELECT 1").await.unwrap_err();
+        assert!(
+            matches!(err, Error::Limit(_)),
+            "expected Limit, got {err:?}"
+        );
+        assert!(conn.broken, "exceeding MAX_RESULT_ROWS breaks connection");
+        let next = conn.query_drop("SELECT 1").await.unwrap_err();
+        assert!(
+            matches!(next, Error::Io("connection is broken")),
+            "broken connection must refuse next command, got {next:?}"
+        );
+    });
+    server.join().unwrap();
+}

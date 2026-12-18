@@ -170,13 +170,19 @@ On a managed service, set `max_allowed_packet` in the instance's parameter group
 
 ## Upgrading from Busbar 1.5.5
 
-Before upgrading, drain and stop the older store processes. The marker and newer-format checks refuse incompatible opens, but they cannot stop processes that are already open, or older binaries that lack those checks. Then reopen all nodes with this build and update the `plugins.fetch[].sha256` pin to the 1.6.0 archive.
+Before upgrading:
+
+1. **Drain and stop** the older store processes. The marker and newer-format checks refuse incompatible opens, but they cannot stop processes that are already open, or older binaries that lack those checks.
+2. **Ensure the migrating account holds the required privileges:**
+   - On the store's database: `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `CREATE`, `DROP`, `ALTER`, `INDEX`, `LOCK TABLES`.
+   - Global `PROCESS` (`GRANT PROCESS ON *.*`), directly or through an active role. Migration and resume are refused (`PERMISSION`) without it, because `information_schema.PROCESSLIST` otherwise hides other accounts' live 1.5.5 sessions.
+3. **Update the archive pin:** Reopen all nodes with this build and update `plugins.fetch[].sha256` to the 1.6.0 archive.
 
 ### How the store upgrades itself
 
 The store upgrades itself in place, as the first step of its open (`store-mysql/src/migrate.rs`).
 
-**With a marker:** On a current store, the migration step reads the native marker (`busbar_v4_meta`) once. Open also checks the server settings and the native schema.
+**With a marker:** On a current store, the migration step reads the native marker (`busbar_v4_meta`) and checks the database catalog for any recreated 1.5.5 tables or leftover `busbar16_orphan_*` tables, quarantining them on every open. If recreated 1.5.5 tables are found while `store_meta` is no longer the 1.6 stub, open refuses without changing anything (rolled back with the marker left in place). Open also checks the server settings and the native schema.
 
 - A marker from a newer Busbar is refused (NEWER).
 - An older pre-release marker is refused (UNSUPPORTED).
@@ -186,7 +192,7 @@ The store upgrades itself in place, as the first step of its open (`store-mysql/
 
 - **fresh** (an empty database): Creates the 1.5.5 stub as `store_meta`, then the native tables and the marker.
 - **migrate** (`store_meta.schema_version` 3, the eight v1.0.6 tables): Holds `GET_LOCK('busbar.migrate:<database hash>', 10)` for the whole run.
-  1. Checks for live 1.5.5 connections: any other connection on the database, idle or not, under the same user. Grant `PROCESS` so it can also see other users' connections.
+  1. Verifies that the account holds global `PROCESS` (directly or through an active role) and checks for live 1.5.5 connections: any other connection on the database, idle or not.
   2. Preflights the whole conversion read-only.
   3. Asks core to admit any recoverable credential secrets.
   4. Checks for live connections again.
@@ -201,11 +207,12 @@ A schema below 3 is refused. Start Busbar 1.5.5 once on the database, stop it, t
 
 ### Quarantined tables
 
-During migration, resume and a fresh create, the store checks for tables that a 1.5.5 node recreated after the `RENAME`. It quarantines them as `busbar16_orphan_<t>_<ts>`. Once the native marker is committed, the migration step no longer runs this check.
+On every open—during migration, resume, a fresh create, and after the native marker is committed—the store checks for tables that a 1.5.5 node recreated after the `RENAME`. It quarantines them as `busbar16_orphan_<t>_<ts>`.
 
 If a quarantined table holds any row other than the seed rows, the step stops until you drop that table:
-- **After a migration:** First copy the rows you want to keep into `busbar155_<t>`, the saved table the migration imports from.
+- **During migration or resume (before the marker is written):** First copy the rows you want to keep into `busbar155_<t>`, the saved table the migration imports from.
 - **After a fresh create:** Nothing is imported, so export the rows instead.
+- **On an already-current store (after the marker is written):** Nothing imports from `busbar155_*` after the marker is written, so export the rows and re-create them through 1.6.0 instead.
 
 **MariaDB only.** A recreated table can happen only on MariaDB. MySQL 8 names `CHECK` constraints per database, and the renamed `busbar155_*` tables keep theirs. A 1.5.5 node that tries to recreate its tables after the upgrade therefore fails with `ERROR 3822 (HY000): Duplicate check constraint name 'ck_seq_singleton'` and creates nothing. That error comes from the 1.5.5 node, not from 1.6.0. It means the database is already upgraded: stop every 1.5.5 node, or roll back as described below.
 
@@ -230,7 +237,7 @@ Rollback applies only to a database that 1.6.0 **migrated** from 1.5.5. A databa
 3. Run these statements in this order:
 
    ```sql
-   DROP TABLE busbar_v4_meta;          -- the native marker first, or the store is served as current
+   DROP TABLE busbar_v4_meta;          -- the native marker first, or 1.6.0 refuses (rolled back with marker left in place)
    DROP TABLE busbar_v4_records, busbar_v4_slots, busbar_v4_locks;
    DROP TABLE store_meta;              -- the stub
    RENAME TABLE busbar155_store_meta TO store_meta, busbar155_store_sequence TO store_sequence,
@@ -243,7 +250,7 @@ Rollback applies only to a database that 1.6.0 **migrated** from 1.5.5. A databa
 
 Writes made under 1.6.0 are not carried back. The next 1.6.0 start migrates the database again.
 
-**If the marker is not dropped first, 1.6.0 serves the store as current and never reads what 1.5.5 wrote after the rollback.**
+**If the marker is not dropped first, 1.6.0 sees 1.5.5 tables alongside the marker while `store_meta` is no longer the 1.6 stub and refuses to open without changing anything.**
 
 <details><summary>Differences from Busbar 1.5.5</summary>
 

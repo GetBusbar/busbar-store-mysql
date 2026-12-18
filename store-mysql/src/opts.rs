@@ -110,6 +110,7 @@ fn decoded_password(p: &str) -> SecureVec {
     out
 }
 
+#[cfg(test)]
 fn decoded(s: &str) -> String {
     percent_encoding::percent_decode_str(s)
         .decode_utf8_lossy()
@@ -117,7 +118,10 @@ fn decoded(s: &str) -> String {
 }
 
 fn decoded_checked(s: &str, bad: impl Fn(&'static str) -> OptsError) -> Result<String, OptsError> {
-    let out = decoded(s);
+    let out = percent_encoding::percent_decode_str(s)
+        .decode_utf8()
+        .map_err(|_| bad(BAD_VALUE))?
+        .into_owned();
     if out.contains('\0') {
         return Err(bad(BAD_VALUE));
     }
@@ -391,9 +395,13 @@ fn query_pairs(query: &str) -> Vec<(SecureVec, SecureVec)> {
         .collect()
 }
 
-/// A query value kept as text (a user, host, socket path or database name).
-fn lossy(value: &[u8]) -> String {
-    String::from_utf8_lossy(value).into_owned()
+/// A query value kept as strict UTF-8 text without NULs (a user or database name).
+fn strict_text(value: &[u8], bad: impl Fn(&'static str) -> OptsError) -> Result<String, OptsError> {
+    let out = std::str::from_utf8(value).map_err(|_| bad(BAD_VALUE))?;
+    if out.contains('\0') {
+        return Err(bad(BAD_VALUE));
+    }
+    Ok(out.to_owned())
 }
 
 /// A query value read as `T`; `None` when it is not UTF-8 or does not read.
@@ -443,13 +451,7 @@ impl Opts {
             }
             match key.as_slice() {
                 b"pass" => return Err(OptsError(WITHHELD)),
-                b"user" => {
-                    let u = lossy(value);
-                    if u.contains('\0') {
-                        return Err(bad(BAD_VALUE));
-                    }
-                    user = Some(u);
-                }
+                b"user" => user = Some(strict_text(value, bad)?),
                 b"host" => {
                     let raw = std::str::from_utf8(value).map_err(|_| bad(BAD_VALUE))?;
                     host = Some(opaque_host(raw).map_err(|_| bad(BAD_VALUE))?);
@@ -464,13 +466,7 @@ impl Opts {
                     }
                     socket = Some(path.to_owned());
                 }
-                b"db_name" => {
-                    let db = lossy(value);
-                    if db.contains('\0') {
-                        return Err(bad(BAD_VALUE));
-                    }
-                    db_name = Some(db);
-                }
+                b"db_name" => db_name = Some(strict_text(value, bad)?),
                 b"enable_cleartext_plugin" => {
                     enable_cleartext_plugin = read(value).ok_or_else(|| bad(BAD_VALUE))?;
                 }

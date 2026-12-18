@@ -9,6 +9,7 @@
 
 use super::*;
 use crate::engine::{self, CommitReq, ReadReq};
+use busbar_plugin_sdk::fail::failed;
 use busbar_plugin_sdk::records::{Records, Reply, Writer};
 use busbar_plugin_sdk::store as wire;
 use busbar_plugin_sdk::typed::store::Values;
@@ -21,7 +22,7 @@ async fn node(url: &str) -> (Conn, Facts) {
     let mut conn = Conn::open_socket(&LocalCrypto, &opts, stream)
         .await
         .unwrap_or_else(|e| panic!("the test MySQL session handshakes: {e}"));
-    let facts = crate::door::open_store(&mut conn, &LocalCrypto, &never, &|_: &Done| {})
+    let facts = crate::door::open_store(&mut conn, &LocalCrypto, &|n, _| never(n), &|_: &Done| {})
         .await
         .unwrap_or_else(|e| panic!("the store's own open sequence opens a native store: {e:?}"));
     (conn, facts)
@@ -212,6 +213,7 @@ fn a_commit_cut_after_any_native_write_is_all_or_nothing() {
         let (mut conn, facts) = node(&db).await;
         let (mut nothing, mut everything) = (0_usize, 0_usize);
         let mut whole = false;
+        let mut gen_count = 0_u64;
         for writes in 0..64_usize {
             let seq = u64::try_from(writes).unwrap() + 1;
             let key_a = [b"cut/a/".as_slice(), &writes.to_le_bytes()].concat();
@@ -227,7 +229,13 @@ fn a_commit_cut_after_any_native_write_is_all_or_nothing() {
             );
             engine::cut::arm(facts.dataset, writes);
             let answer = engine::commit(&mut conn, &LocalCrypto, &facts, &request).await;
-            if answer.is_err() {
+            if let Err(err) = &answer {
+                assert_eq!(err.code(), failed::F_UNAVAILABLE, "{err:?}");
+                assert_eq!(
+                    err.text(),
+                    "the commit was cut by the test's crash injection",
+                    "{err:?}"
+                );
                 // The cut is a lost connection: the server rolls back whatever it had not committed.
                 conn.discard().await;
                 let (fresh, reopened) = node(&db).await;
@@ -245,9 +253,21 @@ fn a_commit_cut_after_any_native_write_is_all_or_nothing() {
                 "a commit cut after {writes} native writes is all or nothing"
             );
             if a.is_some() {
+                gen_count += 1;
                 assert_eq!(a.as_deref(), Some(b"value a".as_slice()));
                 assert_eq!(b.as_deref(), Some(b"value b".as_slice()));
             }
+            let want_gen = (gen_count > 0).then(|| gen_count.to_le_bytes().to_vec());
+            assert_eq!(
+                read(&mut conn, &facts, wire::GENERATION_NS, &NS_A).await,
+                want_gen,
+                "NS_A generation matches commit visibility"
+            );
+            assert_eq!(
+                read(&mut conn, &facts, wire::GENERATION_NS, &NS_B).await,
+                want_gen,
+                "NS_B generation matches commit visibility"
+            );
             match answer {
                 Ok(committed) => {
                     assert_eq!(
@@ -259,8 +279,38 @@ fn a_commit_cut_after_any_native_write_is_all_or_nothing() {
                     whole = true;
                     break;
                 }
-                Err(_) if a.is_some() => everything += 1,
-                Err(_) => nothing += 1,
+                Err(_) if a.is_some() => {
+                    let slot_seq: Option<u64> = raw(&db)
+                        .exec_first(
+                            "SELECT seq FROM busbar_v4_slots WHERE writer = ? AND slot = 0",
+                            ([0xc3_u8; 16].as_slice(),),
+                        )
+                        .unwrap();
+                    assert_eq!(slot_seq, Some(seq));
+                    let replay = engine::commit(&mut conn, &LocalCrypto, &facts, &request)
+                        .await
+                        .unwrap();
+                    assert_eq!(replay.code, wire::COMMIT_APPLIED);
+                    assert_eq!(
+                        read(&mut conn, &facts, wire::GENERATION_NS, &NS_A).await,
+                        want_gen,
+                        "replay preserves NS_A generation"
+                    );
+                    everything += 1;
+                }
+                Err(_) => {
+                    let slot_seq: Option<u64> = raw(&db)
+                        .exec_first(
+                            "SELECT seq FROM busbar_v4_slots WHERE writer = ? AND slot = 0",
+                            ([0xc3_u8; 16].as_slice(),),
+                        )
+                        .unwrap();
+                    assert!(
+                        slot_seq.is_none_or(|s| s < seq),
+                        "rolled-back commit left slot seq {slot_seq:?} < {seq}"
+                    );
+                    nothing += 1;
+                }
             }
         }
         conn.discard().await;
