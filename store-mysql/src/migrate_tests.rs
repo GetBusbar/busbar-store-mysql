@@ -2493,13 +2493,21 @@ fn preflight_and_native_preserve_permission_and_transient_errors() {
             let sql = std::str::from_utf8(&command[1..]).unwrap();
             if sql.starts_with("SET TRANSACTION") || sql.starts_with("START TRANSACTION") {
                 sock.write_all(&packet(1, &OK)).unwrap();
-            } else if sql.contains("information_schema")
-                || (sql.starts_with("SELECT ") && !sql.contains("COUNT(*)"))
-            {
-                write_result(&mut sock, &[VAR_STRING], std::iter::empty::<Vec<u8>>()).unwrap();
+            } else if sql.contains("information_schema.COLUMNS") {
+                let row = crate::mock_mysql::text_row(&[
+                    Some(b"id".as_slice()),
+                    Some(b"ascii".as_slice()),
+                    Some(b"ascii_bin".as_slice()),
+                ]);
+                write_result(&mut sock, &[VAR_STRING, VAR_STRING, VAR_STRING], [row]).unwrap();
+            } else if sql.contains("information_schema.KEY_COLUMN_USAGE") {
+                let row = crate::mock_mysql::text_row(&[Some(b"id".as_slice())]);
+                write_result(&mut sock, &[VAR_STRING], [row]).unwrap();
             } else if sql.contains("COUNT(*)") {
                 sock.write_all(&mysql_err(1044, "access denied")).unwrap();
                 return;
+            } else if sql.starts_with("SELECT ") {
+                write_result(&mut sock, &[LONGLONG], std::iter::empty::<Vec<u8>>()).unwrap();
             } else {
                 sock.write_all(&packet(1, &OK)).unwrap();
             }

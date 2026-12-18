@@ -304,15 +304,73 @@ fn unqualified_native_server_packet_failure_remains_unknown() {
         // settings do not establish an exact preflight ceiling; a server-side error stays unknown.
         let value = vec![0xff; server / 2 + 4096];
         assert!(rendered_put_len(&value) > server);
-        assert!(
-            engine::commit(
+        let req = if engine::record_fits(b"large".len(), value.len()) {
+            candidate(&value, true, 1)
+        } else {
+            // When the server packet limit exceeds twice REPLY_BYTES, a single PUT above REPLY_BYTES
+            // is refused before storage as COMMIT_CAPACITY_REFUSED; use an oversized DELETE_RANGE
+            // prefix to still overshoot the live server's packet limit.
+            let cap = engine::commit(
                 &mut conn,
                 &LocalCrypto,
                 &facts(),
-                &candidate(&value, true, 1)
+                &candidate(&value, true, 1),
             )
             .await
-            .is_err(),
+            .unwrap();
+            assert_eq!(cap.code, wire::COMMIT_CAPACITY_REFUSED);
+            let mut head = Reply::new();
+            head.put_pod(
+                wire::tag::CAND_HEAD,
+                &wire::CandHead {
+                    id: wire::AttemptId {
+                        dataset: facts().dataset,
+                        writer: [7; 16],
+                        operation: [8; 16],
+                        writer_epoch: 1,
+                        execution_epoch: 1,
+                    },
+                    codec: wire::CODEC_VERSION,
+                    slot: 0,
+                    seq: 1,
+                    guard: wire::TimeGuard {
+                        flags: 0,
+                        _r: 0,
+                        not_before: 0,
+                        before: 0,
+                    },
+                },
+            )
+            .unwrap();
+            let mut request = head.as_bytes().to_vec();
+            let mut rec = Reply::new();
+            rec.put_pod_tail(
+                wire::tag::MUTATION,
+                &wire::MutationRec {
+                    namespace: [4; 16],
+                    tag: wire::MUTATION_DELETE_RANGE,
+                    key_len: u32::try_from(value.len()).unwrap(),
+                    exact_length: u32::try_from(value.len()).unwrap(),
+                },
+                &[],
+            )
+            .unwrap();
+            let prefix_len = 8 + std::mem::size_of::<wire::MutationRec>();
+            let mut encoded = rec.as_bytes()[..prefix_len].to_vec();
+            let body_len = u32::try_from(prefix_len - 8 + value.len()).unwrap();
+            encoded[4..8].copy_from_slice(&body_len.to_le_bytes());
+            encoded.extend_from_slice(&value);
+            encoded.resize((encoded.len() + 7) & !7, 0);
+            request.extend_from_slice(&encoded);
+            let mut tail = Reply::new();
+            tail.put(wire::tag::RESULT, b"result").unwrap();
+            request.extend_from_slice(tail.as_bytes());
+            CommitReq::decode(&request, [10; 32], usize::MAX).unwrap()
+        };
+        assert!(
+            engine::commit(&mut conn, &LocalCrypto, &facts(), &req)
+                .await
+                .is_err(),
             "a native packet failure is never a typed COMMITTED verdict"
         );
     });

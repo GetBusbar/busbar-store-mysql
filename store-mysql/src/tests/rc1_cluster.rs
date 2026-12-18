@@ -229,6 +229,7 @@ fn a_commit_cut_after_any_native_write_is_all_or_nothing() {
             );
             engine::cut::arm(facts.dataset, writes);
             let answer = engine::commit(&mut conn, &LocalCrypto, &facts, &request).await;
+            let mut slot_count_before_read = None;
             if let Err(err) = &answer {
                 assert_eq!(err.code(), failed::F_UNAVAILABLE, "{err:?}");
                 assert_eq!(
@@ -255,12 +256,7 @@ fn a_commit_cut_after_any_native_write_is_all_or_nothing() {
                     )
                     .unwrap()
                     .unwrap();
-                if everything == 0 {
-                    assert_eq!(
-                        slot_count, 0,
-                        "rolled-back commit before first COMMIT left slot row at cut {writes}"
-                    );
-                }
+                slot_count_before_read = Some(slot_count);
                 drop(check);
                 // The cut is a lost connection: the server rolls back whatever it had not committed.
                 conn.discard().await;
@@ -278,6 +274,13 @@ fn a_commit_cut_after_any_native_write_is_all_or_nothing() {
                 b.is_some(),
                 "a commit cut after {writes} native writes is all or nothing"
             );
+            if let Some(slot_count) = slot_count_before_read {
+                let expected_slots = u64::from(a.is_some());
+                assert_eq!(
+                    slot_count, expected_slots,
+                    "slot row visibility must match commit outcome at cut {writes}"
+                );
+            }
             if a.is_some() {
                 gen_count += 1;
                 assert_eq!(a.as_deref(), Some(b"value a".as_slice()));

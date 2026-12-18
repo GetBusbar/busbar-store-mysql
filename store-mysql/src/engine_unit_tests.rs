@@ -1024,8 +1024,9 @@ fn scan_pushes_prefix_and_after_into_server_queries() {
             .unwrap();
     });
     let sql = server.join().unwrap();
-    assert!(sql.contains("LEFT(raw_key,1)=X'70'"), "{sql}");
-    assert!(sql.contains("raw_key>X'7061'"), "{sql}");
+    assert!(sql.contains("FORCE INDEX (idx_key_head)"), "{sql}");
+    assert!(sql.contains("key_head>X'7061'"), "{sql}");
+    assert!(sql.contains("key_head<X'71'"), "{sql}");
 }
 
 #[test]
@@ -1407,7 +1408,9 @@ fn scan_paginates_via_key_head_index_including_long_shared_prefix_buckets() {
             } else if sql == "COMMIT" {
                 sock.write_all(&packet(1, &OK)).unwrap();
                 break;
-            } else if sql.starts_with("SELECT raw_key,value FROM busbar_v4_records WHERE namespace=? AND address_hash=?") {
+            } else if sql.starts_with("SELECT raw_key,value FROM busbar_v4_records WHERE namespace=")
+                && sql.contains("AND address_hash=")
+            {
                 send_result(&mut sock, &[BLOB, BLOB], &[]);
             } else if sql.contains("ORDER BY key_head,address_hash") {
                 head_scans += 1;
@@ -1425,16 +1428,19 @@ fn scan_paginates_via_key_head_index_including_long_shared_prefix_buckets() {
                     })
                     .collect();
                 send_result(&mut sock, &[BLOB, BLOB, LONGLONG, LONGLONG], &len_rows);
-            } else if sql.starts_with("SELECT address_hash,raw_key FROM busbar_v4_records WHERE namespace=? AND address_hash IN") {
+            } else if sql.starts_with("SELECT address_hash,raw_key FROM busbar_v4_records WHERE namespace=")
+                && sql.contains("AND address_hash IN")
+            {
+                let lower = sql.to_ascii_lowercase();
                 let mut rows = Vec::new();
                 for (h, k, _) in &server_rows {
                     let hex_h: String = h.iter().map(|b| format!("{b:02x}")).collect();
-                    if sql.contains(&hex_h) {
+                    if lower.contains(&hex_h) {
                         rows.push(text_row(&[Some(h.as_slice()), Some(k.as_slice())]));
                     }
                 }
                 send_result(&mut sock, &[BLOB, BLOB], &rows);
-            } else if sql.contains("key_head=? ORDER BY raw_key") {
+            } else if sql.contains("AND key_head=") && sql.contains("ORDER BY raw_key") {
                 let long_rows: Vec<&([u8; 32], Vec<u8>, Vec<u8>)> = server_rows
                     .iter()
                     .filter(|(_, k, _)| k.len() >= crate::schema::KEY_HEAD_LEN)
@@ -1456,15 +1462,20 @@ fn scan_paginates_via_key_head_index_including_long_shared_prefix_buckets() {
                         .collect();
                     send_result(&mut sock, &[BLOB, BLOB], &rows);
                 }
-            } else if sql.starts_with("SELECT raw_key,value FROM busbar_v4_records WHERE namespace=? AND address_hash IN") {
+            } else if sql.starts_with("SELECT raw_key,value FROM busbar_v4_records WHERE namespace=")
+                && sql.contains("AND address_hash IN")
+            {
+                let lower = sql.to_ascii_lowercase();
                 let mut rows = Vec::new();
                 for (h, k, v) in &server_rows {
                     let hex_h: String = h.iter().map(|b| format!("{b:02x}")).collect();
-                    if sql.contains(&hex_h) {
+                    if lower.contains(&hex_h) {
                         rows.push(text_row(&[Some(k.as_slice()), Some(v.as_slice())]));
                     }
                 }
                 send_result(&mut sock, &[BLOB, BLOB], &rows);
+            } else {
+                panic!("unexpected sql in scan_paginates_via_key_head_index mock: {sql}");
             }
         }
         head_scans
@@ -1606,7 +1617,7 @@ fn slotted_commit_replays_when_retried_under_smaller_packet_limit() {
     });
 
     let opts = crate::opts::Opts::parse(&format!(
-        "mysql://u@127.0.0.1:{}/d?ssl-mode=DISABLED&max_allowed_packet=512",
+        "mysql://u@127.0.0.1:{}/d?ssl-mode=DISABLED&max_allowed_packet=1024",
         addr.port()
     ))
     .unwrap();
