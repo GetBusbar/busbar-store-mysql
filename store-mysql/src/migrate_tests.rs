@@ -202,8 +202,41 @@ fn observer(url: &str) -> mysql::Conn {
     mysql::Conn::new(opts).unwrap()
 }
 
-/// A new empty database beside the dedicated one, granted to the store's user; its URL.
-fn database(url: &str, tag: &str) -> String {
+struct TempDb {
+    url: String,
+    admin_url: String,
+    name: String,
+}
+
+impl std::ops::Deref for TempDb {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        &self.url
+    }
+}
+
+impl AsRef<str> for TempDb {
+    fn as_ref(&self) -> &str {
+        &self.url
+    }
+}
+
+impl Drop for TempDb {
+    fn drop(&mut self) {
+        let password =
+            std::env::var("BUSBAR_TEST_MYSQL_ROOT_PASSWORD").unwrap_or_else(|_| "busbar".into());
+        let opts = mysql::OptsBuilder::from_opts(raw_options(&self.admin_url))
+            .user(Some("root"))
+            .pass(Some(password));
+        if let Ok(mut admin) = mysql::Conn::new(opts) {
+            let _ = admin.query_drop(format!("DROP DATABASE IF EXISTS {}", self.name));
+        }
+    }
+}
+
+/// A new empty database beside the dedicated one, granted to the store's user; dropped when the guard leaves scope.
+fn database(url: &str, tag: &str) -> TempDb {
     let name = format!("busbar_mig_{tag}_{}", std::process::id());
     let user = Opts::parse(url)
         .unwrap_or_else(|_| panic!("invalid plugin fixture configuration"))
@@ -225,14 +258,19 @@ fn database(url: &str, tag: &str) -> String {
         .split_once('?')
         .map_or((url, None), |(b, q)| (b, Some(q)));
     let (server, _) = base.rsplit_once('/').expect("the URL names its database");
-    match query {
+    let db_url = match query {
         Some(query) => format!("{server}/{name}?{query}"),
         None => format!("{server}/{name}"),
+    };
+    TempDb {
+        url: db_url,
+        admin_url: url.to_owned(),
+        name,
     }
 }
 
 /// A database holding the recorded 1.5.5 store, with `extra` statements run after it.
-fn store_1_5_5(url: &str, tag: &str, extra: &[&str]) -> String {
+fn store_1_5_5(url: &str, tag: &str, extra: &[&str]) -> TempDb {
     let db = database(url, tag);
     let password =
         std::env::var("BUSBAR_TEST_MYSQL_ROOT_PASSWORD").unwrap_or_else(|_| "busbar".into());

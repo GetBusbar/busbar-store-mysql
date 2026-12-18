@@ -665,12 +665,15 @@ fn ask(gate: Gate<'_>, n: u64, after_rename: bool) -> Result<(), String> {
     gate(n, after_rename)
 }
 
-/// The native tables, empty and idempotent (the DDL the open admits).
+/// The native tables, empty and idempotent (the DDL the open admits), verified against expected DDL
+/// before legacy tables are renamed or the completion marker is committed.
 async fn native(c: &mut Conn) -> Result<(), String> {
     for ddl in schema::NATIVE_DDL {
         c.query_drop(ddl).await.map_err(lost)?;
     }
-    Ok(())
+    schema::inspect_tables(c)
+        .await
+        .map_err(|err| err.into_fail().text)
 }
 
 /// The stub and its CHECK probe: a server that does not refuse the probe cannot hold the stub.
@@ -684,6 +687,9 @@ async fn stub(c: &mut Conn) -> Result<(), String> {
     for _ in 0..2 {
         c.query_drop(POISON_DDL).await.map_err(lost)?;
         c.query_drop(POISON_ROW).await.map_err(lost)?;
+        let _ = c
+            .query_drop("DELETE FROM busbar16_poison WHERE k = 'probe'")
+            .await;
         let probe = c
             .query_drop("INSERT INTO busbar16_poison VALUES ('probe', 'x')")
             .await;

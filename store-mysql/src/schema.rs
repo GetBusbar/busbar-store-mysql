@@ -194,12 +194,18 @@ pub(crate) fn packet_floor(packet: u64) -> Result<()> {
     Ok(())
 }
 
-/// The ordinary open, after the data step left a current native store: the native tables and the marker exactly
-/// as created.
-pub(crate) async fn inspect_current(conn: &mut Conn) -> Result<Facts> {
+/// Verify every native table's engine, constraints, columns, and primary index match this store's DDL.
+pub(crate) async fn inspect_tables(conn: &mut Conn) -> Result<()> {
     for table in NATIVE_TABLES {
         verify(conn, table).await?;
     }
+    Ok(())
+}
+
+/// The ordinary open, after the data step left a current native store: the native tables and the marker exactly
+/// as created.
+pub(crate) async fn inspect_current(conn: &mut Conn) -> Result<Facts> {
+    inspect_tables(conn).await?;
     let rows: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = conn
         .query("SELECT k,facts,ready FROM busbar_v4_meta LIMIT 2")
         .await?;

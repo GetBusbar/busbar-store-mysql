@@ -109,7 +109,7 @@ async fn write_commands(conn: &mut Conn) -> Vec<(String, String)> {
     conn.query("SHOW SESSION STATUS WHERE Variable_name IN ('Com_begin','Com_insert','Com_update','Com_delete','Com_commit','Com_rollback')").await.unwrap()
 }
 
-fn empty_database(url: &str, tag: &str) -> String {
+fn empty_database(url: &str, tag: &str) -> TempDb {
     let db = database(url, tag);
     let mut native = raw(&db);
     for ddl in schema::NATIVE_DDL {
