@@ -295,6 +295,12 @@ async fn verify(conn: &mut Conn, table: &str) -> Result<()> {
                 } else {
                     null == "NO"
                 };
+                let default_ok = if table == RECORDS && n == "key_head" {
+                    // MariaDB reports literal "NULL" for COLUMN_DEFAULT on nullable generated columns.
+                    default.is_none() || default.as_deref() == Some("NULL")
+                } else {
+                    default.is_none()
+                };
                 let extra_ok = if table == RECORDS && n == "key_head" {
                     matches!(extra.as_str(), "STORED GENERATED" | "PERSISTENT GENERATED")
                 } else {
@@ -304,7 +310,7 @@ async fn verify(conn: &mut Conn, table: &str) -> Result<()> {
                     || integer_type(ty) != t
                     || !null_ok
                     || key != k
-                    || default.is_some()
+                    || !default_ok
                     || !extra_ok
             },
         )
