@@ -11,7 +11,7 @@
 use super::{data, verdict, Arm, Done, POISON, SKIP, STOP, TAMPER};
 use crate::opts::Opts;
 use crate::schema::{self, Facts};
-use crate::wire::Conn;
+use crate::wire::{Conn, Value};
 use mysql::prelude::Queryable;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -1845,21 +1845,61 @@ fn later_boot_quarantine_detects_recreated_tables_and_orphans() {
 #[test]
 fn validated_page_and_count_queries_enforce_table_and_fragment_allowlists() {
     let mut query = String::new();
+    let single = [super::KeyCol::bare("`id`")];
     super::write_page_query(
         &mut query,
         "`id`, `display``name`, COALESCE(OCTET_LENGTH(`a-b`), 0)",
         super::SAVED,
         "api_keys",
-        "CAST(CONVERT(`id` USING utf8mb4) AS BINARY)",
-        Some(2),
+        &single,
+        true,
         64,
     )
     .expect("allowlisted table and valid quoted fragments");
     assert_eq!(
         query,
         "SELECT `id`, `display``name`, COALESCE(OCTET_LENGTH(`a-b`), 0) FROM busbar155_api_keys \
-         WHERE (CAST(CONVERT(`id` USING utf8mb4) AS BINARY)) > (?, ?) \
-         ORDER BY CAST(CONVERT(`id` USING utf8mb4) AS BINARY) LIMIT 64"
+         WHERE `id` > ? ORDER BY `id` LIMIT 64"
+    );
+    let legacy = super::Legacy::with_collations(
+        "usage_metering",
+        busbar_plugin_sdk::typed::store::R0_METERING,
+        vec!["scope".into(), "bucket".into(), "count".into()],
+        &["scope".into(), "bucket".into()],
+        &[
+            (
+                "scope".into(),
+                Some("utf8mb4".into()),
+                Some("utf8mb4_0900_ai_ci".into()),
+            ),
+            ("bucket".into(), None, None),
+        ],
+    );
+    super::write_page_query(
+        &mut query,
+        "`scope`, `bucket`",
+        super::SAVED,
+        "usage_metering",
+        &legacy.key_cols,
+        true,
+        64,
+    )
+    .expect("composite keyset query in native PK order");
+    assert_eq!(
+        query,
+        "SELECT `scope`, `bucket` FROM busbar155_usage_metering \
+         WHERE (`scope` > CONVERT(? USING utf8mb4) COLLATE utf8mb4_0900_ai_ci) \
+         OR (`scope` = CONVERT(? USING utf8mb4) COLLATE utf8mb4_0900_ai_ci AND `bucket` > ?) \
+         ORDER BY `scope`, `bucket` LIMIT 64"
+    );
+    let expanded = super::cursor_params(&[Value::Bytes(b"k".to_vec()), Value::Int(7)]);
+    assert_eq!(
+        expanded,
+        vec![
+            Value::Bytes(b"k".to_vec()),
+            Value::Bytes(b"k".to_vec()),
+            Value::Int(7)
+        ]
     );
     assert_eq!(
         super::count_query("", "credentials").expect("allowlisted count"),
@@ -1867,17 +1907,19 @@ fn validated_page_and_count_queries_enforce_table_and_fragment_allowlists() {
     );
     assert!(super::count_query("evil_", "api_keys").is_err());
     assert!(super::count_query("", "api_keys; DROP TABLE api_keys").is_err());
+    let bare_id = [super::KeyCol::bare("id")];
     assert!(super::write_page_query(
         &mut query,
         "id; DROP TABLE api_keys",
         "",
         "api_keys",
-        "id",
-        None,
+        &bare_id,
+        false,
         10
     )
     .is_err());
     assert!(
-        super::write_page_query(&mut query, "`unclosed", "", "api_keys", "id", None, 10).is_err()
+        super::write_page_query(&mut query, "`unclosed", "", "api_keys", &bare_id, false, 10)
+            .is_err()
     );
 }

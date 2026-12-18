@@ -877,7 +877,7 @@ static SPECS: [Spec; 4] = [
         tag: table::CREDENTIAL,
         table: "credentials",
         order: "id",
-        order_expr: "CAST(CONVERT(id USING utf8mb4) AS BINARY)",
+        order_expr: "id",
         keys: 1,
         select: "id, id, key_id, kind, slot, public_id, secret, secret_form, created_at, \
                  updated_at, expires_at, revoked_at, revoke_reason, revision",
@@ -894,7 +894,7 @@ static SPECS: [Spec; 4] = [
         tag: table::DENY,
         table: "denylist",
         order: "sub",
-        order_expr: "CAST(CONVERT(sub USING utf8mb4) AS BINARY)",
+        order_expr: "sub",
         keys: 1,
         select: "sub, sub, reason, revoked_at",
     },
@@ -930,6 +930,26 @@ pub(crate) fn legacy_names() -> impl Iterator<Item = &'static str> {
 
 /// One legacy table as the server's catalog describes it: its name, its columns in table order and its primary
 /// key, each as a quoted identifier.
+/// One primary-key column in native index order: bare column identifier and its cursor placeholder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct KeyCol {
+    expr: String,
+    placeholder: String,
+}
+
+impl KeyCol {
+    fn bare(expr: impl Into<String>) -> Self {
+        Self {
+            expr: expr.into(),
+            placeholder: "?".to_owned(),
+        }
+    }
+}
+
+fn valid_sql_ident(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
 struct Legacy {
     name: &'static str,
     /// The retired tag the table's records held in 1.5.5 (its `R0_HEAD` role).
@@ -937,6 +957,7 @@ struct Legacy {
     /// The column names, unquoted, in table order: the 1.5.5 reference names (this store's columns carry them).
     names: Vec<String>,
     key_columns: usize,
+    key_cols: Vec<KeyCol>,
     order: String,
     select: String,
     /// The SQL sum of one `select` row's byte lengths (the page probe's one column).
@@ -984,9 +1005,9 @@ async fn legacy(c: &mut Conn, prefix: &str) -> Result<Vec<Legacy>, String> {
     let mut out = Vec::new();
     for name in legacy_names() {
         let physical = format!("{prefix}{name}").into_bytes();
-        let columns: Vec<(String, Option<String>)> = c
+        let columns: Vec<(String, Option<String>, Option<String>)> = c
             .exec(
-                "SELECT COLUMN_NAME, COLLATION_NAME FROM information_schema.COLUMNS \
+                "SELECT COLUMN_NAME, CHARACTER_SET_NAME, COLLATION_NAME FROM information_schema.COLUMNS \
                  WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION",
                 (physical.clone(),),
             )
@@ -1010,7 +1031,7 @@ async fn legacy(c: &mut Conn, prefix: &str) -> Result<Vec<Legacy>, String> {
                 "UNKNOWN: the 1.5.5 table `{name}` has no legacy role; nothing was written"
             ));
         };
-        let names = columns.iter().map(|(col, _)| col.clone()).collect();
+        let names = columns.iter().map(|(col, _, _)| col.clone()).collect();
         out.push(Legacy::with_collations(
             name, role, names, &primary, &columns,
         ));
@@ -1029,30 +1050,37 @@ impl Legacy {
         role: u8,
         names: Vec<String>,
         primary: &[String],
-        collations: &[(String, Option<String>)],
+        collations: &[(String, Option<String>, Option<String>)],
     ) -> Self {
-        let key_select = primary
-            .iter()
-            .map(|p| quote_identifier(p))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let key_exprs: Vec<String> = primary
+        let key_cols: Vec<KeyCol> = primary
             .iter()
             .map(|p| {
-                let quoted = quote_identifier(p);
-                let nonbinary_text = collations
+                let expr = quote_identifier(p);
+                let placeholder = collations
                     .iter()
-                    .find(|(col, _)| col == p)
-                    .and_then(|(_, coll)| coll.as_deref())
-                    .is_some_and(|coll| !coll.ends_with("_bin"));
-                if nonbinary_text {
-                    format!("CAST(CONVERT({quoted} USING utf8mb4) AS BINARY)")
-                } else {
-                    quoted
-                }
+                    .find(|(col, _, _)| col == p)
+                    .and_then(|(_, charset, coll)| {
+                        let coll = coll.as_deref()?;
+                        if coll.ends_with("_bin") {
+                            return None;
+                        }
+                        let cs = charset
+                            .as_deref()
+                            .filter(|s| valid_sql_ident(s))
+                            .or_else(|| coll.split('_').next().filter(|s| valid_sql_ident(s)))?;
+                        valid_sql_ident(coll)
+                            .then(|| format!("CONVERT(? USING {cs}) COLLATE {coll}"))
+                    })
+                    .unwrap_or_else(|| "?".to_owned());
+                KeyCol { expr, placeholder }
             })
             .collect();
-        let order = key_exprs.join(", ");
+        let key_select = key_cols
+            .iter()
+            .map(|k| k.expr.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let order = key_select.clone();
         let columns = names
             .iter()
             .map(|n| quote_identifier(n))
@@ -1065,9 +1093,9 @@ impl Legacy {
             .map(|n| quote_identifier(n))
             .collect();
         let lengths = lengths_expr(selected.iter().map(String::as_str));
-        let filter = key_exprs
+        let filter = key_cols
             .iter()
-            .map(|p| format!("{p} = ?"))
+            .map(|k| format!("{} = {}", k.expr, k.placeholder))
             .collect::<Vec<_>>()
             .join(" AND ");
         let lookup = format!("SELECT {select} FROM {SAVED}{name} WHERE {filter}");
@@ -1076,6 +1104,7 @@ impl Legacy {
             role,
             names,
             key_columns: primary.len(),
+            key_cols,
             order,
             select,
             lengths,
@@ -1208,8 +1237,7 @@ struct PageSpec<'a> {
     /// The SQL sum of one `select` row's byte lengths, and how many columns `select` names.
     lengths: &'a str,
     columns: usize,
-    order: &'a str,
-    key_count: usize,
+    key_cols: &'a [KeyCol],
 }
 
 /// The most reply bytes one migration page may carry, counted at its worst case from a length probe before any of
@@ -1332,40 +1360,88 @@ fn validate_sql_fragment(fragment: &str) -> Result<&str, String> {
     Ok(fragment)
 }
 
-/// Writes a validated keyset-paginated `SELECT` statement into `query`.
+fn validate_placeholder(placeholder: &str) -> Result<&str, String> {
+    if placeholder == "?" {
+        return Ok(placeholder);
+    }
+    let rest = placeholder
+        .strip_prefix("CONVERT(? USING ")
+        .ok_or_else(|| "invalid migration placeholder".to_owned())?;
+    let (charset, collation) = rest
+        .split_once(") COLLATE ")
+        .ok_or_else(|| "invalid migration placeholder".to_owned())?;
+    if valid_sql_ident(charset) && valid_sql_ident(collation) {
+        Ok(placeholder)
+    } else {
+        Err("invalid migration placeholder".to_owned())
+    }
+}
+
+/// Expands a multi-column keyset cursor to match `(c0 > p0) OR (c0 = p0 AND c1 > p1) OR ...`.
+fn cursor_params(last: &[Value]) -> Vec<Value> {
+    let mut out = Vec::with_capacity(last.len() * (last.len() + 1) / 2);
+    for i in 0..last.len() {
+        out.extend_from_slice(&last[..=i]);
+    }
+    out
+}
+
+/// Writes a validated keyset-paginated `SELECT` statement in native PK index order into `query`.
 fn write_page_query(
     query: &mut String,
     projection: &str,
     prefix: &str,
     table: &str,
-    order: &str,
-    key_count: Option<usize>,
+    key_cols: &[KeyCol],
+    after: bool,
     limit: usize,
 ) -> Result<(), String> {
     let (prefix, table) = allowed_table(prefix, table)?;
     let projection = validate_sql_fragment(projection)?;
-    let order = validate_sql_fragment(order)?;
+    if key_cols.is_empty() {
+        return Err("invalid migration SQL fragment".to_owned());
+    }
+    for k in key_cols {
+        validate_sql_fragment(&k.expr)?;
+        validate_placeholder(&k.placeholder)?;
+    }
     query.clear();
-    let head = ["SELECT ", projection, " FROM ", prefix, table];
-    for part in head {
+    for part in ["SELECT ", projection, " FROM ", prefix, table] {
         query.push_str(part);
     }
-    if let Some(keys) = key_count {
-        for part in [" WHERE (", order, ") > ("] {
-            query.push_str(part);
-        }
-        for i in 0..keys {
-            if i > 0 {
-                query.push_str(", ");
+    if after {
+        query.push_str(" WHERE ");
+        if key_cols.len() == 1 {
+            query.push_str(&key_cols[0].expr);
+            query.push_str(" > ");
+            query.push_str(&key_cols[0].placeholder);
+        } else {
+            for (i, cur) in key_cols.iter().enumerate() {
+                if i > 0 {
+                    query.push_str(" OR ");
+                }
+                query.push('(');
+                for prev in &key_cols[..i] {
+                    query.push_str(&prev.expr);
+                    query.push_str(" = ");
+                    query.push_str(&prev.placeholder);
+                    query.push_str(" AND ");
+                }
+                query.push_str(&cur.expr);
+                query.push_str(" > ");
+                query.push_str(&cur.placeholder);
+                query.push(')');
             }
-            query.push('?');
         }
-        query.push(')');
     }
-    for part in [" ORDER BY ", order, " LIMIT "] {
-        query.push_str(part);
+    query.push_str(" ORDER BY ");
+    for (i, k) in key_cols.iter().enumerate() {
+        if i > 0 {
+            query.push_str(", ");
+        }
+        query.push_str(&k.expr);
     }
-    let _ = write!(query, "{limit}");
+    let _ = write!(query, " LIMIT {limit}");
     Ok(())
 }
 
@@ -1500,10 +1576,10 @@ impl Pass<'_> {
         let mut query = String::new();
         loop {
             let sent = after.take();
-            let key_count = sent.as_ref().map(|_| spec.key_count);
+            let has_cursor = sent.is_some();
             let params = || match &sent {
                 None => Params::Empty,
-                Some(last) => Params::Positional(last.0.clone()),
+                Some(last) => Params::Positional(cursor_params(&last.0)),
             };
             // The page's row sizes first: a reply over the client's limit would end the connection.
             write_page_query(
@@ -1511,8 +1587,8 @@ impl Pass<'_> {
                 spec.lengths,
                 prefix,
                 spec.table_name,
-                spec.order,
-                key_count,
+                spec.key_cols,
+                has_cursor,
                 PAGE,
             )?;
             let lengths: Vec<u64> = c.exec(query.as_str(), params()).await.map_err(lost)?;
@@ -1526,8 +1602,8 @@ impl Pass<'_> {
                 spec.select,
                 prefix,
                 spec.table_name,
-                spec.order,
-                key_count,
+                spec.key_cols,
+                has_cursor,
                 fetch,
             )?;
             let rows: Vec<Row> = c.exec(query.as_str(), params()).await.map_err(lost)?;
@@ -1545,7 +1621,7 @@ impl Pass<'_> {
                         self.crypto,
                         &mut seen,
                         sent.as_ref(),
-                        &values.0[..spec.key_count],
+                        &values.0[..spec.key_cols.len()],
                     )?);
                 }
                 self.emit(c, key, value).await?;
@@ -1559,7 +1635,11 @@ impl Pass<'_> {
 
     /// Every row of one core-kind table, in keyset pages.
     async fn table(&mut self, c: &mut Conn, prefix: &str, spec: &Spec) -> Result<(), String> {
-        let key_count = spec.order_len();
+        let key_cols: Vec<KeyCol> = spec
+            .order_expr
+            .split(',')
+            .map(|col| KeyCol::bare(col.trim()))
+            .collect();
         let lengths = lengths_expr(spec.select.split(','));
         self.paginate(
             c,
@@ -1569,8 +1649,7 @@ impl Pass<'_> {
                 select: spec.select,
                 lengths: &lengths,
                 columns: spec.select.split(',').count(),
-                order: spec.order_expr,
-                key_count,
+                key_cols: &key_cols,
             },
             |_, values| encode(spec, values),
         )
@@ -1596,8 +1675,7 @@ impl Pass<'_> {
                 select: &table.select,
                 lengths: &table.lengths,
                 columns: table.key_columns + table.names.len(),
-                order: &table.order,
-                key_count: table.key_columns,
+                key_cols: &table.key_cols,
             },
             |pass, values| {
                 pass.per_table[at] += 1;
