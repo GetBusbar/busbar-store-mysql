@@ -562,27 +562,29 @@ fn scan_reuses_verified_address_hashes_when_fetching_values() {
         // generation lookup -> 0 rows
         let _ = read_packet(&mut sock).unwrap();
         send_result(&mut sock, &[BLOB, BLOB], &[]);
-        // scan_key_batch 1 lengths
+        // head_statement lengths (4 cols: digest, key_head, key_len, value_len)
         let _ = read_packet(&mut sock).unwrap();
         let len_rows: Vec<Vec<u8>> = server_rows
             .iter()
             .map(|(h, k, v)| {
                 let kl = k.len().to_string();
                 let vl = v.len().to_string();
-                text_row(&[Some(h.as_slice()), Some(kl.as_bytes()), Some(vl.as_bytes())])
+                text_row(&[
+                    Some(h.as_slice()),
+                    Some(crate::schema::key_head(k)),
+                    Some(kl.as_bytes()),
+                    Some(vl.as_bytes()),
+                ])
             })
             .collect();
-        send_result(&mut sock, &[BLOB, LONGLONG, LONGLONG], &len_rows);
-        // scan_key_batch 1 keys
+        send_result(&mut sock, &[BLOB, BLOB, LONGLONG, LONGLONG], &len_rows);
+        // READ_KEYS raw-key verification
         let _ = read_packet(&mut sock).unwrap();
         let key_rows: Vec<Vec<u8>> = server_rows
             .iter()
             .map(|(h, k, _)| text_row(&[Some(h.as_slice()), Some(k.as_slice())]))
             .collect();
         send_result(&mut sock, &[BLOB, BLOB], &key_rows);
-        // scan_key_batch 2 lengths -> 0 rows
-        let _ = read_packet(&mut sock).unwrap();
-        send_result(&mut sock, &[BLOB, LONGLONG, LONGLONG], &[]);
         // value fetch
         let _ = read_packet(&mut sock).unwrap();
         let val_rows: Vec<Vec<u8>> = server_rows
@@ -1193,22 +1195,340 @@ fn commit_batches_predicate_and_mutation_collision_reads_in_in_clauses() {
         assert_eq!(res.code, wire::COMMIT_APPLIED);
     });
     let queries = server.join().unwrap();
-    // 1 batched READ_LENGTHS for 2 predicates (2 hashes in IN) + 1 batched READ_KEYS for 2 PUTs (2 hashes in IN).
-    assert!(
-        queries.iter().any(|q| q
-            .starts_with("SELECT address_hash,OCTET_LENGTH(raw_key),OCTET_LENGTH(value)")
-            && q.contains("address_hash IN (X'")
-            && q.matches("X'").count() == 3),
-        "{queries:?}"
-    );
-    assert!(
-        queries
-            .iter()
-            .any(|q| q.starts_with("SELECT address_hash,raw_key FROM")
+    // 1 batched READ_KEYS for 2 PREDICATE_ABSENT predicates (2 hashes in IN) + 1 batched READ_KEYS for 2 PUTs (2 hashes in IN).
+    let read_keys_queries: Vec<&String> = queries
+        .iter()
+        .filter(|q| {
+            q.starts_with("SELECT address_hash,raw_key FROM")
                 && q.contains("address_hash IN (X'")
-                && q.matches("X'").count() == 3),
-        "{queries:?}"
+                && q.matches("X'").count() == 3
+        })
+        .collect();
+    assert_eq!(read_keys_queries.len(), 2, "{queries:?}");
+    assert!(
+        !queries
+            .iter()
+            .any(|q| q.starts_with("SELECT address_hash,OCTET_LENGTH")),
+        "PREDICATE_ABSENT must use key-only queries: {queries:?}"
     );
+}
+
+#[test]
+fn record_fits_accounts_for_read_and_scan_framing() {
+    assert!(!record_fits(b"large".len(), REPLY_BYTES - b"large".len()));
+    let (mut lo, mut hi) = (0usize, REPLY_BYTES);
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if record_fits(b"large".len(), mid) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    assert!(lo < REPLY_BYTES - b"large".len());
+    assert!(record_fits(b"large".len(), lo));
+    assert!(!record_fits(b"large".len(), lo + 1));
+    assert!(read_entry_fits(lo));
+    assert!(scan_row_fits(b"large".len(), lo));
+}
+
+#[test]
+fn conditions_hold_streams_values_and_rejects_missing_row_in_value_fetch() {
+    use self::scripted::*;
+    use std::sync::atomic::AtomicUsize;
+
+    let ns = [4u8; 16];
+    let h1 = crate::local_crypto::sha256(&[ns.as_slice(), b"c1"].concat());
+    let h2 = crate::local_crypto::sha256(&[ns.as_slice(), b"c2"].concat());
+    let conds = vec![
+        Cond {
+            ns,
+            tag: wire::PREDICATE_ABSENT,
+            key: SecureVec::from(b"absent"),
+            expected: SecureVec::new(),
+        },
+        Cond {
+            ns,
+            tag: wire::PREDICATE_EXACT,
+            key: SecureVec::from(b"c1"),
+            expected: SecureVec::from(b"v1"),
+        },
+        Cond {
+            ns,
+            tag: wire::PREDICATE_EXACT,
+            key: SecureVec::from(b"c2"),
+            expected: SecureVec::from(b"v2"),
+        },
+    ];
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let mut sock = accept(&listener);
+        while let Some((_, body)) = read_packet(&mut sock) {
+            let sql = String::from_utf8_lossy(&body[1..]).into_owned();
+            if sql.starts_with("SELECT address_hash,raw_key FROM") {
+                send_result(&mut sock, &[BLOB, BLOB], &[]);
+            } else if sql.starts_with("SELECT address_hash,OCTET_LENGTH") {
+                send_result(
+                    &mut sock,
+                    &[BLOB, LONGLONG, LONGLONG],
+                    &[
+                        text_row(&[Some(&h1), Some(b"2"), Some(b"2")]),
+                        text_row(&[Some(&h2), Some(b"2"), Some(b"2")]),
+                    ],
+                );
+            } else if sql.starts_with("SELECT address_hash,raw_key,value") {
+                // Omit h2 even though READ_LENGTHS reported both hashes present.
+                send_result(
+                    &mut sock,
+                    &[BLOB, BLOB, BLOB],
+                    &[text_row(&[Some(&h1), Some(b"c1"), Some(b"v1")])],
+                );
+                break;
+            }
+        }
+    });
+    let opts = crate::opts::Opts::parse(&format!(
+        "mysql://u@127.0.0.1:{}/d?ssl-mode=DISABLED",
+        addr.port()
+    ))
+    .unwrap();
+    let crypto = CountingCrypto {
+        sha256: AtomicUsize::new(0),
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let stream = std::net::TcpStream::connect(addr).unwrap();
+        let mut conn = Conn::open_socket(&crypto, &opts, stream).await.unwrap();
+        let err = conditions_hold(&mut conn, &crypto, &conds)
+            .await
+            .expect_err("missing row in READ_VALUES must return F_INTERNAL");
+        assert_eq!(err.code(), failed::F_INTERNAL);
+    });
+    server.join().unwrap();
+}
+
+#[test]
+fn check_mutation_keys_handles_many_distinct_and_duplicate_keys() {
+    use self::scripted::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let ns = [5u8; 16];
+    let mut mutations = Vec::with_capacity(1024);
+    for i in 0..1024usize {
+        let key = format!("k/{:04}", i % 900);
+        mutations.push(Mutn {
+            ns,
+            tag: wire::MUTATION_PUT,
+            key: SecureVec::from(key.as_bytes()),
+            value: SecureVec::from(b"v"),
+            exact_length: 0,
+        });
+    }
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let mut sock = accept(&listener);
+        let mut batches = 0usize;
+        while let Some((_, _)) = read_packet(&mut sock) {
+            batches += 1;
+            send_result(&mut sock, &[BLOB, BLOB], &[]);
+        }
+        batches
+    });
+    let opts = crate::opts::Opts::parse(&format!(
+        "mysql://u@127.0.0.1:{}/d?ssl-mode=DISABLED",
+        addr.port()
+    ))
+    .unwrap();
+    let crypto = CountingCrypto {
+        sha256: AtomicUsize::new(0),
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let stream = std::net::TcpStream::connect(addr).unwrap();
+        let mut conn = Conn::open_socket(&crypto, &opts, stream).await.unwrap();
+        let out = check_mutation_keys(&mut conn, &crypto, &mutations)
+            .await
+            .unwrap();
+        assert_eq!(out.len(), 1024);
+        assert_eq!(crypto.sha256.load(Ordering::Relaxed), 1024);
+    });
+    let batches = server.join().unwrap();
+    assert!(batches >= 1);
+}
+
+#[test]
+fn scan_paginates_via_key_head_index_including_long_shared_prefix_buckets() {
+    use self::scripted::*;
+    use busbar_plugin_sdk::records::Records;
+    use std::io::Write;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let ns = [9u8; 16];
+    let shared_prefix = vec![b'x'; crate::schema::KEY_HEAD_LEN];
+    let k_short = b"a".to_vec();
+    let k_long_1 = [shared_prefix.as_slice(), b"1"].concat();
+    let k_long_2 = [shared_prefix.as_slice(), b"2"].concat();
+    let k_tail = b"z".to_vec();
+    let all_keys = [
+        (k_short.clone(), b"v0".to_vec()),
+        (k_long_1.clone(), b"v1".to_vec()),
+        (k_long_2.clone(), b"v2".to_vec()),
+        (k_tail.clone(), b"v3".to_vec()),
+    ];
+    let hashed: Vec<([u8; 32], Vec<u8>, Vec<u8>)> = all_keys
+        .iter()
+        .map(|(k, v)| {
+            let mut cat = ns.to_vec();
+            cat.extend_from_slice(k);
+            (crate::local_crypto::sha256(&cat), k.clone(), v.clone())
+        })
+        .collect();
+    let server_rows = hashed.clone();
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let mut sock = accept(&listener);
+        let mut head_scans = 0usize;
+        while let Some((_, body)) = read_packet(&mut sock) {
+            let sql = String::from_utf8_lossy(&body[1..]).into_owned();
+            if sql.starts_with("SET TRANSACTION") || sql.starts_with("START TRANSACTION") {
+                sock.write_all(&packet(1, &OK)).unwrap();
+            } else if sql == "COMMIT" {
+                sock.write_all(&packet(1, &OK)).unwrap();
+                break;
+            } else if sql.starts_with("SELECT raw_key,value FROM busbar_v4_records WHERE namespace=? AND address_hash=?") {
+                send_result(&mut sock, &[BLOB, BLOB], &[]);
+            } else if sql.contains("ORDER BY key_head,address_hash") {
+                head_scans += 1;
+                let len_rows: Vec<Vec<u8>> = server_rows
+                    .iter()
+                    .map(|(h, k, v)| {
+                        let kl = k.len().to_string();
+                        let vl = v.len().to_string();
+                        text_row(&[
+                            Some(h.as_slice()),
+                            Some(crate::schema::key_head(k)),
+                            Some(kl.as_bytes()),
+                            Some(vl.as_bytes()),
+                        ])
+                    })
+                    .collect();
+                send_result(&mut sock, &[BLOB, BLOB, LONGLONG, LONGLONG], &len_rows);
+            } else if sql.starts_with("SELECT address_hash,raw_key FROM busbar_v4_records WHERE namespace=? AND address_hash IN") {
+                let mut rows = Vec::new();
+                for (h, k, _) in &server_rows {
+                    let hex_h: String = h.iter().map(|b| format!("{b:02x}")).collect();
+                    if sql.contains(&hex_h) {
+                        rows.push(text_row(&[Some(h.as_slice()), Some(k.as_slice())]));
+                    }
+                }
+                send_result(&mut sock, &[BLOB, BLOB], &rows);
+            } else if sql.contains("key_head=? ORDER BY raw_key") {
+                let long_rows: Vec<&([u8; 32], Vec<u8>, Vec<u8>)> = server_rows
+                    .iter()
+                    .filter(|(_, k, _)| k.len() >= crate::schema::KEY_HEAD_LEN)
+                    .collect();
+                if sql.contains("OCTET_LENGTH") {
+                    let rows: Vec<Vec<u8>> = long_rows
+                        .iter()
+                        .map(|(h, k, v)| {
+                            let kl = k.len().to_string();
+                            let vl = v.len().to_string();
+                            text_row(&[Some(h.as_slice()), Some(kl.as_bytes()), Some(vl.as_bytes())])
+                        })
+                        .collect();
+                    send_result(&mut sock, &[BLOB, LONGLONG, LONGLONG], &rows);
+                } else {
+                    let rows: Vec<Vec<u8>> = long_rows
+                        .iter()
+                        .map(|(h, k, _)| text_row(&[Some(h.as_slice()), Some(k.as_slice())]))
+                        .collect();
+                    send_result(&mut sock, &[BLOB, BLOB], &rows);
+                }
+            } else if sql.starts_with("SELECT raw_key,value FROM busbar_v4_records WHERE namespace=? AND address_hash IN") {
+                let mut rows = Vec::new();
+                for (h, k, v) in &server_rows {
+                    let hex_h: String = h.iter().map(|b| format!("{b:02x}")).collect();
+                    if sql.contains(&hex_h) {
+                        rows.push(text_row(&[Some(k.as_slice()), Some(v.as_slice())]));
+                    }
+                }
+                send_result(&mut sock, &[BLOB, BLOB], &rows);
+            }
+        }
+        head_scans
+    });
+
+    let opts = crate::opts::Opts::parse(&format!(
+        "mysql://u@127.0.0.1:{}/d?ssl-mode=DISABLED",
+        addr.port()
+    ))
+    .unwrap();
+    let crypto = CountingCrypto {
+        sha256: AtomicUsize::new(0),
+    };
+    let facts = Facts {
+        dataset: [1; 16],
+        atomic_domain: [2; 16],
+        clock_authority: [3; 16],
+        physical_version: crate::schema::PHYSICAL_VERSION,
+    };
+    let req = ScanReq {
+        dataset: [1; 16],
+        namespace: ns,
+        prefix: SecureVec::new(),
+        after: None,
+        pinned: false,
+        allow_change: true,
+        generation: 0,
+        max_rows: 2,
+        max_bytes: 1024 * 1024,
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let stream = std::net::TcpStream::connect(addr).unwrap();
+        let mut conn = Conn::open_socket(&crypto, &opts, stream).await.unwrap();
+        let mut out = Rows::new();
+        scan(&mut conn, &crypto, &facts, &req, &mut out)
+            .await
+            .unwrap();
+        let mut recs = Records::new(out.bytes());
+        let done = recs
+            .next_rec()
+            .unwrap()
+            .unwrap()
+            .pod::<wire::ScanDone>()
+            .unwrap();
+        assert_eq!(done.code, wire::SCAN_PAGE);
+        assert_eq!(done.continuation, wire::SCAN_CONTINUE);
+        let r0 = recs.next_rec().unwrap().unwrap();
+        let (h0, b0) = r0.pod_tail::<wire::RowRec>().unwrap();
+        assert_eq!(&b0[..h0.key_len as usize], k_short.as_slice());
+        let r1 = recs.next_rec().unwrap().unwrap();
+        let (h1, b1) = r1.pod_tail::<wire::RowRec>().unwrap();
+        assert_eq!(&b1[..h1.key_len as usize], k_long_1.as_slice());
+        let next = recs.next_rec().unwrap().unwrap();
+        assert_eq!(next.tag, wire::tag::NEXT);
+        assert_eq!(next.body, k_long_1.as_slice());
+        assert!(recs.next_rec().is_none());
+        // generation (1) + 3 rows checked (k_short, k_long_1, k_long_2 stops page) = 4, never k_tail!
+        assert_eq!(crypto.sha256.load(Ordering::Relaxed), 4);
+    });
+    assert_eq!(server.join().unwrap(), 1);
 }
 
 #[test]
