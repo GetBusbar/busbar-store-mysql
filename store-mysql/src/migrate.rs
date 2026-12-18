@@ -673,7 +673,7 @@ async fn native(c: &mut Conn) -> Result<(), String> {
     }
     schema::inspect_tables(c)
         .await
-        .map_err(|err| err.into_fail().text)
+        .map_err(|err| err.into_fail().text().to_owned())
 }
 
 /// The stub and its CHECK probe: a server that does not refuse the probe cannot hold the stub.

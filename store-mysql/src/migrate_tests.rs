@@ -1915,7 +1915,7 @@ fn validated_page_and_count_queries_enforce_table_and_fragment_allowlists() {
          WHERE `a` > ? OR (`a` = ? AND (`b` > ? OR (`b` = ? AND `c` > ?))) \
          ORDER BY `a`, `b`, `c` LIMIT 16"
     );
-    let Params::Positional(expanded) =
+    let crate::wire::Params::Positional(expanded) =
         super::expanded_cursor_params(&[Value::Bytes(b"k".to_vec()), Value::Int(7)])
     else {
         panic!("expected positional cursor params");

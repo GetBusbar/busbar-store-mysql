@@ -230,9 +230,10 @@ fn a_commit_cut_after_any_native_write_is_all_or_nothing() {
             engine::cut::arm(facts.dataset, writes);
             let answer = engine::commit(&mut conn, &LocalCrypto, &facts, &request).await;
             if let Err(err) = &answer {
-                assert_eq!(err.code, failed::F_UNAVAILABLE, "{err:?}");
+                assert_eq!(err.code(), failed::F_UNAVAILABLE, "{err:?}");
                 assert_eq!(
-                    err.text, "the commit was cut by the test's crash injection",
+                    err.text(),
+                    "the commit was cut by the test's crash injection",
                     "{err:?}"
                 );
                 // The cut is a lost connection: the server rolls back whatever it had not committed.
