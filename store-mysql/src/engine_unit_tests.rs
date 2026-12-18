@@ -1210,3 +1210,314 @@ fn commit_batches_predicate_and_mutation_collision_reads_in_in_clauses() {
         "{queries:?}"
     );
 }
+
+#[test]
+fn slotted_commit_replays_when_retried_under_smaller_packet_limit() {
+    use self::scripted::*;
+    use std::io::Write;
+    use std::sync::atomic::AtomicUsize;
+
+    let mut cand = Reply::new();
+    cand.put_pod(
+        wire::tag::CAND_HEAD,
+        &wire::CandHead {
+            id: wire::AttemptId {
+                dataset: [1; 16],
+                writer: [7; 16],
+                operation: [8; 16],
+                writer_epoch: 1,
+                execution_epoch: 1,
+            },
+            codec: wire::CODEC_VERSION,
+            slot: 0,
+            seq: 1,
+            guard: wire::TimeGuard {
+                flags: 0,
+                _r: 0,
+                not_before: 0,
+                before: 0,
+            },
+        },
+    )
+    .unwrap();
+    let payload = vec![0xAB; 1024];
+    cand.put_pod_tail(
+        wire::tag::MUTATION,
+        &wire::MutationRec {
+            namespace: [4; 16],
+            tag: wire::MUTATION_PUT,
+            key_len: 1,
+            exact_length: 0,
+        },
+        &[&[b'k'][..], &payload[..]].concat(),
+    )
+    .unwrap();
+    cand.put(wire::tag::RESULT, b"result").unwrap();
+    let fp = [9; 32];
+    let req = CommitReq::decode(cand.as_bytes(), fp, usize::MAX).unwrap();
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let mut sock = accept(&listener);
+        while let Some((_, body)) = read_packet(&mut sock) {
+            let sql = String::from_utf8_lossy(&body[1..]).into_owned();
+            if sql.starts_with("SET TRANSACTION") {
+                sock.write_all(&packet(1, &OK)).unwrap();
+            } else if sql.starts_with("SELECT seq,fp,verdict,observed") {
+                send_result(
+                    &mut sock,
+                    &[LONGLONG, BLOB, LONGLONG, LONGLONG],
+                    &[text_row(&[
+                        Some(b"1"),
+                        Some(&fp),
+                        Some(Verdict::Applied.to_u8().to_string().as_bytes()),
+                        Some(b"1700000000"),
+                    ])],
+                );
+                break;
+            } else if sql.starts_with("SELECT TIMESTAMPDIFF") {
+                send_result(&mut sock, &[LONGLONG], &[text_row(&[Some(b"1700000001")])]);
+                break;
+            } else {
+                sock.write_all(&packet(1, &OK)).unwrap();
+            }
+        }
+    });
+
+    let opts = crate::opts::Opts::parse(&format!(
+        "mysql://u@127.0.0.1:{}/d?ssl-mode=DISABLED&max_allowed_packet=512",
+        addr.port()
+    ))
+    .unwrap();
+    let crypto = CountingCrypto {
+        sha256: AtomicUsize::new(0),
+    };
+    let facts = Facts {
+        dataset: [1; 16],
+        atomic_domain: [2; 16],
+        clock_authority: [3; 16],
+        physical_version: crate::schema::PHYSICAL_VERSION,
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let stream = std::net::TcpStream::connect(addr).unwrap();
+        let mut conn = Conn::open_socket(&crypto, &opts, stream).await.unwrap();
+        let committed = commit(&mut conn, &crypto, &facts, &req).await.unwrap();
+        assert_eq!(committed.code, wire::COMMIT_APPLIED);
+        assert_eq!(committed.observed_at, 1700000000);
+    });
+    server.join().unwrap();
+}
+
+#[test]
+fn read_rejects_missing_row_from_value_fetch_with_internal_error() {
+    use self::scripted::*;
+    use std::io::Write;
+    use std::sync::atomic::AtomicUsize;
+
+    let ns = [4u8; 16];
+    let h1 = crate::local_crypto::sha256(&[ns.as_slice(), b"k1"].concat());
+    let h2 = crate::local_crypto::sha256(&[ns.as_slice(), b"k2"].concat());
+    let mut buf = Reply::new();
+    buf.put_pod(
+        wire::tag::READ_HEAD,
+        &wire::ReadHead {
+            dataset: [1; 16],
+            guard: wire::TimeGuard {
+                flags: 0,
+                _r: 0,
+                not_before: 0,
+                before: 0,
+            },
+        },
+    )
+    .unwrap();
+    for k in [b"k1".as_slice(), b"k2"] {
+        buf.put_pod_tail(wire::tag::ADDRESS, &wire::AddressRec { namespace: ns }, k)
+            .unwrap();
+    }
+    let req = ReadReq::decode(buf.as_bytes(), usize::MAX).unwrap();
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let mut sock = accept(&listener);
+        while let Some((_, body)) = read_packet(&mut sock) {
+            let sql = String::from_utf8_lossy(&body[1..]).into_owned();
+            if sql.starts_with("SELECT ns FROM busbar_v4_locks") {
+                send_result(&mut sock, &[BLOB], &[text_row(&[Some(ns.as_slice())])]);
+            } else if sql.starts_with("SELECT address_hash,OCTET_LENGTH") {
+                send_result(
+                    &mut sock,
+                    &[BLOB, LONGLONG, LONGLONG],
+                    &[
+                        text_row(&[Some(&h1), Some(b"2"), Some(b"2")]),
+                        text_row(&[Some(&h2), Some(b"2"), Some(b"2")]),
+                    ],
+                );
+            } else if sql.starts_with("SELECT address_hash,raw_key,value") {
+                // Omit h2 even though READ_LENGTHS reported both rows present.
+                send_result(
+                    &mut sock,
+                    &[BLOB, BLOB, BLOB],
+                    &[text_row(&[Some(&h1), Some(b"k1"), Some(b"v1")])],
+                );
+                break;
+            } else if sql.starts_with("SELECT TIMESTAMPDIFF") {
+                send_result(&mut sock, &[LONGLONG], &[text_row(&[Some(b"1700000000")])]);
+            } else {
+                sock.write_all(&packet(1, &OK)).unwrap();
+                if sql == "COMMIT" || sql == "ROLLBACK" {
+                    break;
+                }
+            }
+        }
+    });
+    let opts = crate::opts::Opts::parse(&format!(
+        "mysql://u@127.0.0.1:{}/d?ssl-mode=DISABLED",
+        addr.port()
+    ))
+    .unwrap();
+    let crypto = CountingCrypto {
+        sha256: AtomicUsize::new(0),
+    };
+    let facts = Facts {
+        dataset: [1; 16],
+        atomic_domain: [2; 16],
+        clock_authority: [3; 16],
+        physical_version: crate::schema::PHYSICAL_VERSION,
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let stream = std::net::TcpStream::connect(addr).unwrap();
+        let mut conn = Conn::open_socket(&crypto, &opts, stream).await.unwrap();
+        let mut out = Values::new();
+        let err = read(&mut conn, &crypto, &facts, &req, &mut out)
+            .await
+            .expect_err("missing row in READ_VALUES must fail as F_INTERNAL");
+        assert_eq!(err.code(), failed::F_INTERNAL);
+    });
+    server.join().unwrap();
+}
+
+#[test]
+fn commit_batches_consecutive_independent_puts_into_single_insert() {
+    use self::scripted::*;
+    use std::io::Write;
+    use std::sync::atomic::AtomicUsize;
+
+    let ns = [4u8; 16];
+    let mut out = Reply::new();
+    out.put_pod(
+        wire::tag::CAND_HEAD,
+        &wire::CandHead {
+            id: wire::AttemptId {
+                dataset: [1; 16],
+                writer: [7; 16],
+                operation: [8; 16],
+                writer_epoch: 1,
+                execution_epoch: 1,
+            },
+            codec: wire::CODEC_VERSION,
+            slot: 0,
+            seq: 1,
+            guard: wire::TimeGuard {
+                flags: 0,
+                _r: 0,
+                not_before: 0,
+                before: 0,
+            },
+        },
+    )
+    .unwrap();
+    for (k, v) in [
+        (b"k1".as_slice(), b"v1".as_slice()),
+        (b"k2", b"v2"),
+        (b"k3", b"v3"),
+    ] {
+        out.put_pod_tail(
+            wire::tag::MUTATION,
+            &wire::MutationRec {
+                namespace: ns,
+                tag: wire::MUTATION_PUT,
+                key_len: k.len() as u32,
+                exact_length: 0,
+            },
+            &[k, v].concat(),
+        )
+        .unwrap();
+    }
+    out.put(wire::tag::RESULT, b"result").unwrap();
+    let req = CommitReq::decode(out.as_bytes(), [9; 32], usize::MAX).unwrap();
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let mut sock = accept(&listener);
+        let mut data_inserts = 0usize;
+        while let Some((_, body)) = read_packet(&mut sock) {
+            let sql = String::from_utf8_lossy(&body[1..]).into_owned();
+            if sql.starts_with("INSERT INTO busbar_v4_records") {
+                data_inserts += 1;
+            }
+            if sql.starts_with("SELECT TIMESTAMPDIFF") {
+                send_result(&mut sock, &[LONGLONG], &[text_row(&[Some(b"1700000000")])]);
+            } else if sql.starts_with("SELECT seq,fp,verdict,observed") {
+                send_result(
+                    &mut sock,
+                    &[LONGLONG, BLOB, LONGLONG, LONGLONG],
+                    &[text_row(&[
+                        Some(b"0"),
+                        Some(&[0u8; 32]),
+                        Some(b"0"),
+                        Some(b"0"),
+                    ])],
+                );
+            } else if sql.starts_with("SELECT address_hash,raw_key")
+                || sql.starts_with("SELECT raw_key,value")
+            {
+                send_result(&mut sock, &[BLOB, BLOB], &[]);
+            } else {
+                sock.write_all(&packet(1, &OK)).unwrap();
+                if sql == "COMMIT" {
+                    break;
+                }
+            }
+        }
+        data_inserts
+    });
+    let opts = crate::opts::Opts::parse(&format!(
+        "mysql://u@127.0.0.1:{}/d?ssl-mode=DISABLED",
+        addr.port()
+    ))
+    .unwrap();
+    let crypto = CountingCrypto {
+        sha256: AtomicUsize::new(0),
+    };
+    let facts = Facts {
+        dataset: [1; 16],
+        atomic_domain: [2; 16],
+        clock_authority: [3; 16],
+        physical_version: crate::schema::PHYSICAL_VERSION,
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let stream = std::net::TcpStream::connect(addr).unwrap();
+        let mut conn = Conn::open_socket(&crypto, &opts, stream).await.unwrap();
+        let res = commit(&mut conn, &crypto, &facts, &req).await.unwrap();
+        assert_eq!(res.code, wire::COMMIT_APPLIED);
+    });
+    let data_inserts = server.join().unwrap();
+    // 1 batched INSERT for the 3 PUTs + 1 generation INSERT = 2 total INSERTs.
+    assert_eq!(data_inserts, 2);
+}
