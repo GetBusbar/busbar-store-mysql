@@ -1408,7 +1408,8 @@ fn scan_paginates_via_key_head_index_including_long_shared_prefix_buckets() {
             } else if sql == "COMMIT" {
                 sock.write_all(&packet(1, &OK)).unwrap();
                 break;
-            } else if sql.starts_with("SELECT raw_key,value FROM busbar_v4_records WHERE namespace=")
+            } else if sql
+                .starts_with("SELECT raw_key,value FROM busbar_v4_records WHERE namespace=")
                 && sql.contains("AND address_hash=")
             {
                 send_result(&mut sock, &[BLOB, BLOB], &[]);
@@ -1428,7 +1429,8 @@ fn scan_paginates_via_key_head_index_including_long_shared_prefix_buckets() {
                     })
                     .collect();
                 send_result(&mut sock, &[BLOB, BLOB, LONGLONG, LONGLONG], &len_rows);
-            } else if sql.starts_with("SELECT address_hash,raw_key FROM busbar_v4_records WHERE namespace=")
+            } else if sql
+                .starts_with("SELECT address_hash,raw_key FROM busbar_v4_records WHERE namespace=")
                 && sql.contains("AND address_hash IN")
             {
                 let lower = sql.to_ascii_lowercase();
@@ -1451,7 +1453,11 @@ fn scan_paginates_via_key_head_index_including_long_shared_prefix_buckets() {
                         .map(|(h, k, v)| {
                             let kl = k.len().to_string();
                             let vl = v.len().to_string();
-                            text_row(&[Some(h.as_slice()), Some(kl.as_bytes()), Some(vl.as_bytes())])
+                            text_row(&[
+                                Some(h.as_slice()),
+                                Some(kl.as_bytes()),
+                                Some(vl.as_bytes()),
+                            ])
                         })
                         .collect();
                     send_result(&mut sock, &[BLOB, LONGLONG, LONGLONG], &rows);
@@ -1462,7 +1468,8 @@ fn scan_paginates_via_key_head_index_including_long_shared_prefix_buckets() {
                         .collect();
                     send_result(&mut sock, &[BLOB, BLOB], &rows);
                 }
-            } else if sql.starts_with("SELECT raw_key,value FROM busbar_v4_records WHERE namespace=")
+            } else if sql
+                .starts_with("SELECT raw_key,value FROM busbar_v4_records WHERE namespace=")
                 && sql.contains("AND address_hash IN")
             {
                 let lower = sql.to_ascii_lowercase();
