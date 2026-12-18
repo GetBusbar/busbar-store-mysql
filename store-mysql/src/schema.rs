@@ -16,8 +16,14 @@ use busbar_plugin_sdk::typed::store as wire;
 
 use crate::wire::{Conn, Error, Result};
 
-/// `InfoRec.physical_version` of this build's datasets (r39: 3; 1 is the receipt era and 2 the r7 slot era).
-pub(crate) const PHYSICAL_VERSION: u32 = 3;
+/// `InfoRec.physical_version` of this build's datasets (r39: 3; 4 adds `key_head` scan index on records).
+pub(crate) const PHYSICAL_VERSION: u32 = 4;
+/// Indexed byte-prefix length stored in `busbar_v4_records.key_head` for order-preserving scans.
+pub(crate) const KEY_HEAD_LEN: usize = 512;
+
+pub(crate) fn key_head(key: &[u8]) -> &[u8] {
+    &key[..key.len().min(KEY_HEAD_LEN)]
+}
 /// The receipt-era refusal (`physical_version` 1), the one text every store gives for it.
 pub(crate) const RECEIPT_ERA_REFUSAL: &str =
     "pre-release receipt-era dataset; recreate it or re-run the 1.5.5 migration";
@@ -35,7 +41,7 @@ pub(crate) const NATIVE_TABLES: [&str; 4] = [META, RECORDS, SLOTS, LOCKS];
 /// migrate and resume arms all run them; the marker row is written last.
 pub(crate) const NATIVE_DDL: [&str; 4] = [
     "CREATE TABLE IF NOT EXISTS busbar_v4_meta (k BINARY(1) NOT NULL PRIMARY KEY, facts BINARY(64) NOT NULL, ready BINARY(1) NOT NULL) ENGINE=InnoDB",
-    "CREATE TABLE IF NOT EXISTS busbar_v4_records (namespace BINARY(16) NOT NULL, address_hash BINARY(32) NOT NULL, raw_key LONGBLOB NOT NULL, value LONGBLOB NOT NULL, PRIMARY KEY(namespace,address_hash)) ENGINE=InnoDB",
+    "CREATE TABLE IF NOT EXISTS busbar_v4_records (namespace BINARY(16) NOT NULL, address_hash BINARY(32) NOT NULL, key_head VARBINARY(512) GENERATED ALWAYS AS (LEFT(raw_key, 512)) STORED NOT NULL, raw_key LONGBLOB NOT NULL, value LONGBLOB NOT NULL, PRIMARY KEY(namespace,address_hash), INDEX idx_key_head (namespace,key_head,address_hash)) ENGINE=InnoDB",
     "CREATE TABLE IF NOT EXISTS busbar_v4_slots(writer BINARY(16) NOT NULL, slot INT UNSIGNED NOT NULL, seq BIGINT UNSIGNED NOT NULL, fp BINARY(32) NOT NULL, verdict TINYINT UNSIGNED NOT NULL, observed BIGINT NOT NULL, PRIMARY KEY(writer, slot)) ENGINE=InnoDB",
     "CREATE TABLE IF NOT EXISTS busbar_v4_locks(ns BINARY(16) NOT NULL PRIMARY KEY) ENGINE=InnoDB",
 ];
@@ -266,6 +272,7 @@ async fn verify(conn: &mut Conn, table: &str) -> Result<()> {
         RECORDS => &[
             ("namespace", "binary(16)", "PRI"),
             ("address_hash", "binary(32)", "PRI"),
+            ("key_head", "varbinary(512)", ""),
             ("raw_key", "longblob", ""),
             ("value", "longblob", ""),
         ],
@@ -283,12 +290,17 @@ async fn verify(conn: &mut Conn, table: &str) -> Result<()> {
     if columns.len() != expected.len()
         || columns.iter().zip(expected).any(
             |((name, ty, null, key, default, extra), &(n, t, k))| {
+                let extra_ok = if table == RECORDS && n == "key_head" {
+                    matches!(extra.as_str(), "STORED GENERATED" | "PERSISTENT GENERATED")
+                } else {
+                    extra.is_empty()
+                };
                 name != n
                     || integer_type(ty) != t
                     || null != "NO"
                     || key != k
                     || default.is_some()
-                    || !extra.is_empty()
+                    || !extra_ok
             },
         )
     {
@@ -302,27 +314,54 @@ async fn verify(conn: &mut Conn, table: &str) -> Result<()> {
             (table,),
         )
         .await?;
-    let pk: &[&str] = match table {
-        META => &["k"],
-        RECORDS => &["namespace", "address_hash"],
-        LOCKS => &["ns"],
-        _ => &["writer", "slot"],
+    let expected_indexes: &[(&str, u64, &[&str])] = match table {
+        META => &[("PRIMARY", 0, &["k"])],
+        RECORDS => &[
+            ("PRIMARY", 0, &["namespace", "address_hash"]),
+            (
+                "idx_key_head",
+                1,
+                &["namespace", "key_head", "address_hash"],
+            ),
+        ],
+        LOCKS => &[("PRIMARY", 0, &["ns"])],
+        _ => &[("PRIMARY", 0, &["writer", "slot"])],
     };
-    if indexes.len() != pk.len()
-        || indexes.iter().zip(pk).enumerate().any(
-            |(i, ((name, nonunique, seq, col, partial, kind), &expected))| {
-                name != "PRIMARY"
-                    || *nonunique != 0
-                    || *seq != i as u64 + 1
-                    || col != expected
-                    || partial.is_some()
-                    || kind != "BTREE"
-            },
-        )
-    {
+    let expected_rows: usize = expected_indexes.iter().map(|(_, _, cols)| cols.len()).sum();
+    if indexes.len() != expected_rows {
         return Err(refuse(
             "a native table's indexes are not the ones this store created",
         ));
+    }
+    for &(exp_name, exp_nonunique, exp_cols) in expected_indexes {
+        let mut matched = indexes
+            .iter()
+            .filter(|(name, ..)| name == exp_name)
+            .enumerate();
+        let mut count = 0;
+        for (i, (_, nonunique, seq, col, partial, kind)) in &mut matched {
+            count += 1;
+            let Some(&exp_col) = exp_cols.get(i) else {
+                return Err(refuse(
+                    "a native table's indexes are not the ones this store created",
+                ));
+            };
+            if *nonunique != exp_nonunique
+                || *seq != i as u64 + 1
+                || col != exp_col
+                || partial.is_some()
+                || kind != "BTREE"
+            {
+                return Err(refuse(
+                    "a native table's indexes are not the ones this store created",
+                ));
+            }
+        }
+        if count != exp_cols.len() {
+            return Err(refuse(
+                "a native table's indexes are not the ones this store created",
+            ));
+        }
     }
     Ok(())
 }
@@ -489,6 +528,7 @@ mod tests {
             RECORDS => &[
                 ("namespace", "binary(16)", "PRI"),
                 ("address_hash", "binary(32)", "PRI"),
+                ("key_head", "varbinary(512)", ""),
                 ("raw_key", "longblob", ""),
                 ("value", "longblob", ""),
             ],
@@ -513,33 +553,47 @@ mod tests {
         let col_rows: Vec<[Option<&[u8]>; 6]> = cols
             .iter()
             .map(|(n, t, k)| {
+                let extra: &[u8] = if table == RECORDS && *n == "key_head" {
+                    b"STORED GENERATED"
+                } else {
+                    b""
+                };
                 [
                     Some(n.as_bytes()),
                     Some(t.as_bytes()),
                     Some(b"NO"),
                     Some(k.as_bytes()),
                     None,
-                    Some(b""),
+                    Some(extra),
                 ]
             })
             .collect();
         let col_refs: Vec<&[Option<&[u8]>]> = col_rows.iter().map(|r| r.as_slice()).collect();
         let columns = result_set(&[253, 253, 253, 253, 253, 253], &col_refs);
-        let idx_seqs: Vec<String> = (1..=pk.len()).map(|i| i.to_string()).collect();
-        let idx_rows: Vec<[Option<&[u8]>; 6]> = pk
-            .iter()
-            .zip(&idx_seqs)
-            .map(|(col, seq)| {
-                [
-                    Some(b"PRIMARY".as_slice()),
-                    Some(b"0".as_slice()),
-                    Some(seq.as_bytes()),
+        let mut idx_rows: Vec<[Option<&[u8]>; 6]> = Vec::new();
+        let idx_seqs: Vec<String> = (1..=3).map(|i| i.to_string()).collect();
+        for (i, col) in pk.iter().enumerate() {
+            idx_rows.push([
+                Some(b"PRIMARY".as_slice()),
+                Some(b"0".as_slice()),
+                Some(idx_seqs[i].as_bytes()),
+                Some(col.as_bytes()),
+                None,
+                Some(b"BTREE".as_slice()),
+            ]);
+        }
+        if table == RECORDS {
+            for (i, col) in ["namespace", "key_head", "address_hash"].iter().enumerate() {
+                idx_rows.push([
+                    Some(b"idx_key_head".as_slice()),
+                    Some(b"1".as_slice()),
+                    Some(idx_seqs[i].as_bytes()),
                     Some(col.as_bytes()),
                     None,
                     Some(b"BTREE".as_slice()),
-                ]
-            })
-            .collect();
+                ]);
+            }
+        }
         let idx_refs: Vec<&[Option<&[u8]>]> = idx_rows.iter().map(|r| r.as_slice()).collect();
         let indexes = result_set(&[253, 8, 8, 253, 8, 253], &idx_refs);
         [engine, constraints, columns, indexes]
