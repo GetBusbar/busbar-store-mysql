@@ -41,7 +41,7 @@ pub(crate) const NATIVE_TABLES: [&str; 4] = [META, RECORDS, SLOTS, LOCKS];
 /// migrate and resume arms all run them; the marker row is written last.
 pub(crate) const NATIVE_DDL: [&str; 4] = [
     "CREATE TABLE IF NOT EXISTS busbar_v4_meta (k BINARY(1) NOT NULL PRIMARY KEY, facts BINARY(64) NOT NULL, ready BINARY(1) NOT NULL) ENGINE=InnoDB",
-    "CREATE TABLE IF NOT EXISTS busbar_v4_records (namespace BINARY(16) NOT NULL, address_hash BINARY(32) NOT NULL, key_head VARBINARY(512) GENERATED ALWAYS AS (LEFT(raw_key, 512)) STORED NOT NULL, raw_key LONGBLOB NOT NULL, value LONGBLOB NOT NULL, PRIMARY KEY(namespace,address_hash), INDEX idx_key_head (namespace,key_head,address_hash)) ENGINE=InnoDB",
+    "CREATE TABLE IF NOT EXISTS busbar_v4_records (namespace BINARY(16) NOT NULL, address_hash BINARY(32) NOT NULL, key_head VARBINARY(512) GENERATED ALWAYS AS (LEFT(raw_key, 512)) STORED, raw_key LONGBLOB NOT NULL, value LONGBLOB NOT NULL, PRIMARY KEY(namespace,address_hash), INDEX idx_key_head (namespace,key_head,address_hash)) ENGINE=InnoDB",
     "CREATE TABLE IF NOT EXISTS busbar_v4_slots(writer BINARY(16) NOT NULL, slot INT UNSIGNED NOT NULL, seq BIGINT UNSIGNED NOT NULL, fp BINARY(32) NOT NULL, verdict TINYINT UNSIGNED NOT NULL, observed BIGINT NOT NULL, PRIMARY KEY(writer, slot)) ENGINE=InnoDB",
     "CREATE TABLE IF NOT EXISTS busbar_v4_locks(ns BINARY(16) NOT NULL PRIMARY KEY) ENGINE=InnoDB",
 ];
@@ -290,6 +290,11 @@ async fn verify(conn: &mut Conn, table: &str) -> Result<()> {
     if columns.len() != expected.len()
         || columns.iter().zip(expected).any(
             |((name, ty, null, key, default, extra), &(n, t, k))| {
+                let null_ok = if table == RECORDS && n == "key_head" {
+                    null == "YES"
+                } else {
+                    null == "NO"
+                };
                 let extra_ok = if table == RECORDS && n == "key_head" {
                     matches!(extra.as_str(), "STORED GENERATED" | "PERSISTENT GENERATED")
                 } else {
@@ -297,7 +302,7 @@ async fn verify(conn: &mut Conn, table: &str) -> Result<()> {
                 };
                 name != n
                     || integer_type(ty) != t
-                    || null != "NO"
+                    || !null_ok
                     || key != k
                     || default.is_some()
                     || !extra_ok
@@ -553,6 +558,11 @@ mod tests {
         let col_rows: Vec<[Option<&[u8]>; 6]> = cols
             .iter()
             .map(|(n, t, k)| {
+                let nullable: &[u8] = if table == RECORDS && *n == "key_head" {
+                    b"YES"
+                } else {
+                    b"NO"
+                };
                 let extra: &[u8] = if table == RECORDS && *n == "key_head" {
                     b"STORED GENERATED"
                 } else {
@@ -561,7 +571,7 @@ mod tests {
                 [
                     Some(n.as_bytes()),
                     Some(t.as_bytes()),
-                    Some(b"NO"),
+                    Some(nullable),
                     Some(k.as_bytes()),
                     None,
                     Some(extra),
