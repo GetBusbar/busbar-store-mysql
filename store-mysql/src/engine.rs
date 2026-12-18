@@ -1268,7 +1268,7 @@ impl PageCollector {
         if self
             .keys
             .last()
-            .is_some_and(|(prev, _)| prev.as_slice() >= key.as_slice())
+            .is_some_and(|(prev, _)| prev.0.as_slice() >= key.as_slice())
         {
             return Err(corrupt());
         }
@@ -1615,7 +1615,7 @@ pub(crate) async fn scan(
         }
     }
     let mut more = page_sel.more;
-    let mut keys = page_sel.keys;
+    let keys = page_sel.keys;
     let fetch = keys.len();
     let mut page: Vec<(SecureVec, SecureVec)> = Vec::new();
     page.try_reserve_exact(fetch).map_err(|_| limit())?;

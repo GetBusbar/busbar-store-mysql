@@ -1244,20 +1244,20 @@ fn conditions_hold_streams_values_and_rejects_missing_row_in_value_fetch() {
         Cond {
             ns,
             tag: wire::PREDICATE_ABSENT,
-            key: SecureVec::from(b"absent"),
+            key: SecureVec::from(b"absent".as_slice()),
             expected: SecureVec::new(),
         },
         Cond {
             ns,
             tag: wire::PREDICATE_EXACT,
-            key: SecureVec::from(b"c1"),
-            expected: SecureVec::from(b"v1"),
+            key: SecureVec::from(b"c1".as_slice()),
+            expected: SecureVec::from(b"v1".as_slice()),
         },
         Cond {
             ns,
             tag: wire::PREDICATE_EXACT,
-            key: SecureVec::from(b"c2"),
-            expected: SecureVec::from(b"v2"),
+            key: SecureVec::from(b"c2".as_slice()),
+            expected: SecureVec::from(b"v2".as_slice()),
         },
     ];
 
@@ -1325,7 +1325,7 @@ fn check_mutation_keys_handles_many_distinct_and_duplicate_keys() {
             ns,
             tag: wire::MUTATION_PUT,
             key: SecureVec::from(key.as_bytes()),
-            value: SecureVec::from(b"v"),
+            value: SecureVec::from(b"v".as_slice()),
             exact_length: 0,
         });
     }
